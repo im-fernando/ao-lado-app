@@ -6,9 +6,12 @@ use serde_json::json;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
+    pub method: &'static str,
     pub url: String,
     /// Valor do cabeçalho `Authorization`.
     pub authorization: Option<String>,
+    pub cookie: Option<String>,
+    /// Vazio = sem corpo.
     pub body: String,
 }
 
@@ -16,11 +19,13 @@ pub struct Request {
 pub struct Reply {
     pub status: u16,
     pub body: String,
+    /// Os cabeçalhos `Set-Cookie`, como vieram.
+    pub cookies: Vec<String>,
 }
 
 pub trait Transport {
     /// `Err` é não ter chegado a resposta nenhuma.
-    fn post(&self, request: &Request) -> Result<Reply, String>;
+    fn send(&self, request: &Request) -> Result<Reply, String>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,9 +94,11 @@ pub fn enroll(
         ticket_public_key: String,
     }
     let api = normalize_api(api)?;
-    let reply = transport.post(&Request {
+    let reply = transport.send(&Request {
+        method: "POST",
         url: format!("{api}/api/devices/enroll"),
         authorization: None,
+        cookie: None,
         body: json!({ "code": code.trim(), "engineId": engine_id, "os": os }).to_string(),
     })?;
     if !(200..300).contains(&reply.status) {
@@ -117,8 +124,10 @@ pub fn enroll(
 
 fn device_request(registration: &Registration, path: &str, body: String) -> Request {
     Request {
+        method: "POST",
         url: format!("{}/api/devices/{path}", registration.api),
         authorization: Some(format!("Device {}", registration.device_token)),
+        cookie: None,
         body,
     }
 }
@@ -143,7 +152,7 @@ pub fn heartbeat(transport: &impl Transport, registration: &Registration, open: 
         end_access_ids: Vec<String>,
     }
     let body = json!({ "openAccessIds": open }).to_string();
-    match transport.post(&device_request(registration, "heartbeat", body)) {
+    match transport.send(&device_request(registration, "heartbeat", body)) {
         Ok(reply) if reply.status == 200 => match serde_json::from_str::<Body>(&reply.body) {
             Ok(b) => Beat::Ok {
                 now: b.now,
@@ -168,7 +177,7 @@ pub fn report(
         &format!("accesses/{access_id}/events"),
         event.body(),
     );
-    match transport.post(&request) {
+    match transport.send(&request) {
         Ok(reply) => reply.status < 500 && reply.status != 429,
         Err(_) => false,
     }
@@ -184,12 +193,19 @@ mod tests {
     impl Fake {
         fn new(status: u16, body: &str) -> Self {
             let body = body.to_owned();
-            Self(Ok(Reply { status, body }), RefCell::default())
+            Self(
+                Ok(Reply {
+                    status,
+                    body,
+                    cookies: vec![],
+                }),
+                RefCell::default(),
+            )
         }
     }
 
     impl Transport for Fake {
-        fn post(&self, request: &Request) -> Result<Reply, String> {
+        fn send(&self, request: &Request) -> Result<Reply, String> {
             self.1.borrow_mut().push(request.clone());
             self.0.clone()
         }

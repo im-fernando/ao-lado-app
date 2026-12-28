@@ -17,11 +17,16 @@ rustdesk.exe --registrar https://endereco-do-servidor CODIGO
 
 O código sai do site, em Adicionar computador. O comando pede o programa instalado e um terminal de administrador.
 
+Quem entra usa a aba **Computadores**: a conta do site, a lista por cliente e um botão. A cada conexão, inclusive a que
+volta depois de a internet cair, o app pede um passe novo ao servidor.
+
 ## Onde fica cada coisa
 
 - `libs/ao_lado`: as regras, sem depender do RustDesk. `cargo test` roda em segundos.
 - `src/ao_lado.rs`: a ponte com o motor.
 - `src/server/connection.rs`: onde a entrada é conferida. Procure por `ao_lado`.
+- `src/client.rs`, em `handle_hash`: onde quem entra apresenta o passe.
+- `flutter/lib/ao_lado`: a tela. Só `entry.dart` conhece o RustDesk; o resto testa sozinho.
 
 ## Gerar o programa
 

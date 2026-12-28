@@ -152,7 +152,7 @@ impl Host {
             } else {
                 BUSY_BEAT
             };
-            if state.last_beat.map_or(false, |at| at.elapsed() < every) {
+            if state.last_beat.is_some_and(|at| at.elapsed() < every) {
                 return;
             }
             state.last_beat = Some(Instant::now());
@@ -225,18 +225,23 @@ mod tests {
     }
 
     impl Transport for Api {
-        fn post(&self, request: &Request) -> Result<Reply, String> {
+        fn send(&self, request: &Request) -> Result<Reply, String> {
             if *self.down.lock().unwrap() {
                 return Err("sem rede".into());
             }
             if request.url.ends_with("/heartbeat") {
                 let (status, body) = self.beat.lock().unwrap().clone();
-                return Ok(Reply { status, body });
+                return Ok(Reply {
+                    status,
+                    body,
+                    cookies: vec![],
+                });
             }
             self.seen.lock().unwrap().push(request.body.clone());
             Ok(Reply {
                 status: 204,
                 body: String::new(),
+                cookies: vec![],
             })
         }
     }

@@ -1,6 +1,7 @@
 //! Regras do Ao Lado dentro do app: quem entra neste computador e o que pode fazer nele.
 
 pub mod access;
+pub mod account;
 pub mod clock;
 pub mod device;
 pub mod protocol;

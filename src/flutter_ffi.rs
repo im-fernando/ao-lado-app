@@ -1238,6 +1238,11 @@ pub fn main_http_request(url: String, method: String, body: Option<String>, head
     http_request(url, method, body, header)
 }
 
+/// Ao Lado: conta, lista de computadores e entrada. Ver `ao_lado::ask`.
+pub fn ao_lado_ask(request: String) -> String {
+    crate::ao_lado::ask(&request)
+}
+
 pub fn main_get_local_option(key: String) -> SyncReturn<String> {
     SyncReturn(get_local_option(key))
 }
