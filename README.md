@@ -30,8 +30,13 @@ O programa instala com nome, pasta e serviço próprios (`AoLado`), e convive co
 - `src/client.rs`, em `handle_hash`: onde quem entra apresenta o passe.
 - `flutter/lib/ao_lado`: a tela. Só `entry.dart` conhece o RustDesk; o resto testa sozinho.
 
+## No Linux
+
+Por enquanto o Linux serve para **entrar** nos outros: ainda não dá para registrar um computador com Linux. Abra o pacote e
+rode `./instalar.sh`, sem `sudo`. Vale para Ubuntu 22.04, Zorin 17 e mais novos.
+
 ## Gerar o programa
 
-Pelo GitHub, em Actions, "Programa do Windows". Só roda quando pedido. O endereço da API, o servidor
+Pelo GitHub, em Actions, "Programa do Windows" ou "Programa do Linux". Só rodam quando pedidos. O endereço da API, o servidor
 de encontro e a chave pública dele entram pelas variáveis `AO_LADO_API`, `AO_LADO_RENDEZVOUS` e `AO_LADO_KEY` do
 repositório.
