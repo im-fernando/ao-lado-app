@@ -1,5 +1,6 @@
 use super::{
-    server::{Ripple, EVENT_PROXY},
+    marks::Layer,
+    server::{Ripple, EVENT_PROXY, FRAME},
     win_linux::{create_font_face, draw_text},
     Cursor, CustomEvent,
 };
@@ -26,7 +27,7 @@ pub(super) fn create_event_loop() -> ResultType<()> {
 
     let event_loop = EventLoopBuilder::<(String, CustomEvent)>::with_user_event().build();
     let mut window_builder = WindowBuilder::new()
-        .with_title("RustDesk whiteboard")
+        .with_title("Ao Lado")
         .with_transparent(true)
         .with_always_on_top(true)
         .with_skip_taskbar(true)
@@ -72,9 +73,16 @@ pub(super) fn create_event_loop() -> ResultType<()> {
     let mut ripples: Vec<Ripple> = Vec::new();
     let mut last_cursors: HashMap<String, Cursor> = HashMap::new();
     let mut resized = final_size.is_none();
+    let mut layer = Layer::new();
+    // Desenhar a área de trabalho inteira sem parar gastaria um núcleo do computador da pessoa:
+    // só quando chega ordem, e enquanto algo se mexe sozinho.
+    let mut next_draw = Some(Instant::now());
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Poll;
+        *control_flow = match next_draw {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        };
 
         match event {
             Event::WindowEvent { event, .. } => match event {
@@ -89,6 +97,7 @@ pub(super) fn create_event_loop() -> ResultType<()> {
                         window.set_inner_size(size);
                     }
                     resized = true;
+                    next_draw = Some(Instant::now());
                     return;
                 }
 
@@ -144,6 +153,8 @@ pub(super) fn create_event_loop() -> ResultType<()> {
                         );
                     }
                 }
+
+                layer.draw(&mut pixmap);
 
                 for cursor in last_cursors.values() {
                     let (x, y) = (cursor.x, cursor.y);
@@ -206,24 +217,40 @@ pub(super) fn create_event_loop() -> ResultType<()> {
                 }
             }
             Event::MainEventsCleared => {
-                window.request_redraw();
+                if next_draw.map_or(false, |at| at <= Instant::now()) {
+                    let wait = if ripples.is_empty() {
+                        layer.next_frame()
+                    } else {
+                        Some(FRAME)
+                    };
+                    next_draw = wait.map(|wait| Instant::now() + wait);
+                    window.request_redraw();
+                }
             }
-            Event::UserEvent((k, evt)) => match evt {
-                CustomEvent::Cursor(cursor) => {
-                    if cursor.btns != 0 {
-                        ripples.push(Ripple {
-                            x: cursor.x,
-                            y: cursor.y,
-                            start_time: Instant::now(),
-                        });
+            Event::UserEvent((k, evt)) => {
+                next_draw = Some(Instant::now());
+                match evt {
+                    CustomEvent::Person(name) => layer.person(k, name),
+                    CustomEvent::Marks(command) => layer.apply(k, command),
+                    CustomEvent::Clear => {
+                        last_cursors.remove(&k);
+                        layer.forget(&k);
                     }
-                    last_cursors.insert(k, cursor);
+                    CustomEvent::Cursor(cursor) => {
+                        if cursor.btns != 0 {
+                            ripples.push(Ripple {
+                                x: cursor.x,
+                                y: cursor.y,
+                                start_time: Instant::now(),
+                            });
+                        }
+                        last_cursors.insert(k, cursor);
+                    }
+                    CustomEvent::Exit => {
+                        *control_flow = ControlFlow::Exit;
+                    }
                 }
-                CustomEvent::Exit => {
-                    *control_flow = ControlFlow::Exit;
-                }
-                _ => {}
-            },
+            }
             _ => (),
         }
     });

@@ -297,6 +297,8 @@ dependencies = [
  "ring",
  "serde 1.0.228",
  "serde_json 1.0.118",
+ "tiny-skia",
+ "ttf-parser",
 ]
 
 [[package]]

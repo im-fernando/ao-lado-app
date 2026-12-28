@@ -1,0 +1,9 @@
+{"op":"start"}
+{"op":"put","id":1,"tool":"pen","ink":"yellow","width":4.0,"points":[[10.0,20.0]],"text":"","fades":true}
+{"op":"more","id":1,"points":[[14.0,26.0]]}
+{"op":"done","id":1}
+{"op":"put","id":2,"tool":"number","ink":"coral","width":4.0,"points":[[100.0,50.0]],"text":"1","fades":false}
+{"op":"done","id":2}
+{"op":"remove","id":2}
+{"op":"clear"}
+{"op":"stop"}

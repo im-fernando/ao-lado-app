@@ -39,6 +39,11 @@ pub fn get_key_cursor(conn_id: i32) -> String {
     format!("{}-cursor", conn_id)
 }
 
+/// A janela já está de pé e recebendo.
+pub fn is_whiteboard_ready() -> bool {
+    TX_WHITEBOARD.try_read().map_or(false, |tx| tx.is_some())
+}
+
 pub fn register_whiteboard(k: String) {
     std::thread::spawn(|| {
         allow_err!(start_whiteboard_());

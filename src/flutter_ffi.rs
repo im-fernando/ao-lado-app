@@ -601,6 +601,14 @@ pub fn session_set_trackpad_speed(session_id: SessionID, value: i32) {
     }
 }
 
+/// Síncrona para a ordem dos traços: as outras passam por várias linhas ao mesmo tempo.
+pub fn session_draw_mark(session_id: SessionID, command: String) -> SyncReturn<()> {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.draw_mark(command);
+    }
+    SyncReturn(())
+}
+
 pub fn session_lock_screen(session_id: SessionID) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.lock_screen();

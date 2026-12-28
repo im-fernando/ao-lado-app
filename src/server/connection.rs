@@ -386,6 +386,11 @@ struct AoLado {
     control: bool,
     open: Option<crate::ao_lado::OpenAccess>,
     permissions: Option<raii::ControlPermissionsID>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pencil: Option<crate::whiteboard::marks::Pencil>,
+    /// Conferido uma vez, na entrada: o papel deixa e este computador consegue mostrar.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    shows_marks: bool,
     close: mpsc::UnboundedSender<ipc::Data>,
 }
 
@@ -396,12 +401,27 @@ impl AoLado {
             control: false,
             open: None,
             permissions: None,
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            pencil: None,
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            shows_marks: false,
             close,
         }
     }
 
     fn can_control(&self) -> bool {
         self.grant.is_none() || self.control
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn check_marks(&mut self) -> bool {
+        use crate::ao_lado::Capability;
+        self.shows_marks = self
+            .grant
+            .as_ref()
+            .map_or(true, |g| g.can(Capability::Draw))
+            && crate::whiteboard::marks::is_supported();
+        self.shows_marks
     }
 
     fn report(&self, event: crate::ao_lado::Event) {
@@ -2188,6 +2208,9 @@ impl Connection<'_> {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             platform_additions.insert("support_view_camera".into(), json!(true));
+            if self.ao_lado.check_marks() {
+                platform_additions.insert(::ao_lado::marks::SUPPORT.into(), json!(true));
+            }
         }
         #[cfg(target_os = "macos")]
         if camera::is_camera_supported() {
@@ -3103,6 +3126,33 @@ impl Connection<'_> {
         log::warn!("Ao Lado: entrada recusada de {}: {}", self.ip, refusal);
         self.send_login_error_before_close(refusal).await;
         false
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn draw_mark(&mut self, content: &[u8]) {
+        if self.authed_conn_type() != Some(AuthConnType::Remote)
+            || !self.ao_lado.shows_marks
+        {
+            return;
+        }
+        let Some(command) = ::ao_lado::marks::decode(content) else {
+            return;
+        };
+        if self.ao_lado.pencil.is_none() {
+            // O nome do passe foi assinado pela API; o da ajuda por código é o que a pessoa disse.
+            let person = match &self.ao_lado.grant {
+                Some(grant) => grant.person.clone(),
+                None => self.lr.my_name.clone(),
+            };
+            let person = person.chars().filter(|c| !c.is_control()).take(40).collect();
+            self.ao_lado.pencil = Some(crate::whiteboard::marks::Pencil::new(
+                self.inner.id,
+                person,
+            ));
+        }
+        if let Some(pencil) = &self.ao_lado.pencil {
+            pencil.draw(command);
+        }
     }
 
     async fn start_ao_lado_access(&mut self) {
@@ -4216,6 +4266,10 @@ impl Connection<'_> {
                         if !self.view_camera && self.ao_lado.can_control() {
                             self.toggle_virtual_display(t).await;
                         }
+                    }
+                    #[cfg(any(target_os = "windows", target_os = "linux"))]
+                    Some(misc::Union::PluginRequest(r)) if r.id == ::ao_lado::marks::CHANNEL => {
+                        self.draw_mark(&r.content);
                     }
                     Some(misc::Union::TogglePrivacyMode(t)) => {
                         if !self.view_camera {

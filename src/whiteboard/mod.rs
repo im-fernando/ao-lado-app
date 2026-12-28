@@ -19,6 +19,9 @@ use macos::create_event_loop;
 #[cfg(target_os = "linux")]
 pub use linux::is_supported;
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub mod marks;
+
 pub use client::*;
 pub use server::*;
 
@@ -26,6 +29,9 @@ pub use server::*;
 #[serde(tag = "t", content = "c")]
 pub enum CustomEvent {
     Cursor(Cursor),
+    /// Ao Lado: quem está desenhando, e o que desenhou.
+    Person(String),
+    Marks(ao_lado::marks::Command),
     Clear,
     Exit,
 }
