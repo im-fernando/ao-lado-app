@@ -18,8 +18,23 @@ jobs:
   bridge:
     uses: ./.github/workflows/bridge.yml
 
+  # A janela que cobre a tela de lá. Sem ela, esconder a tela só funciona pelo monitor virtual.
+  esconder-tela:
+    uses: ./.github/workflows/esconder-tela.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+
   windows:
-    needs: [bridge]
+    needs: [bridge, esconder-tela]
+    env:
+      # Embutidos no programa (src/ao_lado.rs). Ficam nas variáveis do repositório.
+      AO_LADO_API: ${{ vars.AO_LADO_API }}
+      AO_LADO_RENDEZVOUS: ${{ vars.AO_LADO_RENDEZVOUS }}
+      AO_LADO_KEY: ${{ vars.AO_LADO_KEY }}
     runs-on: windows-2022
     timeout-minutes: 150
     steps:
@@ -47,13 +62,22 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      # Direto do pacote oficial: a ação que o RustDesk usa depende de um `unzip` que a máquina do
+      # GitHub deixou de trazer, e segue em frente sem Flutter nenhum.
       - name: Install flutter
-        id: flutter
-        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225  # v2.12.0; https://github.com/subosito/flutter-action/issues/277
-        with:
-          channel: "stable"
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          architecture: x64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "C:\hostedtoolcache\windows\flutter\stable-$env:FLUTTER_VERSION-x64"
+          $zip = "$env:RUNNER_TEMP\flutter.zip"
+          curl.exe -fsSL -o $zip "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_$env:FLUTTER_VERSION-stable.zip"
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'b8a7485acd3c6fb23a76b7ac09f89e8d93d62fbff7147c6f5f8c5686d949eeac') { throw 'flutter.zip: SHA-256 mismatch' }
+          New-Item -ItemType Directory -Force -Path $env:RUNNER_TEMP\fl, (Split-Path $root) | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C "$env:RUNNER_TEMP\fl"
+          if ($LASTEXITCODE -ne 0) { throw 'flutter.zip: não abriu' }
+          Move-Item "$env:RUNNER_TEMP\fl\flutter" $root
+          Remove-Item $zip
+          "$root\bin", "$root\bin\cache\dart-sdk\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "FLUTTER_ROOT=$root" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Replace engine with rustdesk custom flutter engine
         run: |
@@ -182,21 +206,39 @@ jobs:
             ls -l ./libs/portable/Runner.res;
           fi
 
+      - name: Juntar a janela que esconde a tela
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: topmostwindow-artifacts-x64
+          path: ./rustdesk
+
+      # Uma peça que falta não derruba a geração sozinha: some um recurso, calado, em cada cliente.
+      - name: Conferir as peças
+        shell: bash
+        run: |
+          mv ./rustdesk/rustdesk.exe ./rustdesk/AoLado.exe
+          for f in AoLado.exe librustdesk.dll WindowInjection.dll usbmmidd_v2 data/flutter_assets/assets/fonts; do
+            [ -e "./rustdesk/$f" ] || { echo "::error::faltou $f"; exit 1; }
+          done
+          for v in AO_LADO_API AO_LADO_RENDEZVOUS AO_LADO_KEY; do
+            [ -n "${!v}" ] || { echo "::error::falta a variável $v"; exit 1; }
+          done
+
       - name: Build self-extracted executable
         shell: bash
         run: |
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
           pip3 install -r requirements.txt
-          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/AoLado.exe
           popd
           mkdir -p ./SignOutput
-          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/ao-lado-x86_64.exe
+          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/ao-lado-install.exe
 
       - name: Entregar
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ao-lado-windows
-          path: ./SignOutput/ao-lado-x86_64.exe
+          path: ./SignOutput/ao-lado-install.exe
           retention-days: 14
           if-no-files-found: error

@@ -13,6 +13,7 @@ pub use platform::{
 mod server;
 #[cfg(not(any(target_os = "ios")))]
 pub use self::server::*;
+mod ao_lado;
 mod client;
 mod lan;
 #[cfg(not(any(target_os = "ios")))]

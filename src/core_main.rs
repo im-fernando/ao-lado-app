@@ -454,6 +454,18 @@ pub fn core_main() -> Option<CoreMainAction> {
                 }
             }
             return None;
+        } else if args[0] == "--registrar" {
+            if args.len() != 3 {
+                println!("Uso: --registrar <endereço> <código>");
+            } else if crate::platform::is_installed() && is_root() {
+                let outcome = crate::ao_lado::enroll(&args[1], &args[2]);
+                println!("{}", crate::ao_lado::describe(&outcome));
+                // Quem pediu pela tela só recebe o código de saída.
+                std::process::exit(crate::ao_lado::exit_code(&outcome));
+            } else {
+                println!("Installation and administrative privileges required!");
+            }
+            return None;
         } else if args[0] == "--set-unlock-pin" {
             if config::Config::is_disable_unlock_pin() {
                 println!("Unlock PIN is disabled!");

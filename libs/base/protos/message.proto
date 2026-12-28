@@ -86,6 +86,8 @@ message LoginRequest {
   string avatar = 17;
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
+  // Ao Lado: o passe assinado pela API. Número alto para não bater com campo novo do RustDesk.
+  string ao_lado_ticket = 1000;
 }
 
 message Terminal {

@@ -2885,6 +2885,8 @@ pub struct LoginConfigHandler {
     pub enable_trusted_devices: bool,
     pub record_state: bool,
     pub record_permission: bool,
+    /// Ao Lado: o passe do próximo pedido de entrada.
+    ao_lado_ticket: String,
 }
 
 impl Deref for LoginConfigHandler {
@@ -3871,6 +3873,7 @@ impl LoginConfigHandler {
             os_login,
             hwid,
             avatar,
+            ao_lado_ticket: self.ao_lado_ticket.clone(),
             ..Default::default()
         };
         if self.skips_saved_password() {
@@ -4696,6 +4699,34 @@ pub async fn handle_hash(
             allow_err!(peer.send(&msg).await);
             return false;
         }
+    }
+    // Ao Lado: computador da conta entra com o passe, e não há senha para pedir. Depois de a rede
+    // cair passa por aqui de novo, e leva um passe novo.
+    let engine_id = lc.read().unwrap().id.clone();
+    if let Some(ticket) = crate::ao_lado::ticket_for(engine_id).await {
+        let sent = match ticket {
+            Ok(ticket) => {
+                lc.write().unwrap().ao_lado_ticket = ticket;
+                let sent = send_login(
+                    lc.clone(),
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    trust,
+                    peer,
+                )
+                .await;
+                lc.write().unwrap().ao_lado_ticket.clear();
+                sent.map_err(|e| e.to_string())
+            }
+            Err(message) => Err(message),
+        };
+        lc.write().unwrap().hash = hash;
+        if let Err(message) = sent {
+            interface.on_error(&message);
+            return false;
+        }
+        return true;
     }
     // last password
     let mut password = lc.read().unwrap().password.clone();

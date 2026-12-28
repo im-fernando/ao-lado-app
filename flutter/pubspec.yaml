@@ -159,6 +159,18 @@ flutter:
     - assets/
 
   fonts:
+    # Atkinson Hyperlegible, licença OFL (assets/fonts/OFL.txt).
+    - family: Atkinson
+      fonts:
+        - asset: assets/fonts/AtkinsonHyperlegibleNext-Regular.ttf
+        - asset: assets/fonts/AtkinsonHyperlegibleNext-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/AtkinsonHyperlegibleNext-Bold.ttf
+          weight: 700
+    - family: AtkinsonMono
+      fonts:
+        - asset: assets/fonts/AtkinsonHyperlegibleMono-SemiBold.ttf
+          weight: 600
     - family: GestureIcons
       fonts:
         - asset: assets/gestures.ttf

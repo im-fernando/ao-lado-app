@@ -1,0 +1,14 @@
+[package]
+name = "ao_lado"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0"
+
+# Tudo que é do Ao Lado e não depende do RustDesk mora aqui: assim dá para testar em segundos e
+# receber versão nova do RustDesk sem conflito.
+
+[dependencies]
+base64 = "0.22"
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
