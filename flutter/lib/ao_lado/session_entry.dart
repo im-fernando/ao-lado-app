@@ -19,15 +19,34 @@ import '../models/model.dart';
 import '../models/platform_model.dart';
 import '../models/state_model.dart';
 import 'colors.dart';
+import 'marks.dart';
+import 'marks_view.dart';
 import 'session_frame.dart';
+import 'session_layout.dart';
 import 'session_panels.dart';
 
-class SessionWindow extends StatelessWidget {
+class SessionWindow extends StatefulWidget {
   const SessionWindow(
-      {super.key, required this.id, required this.ffi, required this.child});
+      {super.key,
+      required this.id,
+      required this.ffi,
+      required this.tabs,
+      required this.child});
   final String id;
   final FFI ffi;
+  final DesktopTabController? tabs;
   final Widget child;
+
+  @override
+  State<SessionWindow> createState() => _SessionWindowState();
+}
+
+class _SessionWindowState extends State<SessionWindow> {
+  late final MarksController _marks;
+  StreamSubscription? _tabChange;
+
+  String get id => widget.id;
+  FFI get ffi => widget.ffi;
 
   SessionID get _session => ffi.sessionId;
   FfiModel get _model => ffi.ffiModel;
@@ -40,24 +59,85 @@ class SessionWindow extends StatelessWidget {
   bool _allowed(String permission) => _model.permissions[permission] != false;
 
   @override
+  void initState() {
+    super.initState();
+    _marks = MarksController(
+        (order) => bind.sessionDrawMark(sessionId: _session, command: order));
+    _marks.addListener(_syncRails);
+    sessionRails.addListener(_resize);
+    _tabChange = widget.tabs?.state.listen((state) {
+      final front = state.selected >= 0 && state.selected < state.tabs.length
+          ? state.tabs[state.selected].key
+          : null;
+      if (front != id) _marks.stop();
+    });
+  }
+
+  @override
+  void dispose() {
+    _tabChange?.cancel();
+    sessionRails.removeListener(_resize);
+    if (_marks.active) sessionRails.value = false;
+    _marks.dispose();
+    super.dispose();
+  }
+
+  bool _railsOpen = false;
+  void _syncRails() {
+    if (_railsOpen == _marks.active) return;
+    _railsOpen = _marks.active;
+    sessionRails.value = _railsOpen;
+    // Solta o teclado de lá. Ele volta quando o mouse entrar na imagem de novo.
+    if (_railsOpen) ffi.inputModel.enterOrLeave(false);
+  }
+
+  void _resize() => ffi.canvasModel.updateViewStyle();
+
+  MarksGeometry? _geometry() {
+    final rect = _model.rect;
+    final canvas = ffi.canvasModel;
+    if (rect == null || canvas.scale <= 0) return null;
+    return marksGeometry(
+      remote: rect,
+      scale: canvas.scale,
+      window: canvas.size,
+      scrolled: canvas.scrollStyle == ScrollStyle.scrollauto
+          ? null
+          : Offset(canvas.scrollX, canvas.scrollY),
+      moved: Offset(canvas.x, canvas.y),
+    );
+  }
+
+  bool get _canMark =>
+      _peer.platformAdditions[kMarksSupport] == true && _peer.isSet.isTrue;
+
+  @override
   Widget build(BuildContext context) => ListenableBuilder(
-        listenable: Listenable.merge([_model, ffi.recordingModel]),
+        listenable: Listenable.merge([_model, ffi.recordingModel, _marks]),
         builder: (context, _) => Obx(() {
           final name = DesktopTab.tablabelGetter(id).value;
           final hidden = PrivacyModeState.find(id).value.isNotEmpty;
           final monitors = _peer.displaysCount.value;
           final unread = UnreadChatCountState.find(id).value;
           return SessionFrame(
-            title: hidden
-                ? '$name: tela de lá escondida'
-                : _model.viewOnly || !_model.keyboard
-                    ? 'Só vendo $name'
-                    : 'Você está em $name',
-            titleStays: hidden || _model.viewOnly || !_model.keyboard,
+            title: _marks.active
+                ? 'Desenhando em $name. Esc volta para o mouse'
+                : hidden
+                    ? '$name: tela de lá escondida'
+                    : _model.viewOnly || !_model.keyboard
+                        ? 'Só vendo $name'
+                        : 'Você está em $name',
+            titleStays:
+                _marks.active || hidden || _model.viewOnly || !_model.keyboard,
             fullscreen: stateGlobal.fullscreen.value,
             onExitFullscreen: () => stateGlobal.setFullscreen(false),
+            left: _marks.active ? MarksToolRail(_marks) : null,
+            right: _marks.active
+                ? MarksOptionsRail(_marks, onPhoto: _photo(context))
+                : null,
             actions: [
               _control(),
+              _markAction(),
               if (_model.keyboard)
                 SessionAction('Teclado', Icons.keyboard_outlined,
                     panel: _keyboardPanel),
@@ -77,10 +157,39 @@ class SessionWindow extends StatelessWidget {
               SessionAction('Encerrar', Icons.close,
                   danger: true, onTap: _close),
             ],
-            child: child,
+            // A imagem fica sempre na mesma posição da árvore.
+            child: Stack(children: [
+              Positioned.fill(child: widget.child),
+              if (_marks.active)
+                Positioned.fill(
+                  child: MarksLayer(
+                      marks: _marks,
+                      geometry: _geometry,
+                      canvas: ffi.canvasModel),
+                ),
+            ]),
           );
         }),
       );
+
+  SessionAction _markAction() => SessionAction(
+        'Marcar',
+        Icons.draw_outlined,
+        active: _marks.active,
+        onTap: () => _marks.active ? _marks.stop() : _marks.start(),
+        panel: _canMark
+            ? null
+            : (_) => const SessionPanel(title: 'Marcar', children: [
+                  Text('Este computador não mostra desenhos. Se o Ao Lado de '
+                      'lá é antigo, atualize e entre de novo.'),
+                ]),
+      );
+
+  VoidCallback? _photo(BuildContext context) =>
+      toolbarControls(context, id, ffi)
+          .where((c) => c.actionId == kShortcutActionScreenshot)
+          .firstOrNull
+          ?.onPressed;
 
   SessionAction _control() {
     final canControl = _model.keyboard;
@@ -88,8 +197,12 @@ class SessionWindow extends StatelessWidget {
     return SessionAction(
       canControl ? 'Controlar' : 'Só ver',
       canControl ? Icons.near_me_outlined : Icons.visibility_outlined,
-      active: controlling || !canControl,
-      onTap: canControl ? _switchControl : null,
+      active: !_marks.active && (controlling || !canControl),
+      onTap: _marks.active
+          ? _marks.stop
+          : canControl
+              ? _switchControl
+              : null,
     );
   }
 

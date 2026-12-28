@@ -2346,13 +2346,17 @@ class CanvasModel with ChangeNotifier {
       kWindowType == WindowType.RemoteDesktop &&
       stateGlobal.fullscreen.isFalse;
   static double get _frameEdge => _framed ? kSessionEdge : 0;
+  static double get _rail =>
+      kWindowType == WindowType.RemoteDesktop && sessionRails.value
+          ? kSessionRailWidth
+          : 0;
 
   static double get leftToEdge => isDesktop
-      ? windowBorderWidth + kDragToResizeAreaPadding.left + _frameEdge
+      ? windowBorderWidth + kDragToResizeAreaPadding.left + _frameEdge + _rail
       : 0;
   static double get rightToEdge =>
       isDesktop
-          ? windowBorderWidth + kDragToResizeAreaPadding.right + _frameEdge
+          ? windowBorderWidth + kDragToResizeAreaPadding.right + _frameEdge + _rail
           : 0;
   static double get topToEdge => isDesktop
       ? tabBarHeight +
