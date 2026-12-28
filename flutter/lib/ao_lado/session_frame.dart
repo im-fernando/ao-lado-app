@@ -252,7 +252,7 @@ class _LabelState extends State<_Label> {
   Widget build(BuildContext context) => !_shown
       ? const SizedBox()
       : Container(
-          constraints: const BoxConstraints(maxWidth: 420),
+          constraints: const BoxConstraints(maxWidth: 640),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
           decoration: const BoxDecoration(
             color: AoLadoColors.there,
