@@ -43,12 +43,21 @@ class SessionFrame extends StatefulWidget {
     super.key,
     required this.child,
     required this.title,
+    this.titleStays = false,
     required this.actions,
     required this.fullscreen,
     required this.onExitFullscreen,
+    this.left,
+    this.right,
   });
   final Widget child;
+
+  /// Colunas de ferramentas ao lado da imagem, de `kSessionRailWidth`.
+  final Widget? left, right;
   final String title;
+
+  /// O nome já está na aba. Fica na tela só o que muda o cuidado: tela escondida, só vendo.
+  final bool titleStays;
   final List<SessionAction> actions;
   final bool fullscreen;
   final VoidCallback onExitFullscreen;
@@ -72,6 +81,9 @@ class _SessionFrameState extends State<SessionFrame> {
   @override
   Widget build(BuildContext context) {
     final fullscreen = widget.fullscreen;
+    final left = widget.left == null ? 0.0 : kSessionRailWidth;
+    final right = widget.right == null ? 0.0 : kSessionRailWidth;
+    final edge = fullscreen ? 0.0 : kSessionEdge;
     final open = widget.actions
         .where((a) => a.label == _open && a.panel != null)
         .firstOrNull;
@@ -84,11 +96,16 @@ class _SessionFrameState extends State<SessionFrame> {
           child: Stack(children: [
             Positioned.fill(
               child: Padding(
-                padding: EdgeInsets.all(fullscreen ? 0 : kSessionEdge),
+                padding:
+                    EdgeInsets.fromLTRB(edge + left, edge, edge + right, edge),
                 child: widget.child,
               ),
             ),
-            Positioned.fill(
+            Positioned(
+              left: left,
+              top: 0,
+              right: right,
+              bottom: 0,
               child: IgnorePointer(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
@@ -98,10 +115,15 @@ class _SessionFrameState extends State<SessionFrame> {
                 ),
               ),
             ),
+            if (widget.left != null)
+              Positioned(left: 0, top: 0, bottom: 0, child: widget.left!),
+            if (widget.right != null)
+              Positioned(right: 0, top: 0, bottom: 0, child: widget.right!),
             if (!fullscreen)
               Align(
                 alignment: Alignment.topCenter,
-                child: IgnorePointer(child: _Label(widget.title)),
+                child: IgnorePointer(
+                    child: _Label(widget.title, stays: widget.titleStays)),
               ),
             if (open != null) ...[
               // Clique fora fecha, e não chega ao computador de lá.
@@ -184,25 +206,65 @@ class PanelScope extends InheritedWidget {
   bool updateShouldNotify(PanelScope oldWidget) => false;
 }
 
-class _Label extends StatelessWidget {
-  const _Label(this.text);
+/// Aparece ao entrar e quando muda, e sai para não tapar o alto da tela de lá.
+class _Label extends StatefulWidget {
+  const _Label(this.text, {required this.stays});
   final String text;
+  final bool stays;
 
   @override
-  Widget build(BuildContext context) => Container(
-        constraints: const BoxConstraints(maxWidth: 420),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
-        decoration: const BoxDecoration(
-          color: AoLadoColors.there,
-          borderRadius: BorderRadius.vertical(bottom: Radius.circular(10)),
-        ),
-        child: Text(text,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-                color: AoLadoColors.onThere,
-                fontSize: 13,
-                fontWeight: FontWeight.w600)),
-      );
+  State<_Label> createState() => _LabelState();
+}
+
+class _LabelState extends State<_Label> {
+  bool _shown = true;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _show();
+  }
+
+  @override
+  void didUpdateWidget(_Label old) {
+    super.didUpdateWidget(old);
+    if (old.text != widget.text || old.stays != widget.stays) _show();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _show() {
+    _timer?.cancel();
+    _shown = true;
+    if (!widget.stays) {
+      _timer = Timer(const Duration(seconds: 5), () {
+        if (mounted) setState(() => _shown = false);
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => !_shown
+      ? const SizedBox()
+      : Container(
+          constraints: const BoxConstraints(maxWidth: 640),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+          decoration: const BoxDecoration(
+            color: AoLadoColors.there,
+            borderRadius: BorderRadius.vertical(bottom: Radius.circular(10)),
+          ),
+          child: Text(widget.text,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  color: AoLadoColors.onThere,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600)),
+        );
 }
 
 class _BarButton extends StatelessWidget {
@@ -223,34 +285,26 @@ class _BarButton extends StatelessWidget {
       child: Semantics(
         button: true,
         selected: selected,
-        child: Material(
-          color: selected
-              ? AoLadoColors.there
-              : action.danger
-                  ? SessionColors.raised
-                  : Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(10),
-            hoverColor: selected ? null : SessionColors.raised,
-            onTap: onTap,
-            child: Container(
-              constraints: const BoxConstraints(minWidth: 64, minHeight: 54),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Badge(
-                    isLabelVisible: action.badge > 0,
-                    label: Text('${action.badge}'),
-                    child: Icon(action.icon, size: 20, color: color),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(action.label,
-                      style: TextStyle(color: color, fontSize: 13)),
-                ],
-              ),
+        child: SessionInk(
+          selected: selected,
+          raised: action.danger,
+          onTap: onTap,
+          child: Container(
+            constraints: const BoxConstraints(minWidth: 64, minHeight: 54),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Badge(
+                  isLabelVisible: action.badge > 0,
+                  label: Text('${action.badge}'),
+                  child: Icon(action.icon, size: 20, color: color),
+                ),
+                const SizedBox(height: 4),
+                Text(action.label,
+                    style: TextStyle(color: color, fontSize: 13)),
+              ],
             ),
           ),
         ),
@@ -317,7 +371,8 @@ class _FullscreenTabState extends State<_FullscreenTab> {
         child: Container(
           key: const ValueKey('lingueta'),
           height: shown ? 44 : 8,
-          constraints: BoxConstraints(minWidth: shown ? 0 : 160),
+          // Sem largura escrita, a lingueta vazia se esticaria pela tela inteira.
+          width: shown ? null : 160,
           padding: EdgeInsets.symmetric(horizontal: shown ? 12 : 0),
           decoration: const BoxDecoration(
             color: AoLadoColors.there,
@@ -353,6 +408,44 @@ class _FullscreenTabState extends State<_FullscreenTab> {
                   ]),
                 ),
         ),
+      ),
+    );
+  }
+}
+
+/// O fundo de um botão da sessão. As cores de estado do tema do RustDesk são opacas e cobririam o
+/// amarelo do que está escolhido.
+class SessionInk extends StatelessWidget {
+  const SessionInk({
+    super.key,
+    required this.selected,
+    this.raised = false,
+    required this.onTap,
+    required this.child,
+  });
+  final bool selected, raised;
+  final VoidCallback? onTap;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final touched = selected ? AoLadoColors.there : SessionColors.raised;
+    final radius = BorderRadius.circular(10);
+    return Material(
+      color: selected
+          ? AoLadoColors.there
+          : raised
+              ? SessionColors.raised
+              : Colors.transparent,
+      borderRadius: radius,
+      child: InkWell(
+        borderRadius: radius,
+        hoverColor: touched,
+        focusColor: touched,
+        highlightColor: touched,
+        splashFactory: NoSplash.splashFactory,
+        onTap: onTap,
+        child: child,
       ),
     );
   }

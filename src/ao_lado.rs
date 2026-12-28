@@ -48,6 +48,11 @@ pub fn brand() {
             defaults.insert(key.to_owned(), value.to_owned());
         }
     }
+    // Abre já cabendo na janela. O padrão do RustDesk é o tamanho real.
+    config::DEFAULT_DISPLAY_SETTINGS
+        .write()
+        .unwrap()
+        .insert("view_style".to_owned(), "adaptive".to_owned());
     // O crédito ao RustDesk fica em Ajustes, Sobre.
     config::BUILTIN_SETTINGS
         .write()

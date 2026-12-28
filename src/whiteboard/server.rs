@@ -22,6 +22,10 @@ lazy_static! {
         RwLock::new(None);
 }
 
+/// O intervalo entre quadros enquanto algo se mexe sozinho.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(super) const FRAME: Duration = Duration::from_millis(33);
+
 const RIPPLE_DURATION: Duration = Duration::from_millis(500);
 #[cfg(target_os = "macos")]
 type RippleFloat = f64;

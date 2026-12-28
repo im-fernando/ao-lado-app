@@ -1,5 +1,6 @@
 use super::{
-    server::{Ripple, EVENT_PROXY},
+    marks::Layer,
+    server::{Ripple, EVENT_PROXY, FRAME},
     win_linux::{create_font_face, draw_text},
     Cursor, CustomEvent,
 };
@@ -7,7 +8,7 @@ use hbb_common::{bail, log, tokio::sync::mpsc::unbounded_channel, ResultType};
 use softbuffer::{Context, Surface};
 use std::{
     collections::HashMap,
-    ffi::{c_int, c_short, c_ulong, c_ushort},
+    ffi::{c_char, c_int, c_short, c_ulong, c_ushort, CString},
     num::NonZeroU32,
     sync::Arc,
     time::Instant,
@@ -21,7 +22,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     platform::x11::{WindowAttributesExtX11, WindowType},
     window::{Window, WindowId, WindowLevel},
 };
@@ -57,6 +58,38 @@ extern "C" {
         y_off: c_int,
         region: XserverRegion,
     ) -> ();
+}
+
+#[link(name = "X11")]
+extern "C" {
+    fn XOpenDisplay(name: *const c_char) -> *mut Display;
+    fn XCloseDisplay(dpy: *mut Display) -> c_int;
+    fn XDefaultScreen(dpy: *mut Display) -> c_int;
+    fn XInternAtom(dpy: *mut Display, name: *const c_char, only_if_exists: c_int) -> XID;
+    fn XGetSelectionOwner(dpy: *mut Display, selection: XID) -> XID;
+}
+
+/// Sem compositor não existe transparência: a janela taparia a tela da pessoa inteira de preto.
+pub(super) fn sees_through() -> bool {
+    if !crate::platform::is_x11() {
+        // No Wayland quem compõe é o próprio sistema.
+        return true;
+    }
+    // SAFETY: a conexão é só daqui e fecha no fim; os textos terminam em zero.
+    unsafe {
+        let dpy = XOpenDisplay(std::ptr::null());
+        if dpy.is_null() {
+            return false;
+        }
+        let found = CString::new(format!("_NET_WM_CM_S{}", XDefaultScreen(dpy)))
+            .map(|name| {
+                let atom = XInternAtom(dpy, name.as_ptr(), 0);
+                XGetSelectionOwner(dpy, atom) != 0
+            })
+            .unwrap_or(false);
+        XCloseDisplay(dpy);
+        found
+    }
 }
 
 const SHAPE_INPUT: std::ffi::c_int = 2;
@@ -137,6 +170,9 @@ struct WindowState {
     surface: Surface<DisplayHandle<'static>, Arc<Window>>,
     ripples: Vec<Ripple>,
     last_cursors: HashMap<String, Cursor>,
+    layer: Layer,
+    /// Quando desenhar de novo. Sem parar, gastaria um núcleo do computador da pessoa.
+    next_draw: Option<Instant>,
 }
 
 struct WhiteboardApplication {
@@ -181,7 +217,26 @@ impl WhiteboardApplication {
 
 impl ApplicationHandler<(String, CustomEvent)> for WhiteboardApplication {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, (k, evt): (String, CustomEvent)) {
+        if let Some(state) = self.windows.first_mut() {
+            state.next_draw = Some(Instant::now());
+        }
         match evt {
+            CustomEvent::Person(name) => {
+                if let Some(state) = self.windows.first_mut() {
+                    state.layer.person(k, name);
+                }
+            }
+            CustomEvent::Marks(command) => {
+                if let Some(state) = self.windows.first_mut() {
+                    state.layer.apply(k, command);
+                }
+            }
+            CustomEvent::Clear => {
+                if let Some(state) = self.windows.first_mut() {
+                    state.last_cursors.remove(&k);
+                    state.layer.forget(&k);
+                }
+            }
             CustomEvent::Cursor(cursor) => {
                 if let Some(state) = self.windows.first_mut() {
                     if cursor.btns != 0 {
@@ -192,13 +247,11 @@ impl ApplicationHandler<(String, CustomEvent)> for WhiteboardApplication {
                         });
                     }
                     state.last_cursors.insert(k, cursor);
-                    state.window.request_redraw();
                 }
             }
             CustomEvent::Exit => {
                 self.close_requested = true;
             }
-            _ => {}
         }
     }
 
@@ -213,7 +266,7 @@ impl ApplicationHandler<(String, CustomEvent)> for WhiteboardApplication {
         };
 
         let window_attributes = Window::default_attributes()
-            .with_title("RustDesk whiteboard")
+            .with_title("Ao Lado")
             .with_inner_size(PhysicalSize::new(w, h))
             .with_position(PhysicalPosition::new(x, y))
             .with_decorations(false)
@@ -305,6 +358,8 @@ impl ApplicationHandler<(String, CustomEvent)> for WhiteboardApplication {
             surface,
             ripples: Vec::new(),
             last_cursors: HashMap::new(),
+            layer: Layer::new(),
+            next_draw: Some(Instant::now()),
         };
 
         self.windows.push(state);
@@ -336,9 +391,23 @@ impl ApplicationHandler<(String, CustomEvent)> for WhiteboardApplication {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if !self.close_requested {
-            for state in self.windows.iter() {
-                state.window.request_redraw();
+            let mut next = None;
+            for state in self.windows.iter_mut() {
+                if state.next_draw.map_or(false, |at| at <= Instant::now()) {
+                    let wait = if state.ripples.is_empty() {
+                        state.layer.next_frame()
+                    } else {
+                        Some(FRAME)
+                    };
+                    state.next_draw = wait.map(|wait| Instant::now() + wait);
+                    state.window.request_redraw();
+                }
+                next = next.into_iter().chain(state.next_draw).min();
             }
+            event_loop.set_control_flow(match next {
+                Some(at) => ControlFlow::WaitUntil(at),
+                None => ControlFlow::Wait,
+            });
         } else {
             event_loop.exit();
         }
@@ -401,6 +470,8 @@ impl WindowState {
                 );
             }
         }
+
+        self.layer.draw(&mut pixmap);
 
         for cursor in self.last_cursors.values() {
             let (x, y) = (cursor.x, cursor.y);

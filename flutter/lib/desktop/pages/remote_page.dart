@@ -716,6 +716,7 @@ class _RemotePageState extends State<RemotePage>
       return SessionWindow(
           id: widget.id,
           ffi: _ffi,
+          tabs: widget.tabController,
           child: Stack(
             children: [
               Container(

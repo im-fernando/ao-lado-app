@@ -58,15 +58,18 @@ void main() {
       {bool fullscreen = false,
       List<SessionAction>? actions,
       VoidCallback? onExit,
+      bool titleStays = false,
       Size size = const Size(1200, 800)}) async {
     remoteTaps = 0;
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
+    addTearDown(() => tester.pumpWidget(const SizedBox()));
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
         body: SessionFrame(
           title: 'Você está em RECEPÇÃO-02',
+          titleStays: titleStays,
           actions: actions ?? bar(),
           fullscreen: fullscreen,
           onExitFullscreen: onExit ?? () {},
@@ -152,12 +155,23 @@ void main() {
     await tester.pump(const Duration(seconds: 4));
     expect(find.text('Sair da tela cheia'), findsNothing);
     final tab = find.byKey(const ValueKey('lingueta'));
-    expect(tester.getSize(tab).height, 8);
+    expect(tester.getSize(tab), const Size(160, 8));
     await tester.tap(tab);
     await tester.pump();
     await tester.tap(find.text('Sair da tela cheia'));
     expect(exits, 1);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a etiqueta sai sozinha, menos quando é um aviso',
+      (tester) async {
+    await open(tester);
+    expect(find.text('Você está em RECEPÇÃO-02'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 6));
+    expect(find.text('Você está em RECEPÇÃO-02'), findsNothing);
+    await open(tester, titleStays: true);
+    await tester.pump(const Duration(seconds: 6));
+    expect(find.text('Você está em RECEPÇÃO-02'), findsOneWidget);
   });
 
   testWidgets('janela pequena não estoura', (tester) async {

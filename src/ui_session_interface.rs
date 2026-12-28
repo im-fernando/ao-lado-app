@@ -1960,6 +1960,19 @@ impl<T: InvokeUiSession> Interface for Session<T> {
 }
 
 impl<T: InvokeUiSession> Session<T> {
+    /// Ao Lado: uma ordem de desenho para a tela de lá.
+    pub fn draw_mark(&self, command: String) {
+        let mut misc = Misc::new();
+        misc.set_plugin_request(PluginRequest {
+            id: ao_lado::marks::CHANNEL.to_owned(),
+            content: command.into_bytes().into(),
+            ..Default::default()
+        });
+        let mut msg_out = Message::new();
+        msg_out.set_misc(misc);
+        self.send(Data::Message(msg_out));
+    }
+
     pub fn lock_screen(&self) {
         self.send_key_event(&crate::keyboard::client::event_lock_screen());
     }
