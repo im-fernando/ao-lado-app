@@ -38,6 +38,8 @@ import 'package:window_manager/window_manager.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:vector_math/vector_math.dart' show Vector2;
 
+import '../ao_lado/session_layout.dart';
+import '../main.dart' show kWindowType;
 import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
@@ -2338,15 +2340,33 @@ class CanvasModel with ChangeNotifier {
   double get scrollX => _scrollX;
   double get scrollY => _scrollY;
 
-  static double get leftToEdge =>
-      isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.left : 0;
+  // Ao Lado: a moldura e a barra do acesso ficam em volta da imagem, menos em tela cheia.
+  static bool get _framed =>
+      isDesktop &&
+      kWindowType == WindowType.RemoteDesktop &&
+      stateGlobal.fullscreen.isFalse;
+  static double get _frameEdge => _framed ? kSessionEdge : 0;
+
+  static double get leftToEdge => isDesktop
+      ? windowBorderWidth + kDragToResizeAreaPadding.left + _frameEdge
+      : 0;
   static double get rightToEdge =>
-      isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.right : 0;
+      isDesktop
+          ? windowBorderWidth + kDragToResizeAreaPadding.right + _frameEdge
+          : 0;
   static double get topToEdge => isDesktop
-      ? tabBarHeight + windowBorderWidth + kDragToResizeAreaPadding.top
+      ? tabBarHeight +
+          windowBorderWidth +
+          kDragToResizeAreaPadding.top +
+          _frameEdge
       : 0;
   static double get bottomToEdge =>
-      isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
+      isDesktop
+          ? windowBorderWidth +
+              kDragToResizeAreaPadding.bottom +
+              _frameEdge +
+              (_framed ? kSessionBarHeight : 0)
+          : 0;
 
   Size getSize() {
     final mediaData = MediaQueryData.fromView(ui.window);

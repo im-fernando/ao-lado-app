@@ -109,7 +109,8 @@ void main() {
       home: Scaffold(
         body: AoLadoHome(
           client: AoLadoClient(core.ask),
-          onConnect: (id, {required files}) => connected.add((id, files)),
+          onConnect: (id, {required name, required files}) =>
+              connected.add((id, files)),
         ),
       ),
     ));

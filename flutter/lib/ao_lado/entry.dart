@@ -56,8 +56,13 @@ class _AoLadoWindowState extends State<AoLadoWindow> {
       client: _client,
       server: server,
       onServer: (s) => bind.mainSetLocalOption(key: _serverOption, value: s),
-      onConnect: (engineId, {required files}) =>
-          connect(context, engineId, isFileTransfer: files),
+      onConnect: (engineId, {required name, required files}) async {
+        // O nome dado pela equipe vai para a aba e para a moldura, no lugar do número.
+        await bind.mainSetPeerAlias(id: engineId, alias: name);
+        if (context.mounted) {
+          connect(context, engineId, isFileTransfer: files);
+        }
+      },
       byCode: widget.byCode,
       code: gFFI.serverModel.serverId,
       password: gFFI.serverModel.serverPasswd,
