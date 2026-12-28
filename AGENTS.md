@@ -1,3 +1,24 @@
+# Ao Lado — instruções para agentes
+
+Fork do RustDesk 1.5.5 (AGPL-3.0). O que segue depois desta seção é o guia original do RustDesk e continua valendo.
+
+- **Regra nossa mora em `libs/ao_lado`**, sem importar nada do RustDesk, e com teste. Nos arquivos do RustDesk entra só a
+  chamada: cada linha mudada lá é conflito na próxima atualização.
+- **Todo jeito de entrar passa por `send_logon_response_and_keep_alive`**, e é lá que um computador registrado recusa quem não
+  tem passe. Caminho novo que marque `authorized` por fora abre o computador.
+- Permissão nova do RustDesk precisa de resposta em `control_permissions` (`src/ao_lado.rs`). Sem resposta, valeria a
+  configuração local; o `match` não compila até alguém decidir.
+- Registro que existe e não dá para ler **recusa todo mundo**. Nunca volte à senha nesse caso.
+- Nunca use o cliente HTTP do RustDesk para falar com a nossa API: ele sabe aceitar certificado inválido.
+- A atualização automática do RustDesk está desligada: ela trocaria este programa pelo original.
+- `libs/ao_lado` compila com Rust 1.75, a versão do programa do Windows.
+- Nada do repositório do servidor entra aqui, nem o contrário: a licença deste é aberta, a de lá não.
+- `libs/ao_lado/fixtures/api-ticket.json` foi assinado pela API com uma chave descartável. Mudou o passe lá, gere outro.
+
+Remotos: `origin` é o nosso; `upstream` é o RustDesk.
+
+---
+
 # RustDesk Guide
 
 ## Project Layout
