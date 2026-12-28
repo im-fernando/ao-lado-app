@@ -320,10 +320,8 @@ impl RendezvousMediator {
             }
         }
         crate::hbbs_http::sync::start();
-        #[cfg(target_os = "windows")]
-        if crate::platform::is_installed() && crate::is_server() {
-            crate::updater::start_auto_update();
-        }
+        crate::ao_lado::start();
+        // Sem atualização automática: a do RustDesk trocaria o Ao Lado pelo RustDesk original.
         check_zombie();
         let server = new_server();
         if config::option2bool("stop-service", &Config::get_option("stop-service")) {

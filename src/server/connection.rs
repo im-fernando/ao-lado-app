@@ -380,6 +380,65 @@ impl TerminalUserToken {
         }
     }
 }
+/// O que o Ao Lado sabe desta conexão. Sem passe (computador não registrado), nada muda.
+struct AoLado {
+    grant: Option<::ao_lado::access::Grant>,
+    control: bool,
+    open: Option<crate::ao_lado::OpenAccess>,
+    permissions: Option<raii::ControlPermissionsID>,
+    close: mpsc::UnboundedSender<ipc::Data>,
+}
+
+impl AoLado {
+    fn new(close: mpsc::UnboundedSender<ipc::Data>) -> Self {
+        Self {
+            grant: None,
+            control: false,
+            open: None,
+            permissions: None,
+            close,
+        }
+    }
+
+    fn can_control(&self) -> bool {
+        self.grant.is_none() || self.control
+    }
+
+    fn report(&self, event: crate::ao_lado::Event) {
+        if let Some(open) = &self.open {
+            open.report(event);
+        }
+    }
+
+    /// Confere o pedido de arquivo e avisa o histórico do que vai sair ou entrar.
+    fn file_refusal(&self, action: &FileAction) -> Option<Message> {
+        use crate::ao_lado::{Event, FileRequest};
+        let grant = self.grant.as_ref()?;
+        let (id, request, event) = match action.union.as_ref()? {
+            file_action::Union::Send(s) => {
+                (s.id, FileRequest::Take, Some(Event::FilesTaken(None)))
+            }
+            file_action::Union::Receive(r) => (
+                r.id,
+                FileRequest::Send,
+                Some(Event::FilesSent(Some(r.files.len()))),
+            ),
+            file_action::Union::Create(c) => (c.id, FileRequest::Send, None),
+            file_action::Union::RemoveFile(f) => (f.id, FileRequest::Change, None),
+            file_action::Union::RemoveDir(d) => (d.id, FileRequest::Change, None),
+            file_action::Union::Rename(r) => (r.id, FileRequest::Change, None),
+            _ => (0, FileRequest::List, None),
+        };
+        if grant.allows_file(request) {
+            if let Some(event) = event {
+                self.report(event);
+            }
+            return None;
+        }
+        Some(fs::new_error(id, "Seu papel não permite isto.", 0))
+    }
+}
+
 pub struct Connection<'a> {
     inner: ConnInner,
     display_idx: usize,
@@ -417,6 +476,7 @@ pub struct Connection<'a> {
         hbb_common::tokio::sync::oneshot::Receiver<ResultType<Option<u32>>>,
     )>,
     control_permissions: Option<ControlPermissions>,
+    ao_lado: AoLado,
     last_test_delay: Option<Instant>,
     network_delay: u32,
     lock_after_session_end: bool,
@@ -657,6 +717,7 @@ impl Connection<'_> {
             #[cfg(windows)]
             privacy_preparation: None,
             control_permissions,
+            ao_lado: AoLado::new(tx_from_cm_holder.clone()),
             last_test_delay: None,
             network_delay: 0,
             lock_after_session_end: false,
@@ -825,6 +886,9 @@ impl Connection<'_> {
                             conn.chat_unanswered = false; // seen
                             conn.file_transferred = false; //seen
                             manual_disconnect = true;
+                            if let Some(access) = conn.ao_lado.open.as_mut() {
+                                access.interrupted_locally();
+                            }
                             conn.send_close_reason_no_retry("").await;
                             conn.on_close("connection manager", true).await;
                             break;
@@ -1948,6 +2012,12 @@ impl Connection<'_> {
         if self.authorized {
             return true;
         }
+        // Todo jeito de entrar termina aqui: senha, clique, troca de lado e sessão recente.
+        if self.ao_lado.grant.is_none() && crate::ao_lado::HOST.requires_ticket() {
+            self.send_login_error_before_close("Abra este computador pelo Ao Lado, com a sua conta.")
+                .await;
+            return false;
+        }
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
@@ -2002,6 +2072,7 @@ impl Connection<'_> {
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
         self.unauthorized_id = None;
+        self.start_ao_lado_access().await;
         // One-time means gone once it has let a peer in, not once that peer
         // leaves. This session's later logins come in on the password the
         // session remembers, so they are not affected.
@@ -2994,6 +3065,70 @@ impl Connection<'_> {
         }
     }
 
+    /// Computador registrado: confere o passe e troca TODAS as permissões pelas dele.
+    async fn check_ao_lado_ticket(&mut self, lr: &LoginRequest) -> bool {
+        use crate::ao_lado::{Capability, SessionKind, HOST};
+        if !HOST.requires_ticket() {
+            return true;
+        }
+        let kind = match lr.union {
+            None => SessionKind::Screen,
+            Some(login_request::Union::FileTransfer(_)) => SessionKind::Files,
+            _ => SessionKind::Other,
+        };
+        let refusal = match HOST.admit(&lr.ao_lado_ticket) {
+            Ok(grant) if grant.allows(kind) => {
+                let on = grant.switches();
+                let permissions = Some(crate::ao_lado::control_permissions(&grant));
+                self.ao_lado.permissions = Some(raii::ControlPermissionsID::new(
+                    self.inner.id(),
+                    &permissions,
+                ));
+                self.control_permissions = permissions;
+                self.keyboard = on.keyboard;
+                self.clipboard = on.clipboard;
+                self.audio = on.audio;
+                self.file = on.file_clipboard || kind == SessionKind::Files;
+                self.restart = on.restart;
+                self.recording = false;
+                self.block_input = on.block_input;
+                self.privacy_mode = on.privacy_mode;
+                self.ao_lado.control = grant.can(Capability::Control);
+                self.ao_lado.grant = Some(grant);
+                return true;
+            }
+            Ok(_) => "Seu papel não permite este tipo de acesso.".to_owned(),
+            Err(message) => message,
+        };
+        log::warn!("Ao Lado: entrada recusada de {}: {}", self.ip, refusal);
+        self.send_login_error_before_close(refusal).await;
+        false
+    }
+
+    async fn start_ao_lado_access(&mut self) {
+        let Some(grant) = self.ao_lado.grant.as_ref() else {
+            return;
+        };
+        crate::ao_lado::log_entry(grant);
+        let close = self.ao_lado.close.clone();
+        self.ao_lado.open = Some(crate::ao_lado::HOST.open(grant, move || {
+            close.send(ipc::Data::Close).ok();
+        }));
+        // As do começo da conexão eram as da configuração do computador.
+        for (permission, enabled) in [
+            (Permission::Keyboard, self.keyboard),
+            (Permission::Clipboard, self.clipboard),
+            (Permission::Audio, self.audio),
+            (Permission::File, self.file),
+            (Permission::Restart, self.restart),
+            (Permission::Recording, self.recording),
+            (Permission::BlockInput, self.block_input),
+            (Permission::PrivacyMode, self.privacy_mode),
+        ] {
+            self.send_permission(permission, enabled).await;
+        }
+    }
+
     async fn handle_login_request_without_validation(&mut self, lr: &LoginRequest) {
         self.lr = lr.clone();
         self.peer_argb = crate::str2color(&format!("{}{}", &lr.my_id, &lr.my_platform), 0xff);
@@ -3064,6 +3199,9 @@ impl Connection<'_> {
             }
             self.reset_session_scope_for_login();
             if !self.check_id_whitelist().await {
+                return false;
+            }
+            if !self.check_ao_lado_ticket(&lr).await {
                 return false;
             }
             match lr.union {
@@ -3185,7 +3323,13 @@ impl Connection<'_> {
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
 
-            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+            if self.ao_lado.grant.is_some() {
+                if !self.send_logon_response_and_keep_alive().await {
+                    return false;
+                }
+                self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+            } else if (password::approve_mode() == ApproveMode::Click
+                && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
             {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3679,6 +3823,10 @@ impl Connection<'_> {
                         }
                     }
                     if handle_fa {
+                        if let Some(refused) = self.ao_lado.file_refusal(&fa) {
+                            self.send(refused).await;
+                            return true;
+                        }
                         if self.delayed_read_dir.is_some() {
                             if let Some(file_action::Union::ReadDir(rd)) = fa.union {
                                 self.delayed_read_dir = Some((rd.path, rd.include_hidden));
@@ -4065,7 +4213,7 @@ impl Connection<'_> {
                     }
                     #[cfg(windows)]
                     Some(misc::Union::ToggleVirtualDisplay(t)) => {
-                        if !self.view_camera {
+                        if !self.view_camera && self.ao_lado.can_control() {
                             self.toggle_virtual_display(t).await;
                         }
                     }
@@ -4125,6 +4273,7 @@ impl Connection<'_> {
                         }
                     }
                     #[cfg(windows)]
+                    Some(misc::Union::ElevationRequest(_)) if !self.ao_lado.can_control() => {}
                     Some(misc::Union::ElevationRequest(r)) => match r.union {
                         Some(elevation_request::Union::Direct(_)) => {
                             self.handle_elevation_request(portable_client::StartPara::Direct)
@@ -4150,6 +4299,8 @@ impl Connection<'_> {
                     }
                     #[cfg(feature = "flutter")]
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    // Trocar de lado abriria uma conexão sem passe no sentido contrário.
+                    Some(misc::Union::SwitchSidesRequest(_)) if self.ao_lado.grant.is_some() => {}
                     Some(misc::Union::SwitchSidesRequest(s)) => {
                         if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid.to_vec()[..]) {
                             if crate::server::insert_pending_switch_sides_uuid(
@@ -5263,9 +5414,11 @@ impl Connection<'_> {
                 match q {
                     BoolOption::Yes => {
                         self.tx_input.send(MessageInput::BlockOn).ok();
+                        self.ao_lado.report(crate::ao_lado::Event::InputBlocked);
                     }
                     BoolOption::No => {
                         self.tx_input.send(MessageInput::BlockOff).ok();
+                        self.ao_lado.report(crate::ao_lado::Event::InputReleased);
                     }
                     _ => {}
                 }
@@ -5437,6 +5590,7 @@ impl Connection<'_> {
                         );
                         if err_msg.is_empty() {
                             privacy_mode::close_other_remote_connections_for_privacy(self.inner.id);
+                            self.ao_lado.report(crate::ao_lado::Event::ScreenHidden);
                             crate::common::make_privacy_mode_msg(
                                 back_notification::PrivacyModeState::PrvOnSucceeded,
                                 impl_key,
@@ -5504,6 +5658,7 @@ impl Connection<'_> {
                 impl_key,
             )
         } else {
+            self.ao_lado.report(crate::ao_lado::Event::ScreenShown);
             Self::turn_off_privacy_to_msg(self.inner.id, impl_key)
         };
         self.send(msg_out).await;

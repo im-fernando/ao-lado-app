@@ -454,6 +454,15 @@ pub fn core_main() -> Option<CoreMainAction> {
                 }
             }
             return None;
+        } else if args[0] == "--registrar" {
+            if args.len() != 3 {
+                println!("Uso: --registrar <endereço> <código>");
+            } else if crate::platform::is_installed() && is_root() {
+                println!("{}", crate::ao_lado::enroll(&args[1], &args[2]));
+            } else {
+                println!("Installation and administrative privileges required!");
+            }
+            return None;
         } else if args[0] == "--set-unlock-pin" {
             if config::Config::is_disable_unlock_pin() {
                 println!("Unlock PIN is disabled!");
