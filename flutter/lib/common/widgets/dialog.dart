@@ -1034,11 +1034,11 @@ _connectDialog(
               maxLines: 3,
               softWrap: true,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 16),
+              style: const TextStyle(fontSize: 14),
             ),
           ),
           Container(
-            height: 8,
+            height: 12,
           ),
         ],
       );
@@ -1098,7 +1098,8 @@ _connectDialog(
       }
       return Column(
         children: [
-          descWidget(translate('verify_rustdesk_password_tip')),
+          descWidget(
+              'A que a pessoa ditou, ou a senha fixa daquele computador.'),
           PasswordWidget(
             controller: passwordController,
             autoFocus: osUsernameController == null,
@@ -1117,13 +1118,7 @@ _connectDialog(
     }
 
     return CustomAlertDialog(
-      title: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(Icons.password_rounded, color: MyTheme.accent),
-          Text(translate('Password Required')).paddingOnly(left: 10),
-        ],
-      ),
+      title: Text(translate('Password Required')),
       content: Column(mainAxisSize: MainAxisSize.min, children: [
         osAccountWidget(),
         osUsernameController == null || passwordController == null

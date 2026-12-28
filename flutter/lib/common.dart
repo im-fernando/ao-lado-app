@@ -29,6 +29,8 @@ import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 
 import '../consts.dart';
+import 'ao_lado/enter_steps.dart';
+import 'ao_lado/theme.dart';
 import 'common/widgets/overlay.dart';
 import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
@@ -167,31 +169,31 @@ class ColorThemeExtension extends ThemeExtension<ColorThemeExtension> {
   final Color? divider;
 
   static final light = ColorThemeExtension(
-    border: Color(0xFFCCCCCC),
-    border2: Color(0xFFBBBBBB),
+    border: Color(0xFFCDD8D5),
+    border2: Color(0xFFB4C2BE),
     border3: Colors.black26,
-    highlight: Color(0xFFE5E5E5),
+    highlight: Color(0xFFE4EBE9),
     drag_indicator: Colors.grey[800],
     shadow: Colors.black,
-    errorBannerBg: Color(0xFFFDEEEB),
+    errorBannerBg: Color(0xFFFBE3E0),
     me: Colors.green,
     toastBg: Colors.black.withOpacity(0.6),
     toastText: Colors.white,
-    divider: Colors.black38,
+    divider: Color(0xFFCDD8D5),
   );
 
   static final dark = ColorThemeExtension(
-    border: Color(0xFF555555),
+    border: Color(0xFF2E423D),
     border2: Color(0xFFE5E5E5),
     border3: Colors.white24,
-    highlight: Color(0xFF3F3F3F),
+    highlight: Color(0xFF1F302C),
     drag_indicator: Colors.grey,
     shadow: Colors.grey,
-    errorBannerBg: Color(0xFF470F2D),
+    errorBannerBg: Color(0xFF45150F),
     me: Colors.greenAccent,
     toastBg: Colors.white.withOpacity(0.6),
     toastText: Colors.black,
-    divider: Colors.white38,
+    divider: Color(0xFF2E423D),
   );
 
   @override
@@ -371,7 +373,7 @@ class MyTheme {
     }),
   );
 
-  static ThemeData lightTheme = ThemeData(
+  static ThemeData lightTheme = aoLadoTheme(ThemeData(
     // https://stackoverflow.com/questions/77537315/after-upgrading-to-flutter-3-16-the-app-bar-background-color-button-size-and
     useMaterial3: false,
     fontFamily: 'Atkinson',
@@ -470,8 +472,8 @@ class MyTheme {
       ColorThemeExtension.light,
       TabbarTheme.light,
     ],
-  );
-  static ThemeData darkTheme = ThemeData(
+  ));
+  static ThemeData darkTheme = aoLadoTheme(ThemeData(
     useMaterial3: false,
     fontFamily: 'Atkinson',
     brightness: Brightness.dark,
@@ -578,7 +580,7 @@ class MyTheme {
       ColorThemeExtension.dark,
       TabbarTheme.dark,
     ],
-  );
+  ));
 
   static ThemeMode getThemeModePreference() {
     return themeModeFromString(bind.mainGetLocalOption(key: kCommConfKeyTheme));
@@ -909,32 +911,25 @@ class OverlayDialogManager {
         }
       }
 
+      final step = EnterStep.of(text, translate);
       return CustomAlertDialog(
-        content: Container(
-            constraints: const BoxConstraints(maxWidth: 240),
-            child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const SizedBox(height: 30),
-                  const Center(child: CircularProgressIndicator()),
-                  const SizedBox(height: 20),
-                  Center(
-                      child: Text(translate(text),
-                          style: const TextStyle(fontSize: 15))),
-                  const SizedBox(height: 20),
-                  Offstage(
-                      offstage: !showCancel,
-                      child: Center(
-                          child: (isDesktop || isWebDesktop)
-                              ? dialogButton('Cancel', onPressed: cancel)
-                              : TextButton(
-                                  style: flatButtonStyle,
-                                  onPressed: cancel,
-                                  child: Text(translate('Cancel'),
-                                      style: const TextStyle(
-                                          color: MyTheme.accent)))))
-                ])),
+        title: step == null ? null : const Text('Entrando'),
+        content: SizedBox(
+          width: 320,
+          child: step == null
+              ? Row(children: [
+                  const SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(strokeWidth: 3)),
+                  const SizedBox(width: 16),
+                  Expanded(child: Text(translate(text))),
+                ])
+              : EnterSteps(step),
+        ),
+        actions: showCancel
+            ? [dialogButton('Cancel', onPressed: cancel, isOutline: true)]
+            : null,
         onCancel: showCancel ? cancel : null,
       );
     }, tag: tag);
@@ -1317,37 +1312,37 @@ void msgBox(SessionID sessionId, String type, String title, String text,
 
 Color? _msgboxColor(String type) {
   if (type == "input-password" || type == "custom-os-password") {
-    return Color(0xFFAD448E);
+    return MyTheme.accent;
   }
   if (type.contains("success")) {
-    return Color(0xFF32bea6);
+    return MyTheme.accent;
   }
   if (type.contains("error") || type == "re-input-password") {
-    return Color(0xFFE04F5F);
+    return const Color(0xFFCF4640);
   }
-  return Color(0xFF2C8CFF);
+  return MyTheme.accent;
 }
 
 Widget msgboxIcon(String type) {
   IconData? iconData;
   if (type.contains("error") || type == "re-input-password") {
-    iconData = Icons.cancel;
+    iconData = Icons.error_outline;
   }
   if (type.contains("success")) {
-    iconData = Icons.check_circle;
+    iconData = Icons.check_circle_outline;
   }
   if (type == "wait-uac" || type == "wait-remote-accept-nook") {
     iconData = Icons.hourglass_top;
   }
   if (type == 'on-uac' || type == 'on-foreground-elevated') {
-    iconData = Icons.admin_panel_settings;
+    iconData = Icons.admin_panel_settings_outlined;
   }
   if (type.contains('info')) {
-    iconData = Icons.info;
+    iconData = Icons.info_outline;
   }
   if (iconData != null) {
-    return Icon(iconData, size: 50, color: _msgboxColor(type))
-        .marginOnly(right: 16);
+    return Icon(iconData, size: 28, color: _msgboxColor(type))
+        .marginOnly(right: 14);
   }
 
   return Offstage();
@@ -1375,7 +1370,20 @@ Widget msgboxContent(String type, String title, String text) {
     return text;
   }
 
+  if (text == kMsgboxTextWaitingForImage) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Entrando',
+            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 16),
+        const SizedBox(width: 320, child: EnterSteps(EnterStep.image)),
+      ],
+    );
+  }
   return Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       msgboxIcon(type),
       Expanded(
@@ -1384,14 +1392,14 @@ Widget msgboxContent(String type, String title, String text) {
           children: [
             Text(
               translate(title),
-              style: TextStyle(fontSize: 21),
-            ).marginOnly(bottom: 10),
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+            ).marginOnly(bottom: 6),
             createDialogContent(translateText(text)),
           ],
         ),
       ),
     ],
-  ).marginOnly(bottom: 12);
+  ).marginOnly(bottom: 8);
 }
 
 void msgBoxCommon(OverlayDialogManager dialogManager, String title,
@@ -3024,6 +3032,8 @@ Widget dialogButton(String text,
     TextStyle? style,
     ButtonStyle? buttonStyle}) {
   if (isDesktop || isWebDesktop) {
+    // O nome basta: ícone em todo botão só enche.
+    icon = null;
     if (isOutline) {
       return icon == null
           ? OutlinedButton(

@@ -25,17 +25,15 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
+import '../../ao_lado/colors.dart';
+import '../../ao_lado/setting_text.dart';
 import '../../common/widgets/dialog.dart';
-import '../../common/widgets/login.dart';
 
-const double _kTabWidth = 200;
-const double _kTabHeight = 42;
-const double _kCardFixedWidth = 540;
-const double _kCardLeftMargin = 15;
-const double _kContentHMargin = 15;
-const double _kContentHSubMargin = _kContentHMargin + 33;
-const double _kCheckBoxLeftMargin = 10;
-const double _kRadioLeftMargin = 10;
+const double _kCardFixedWidth = 640;
+const double _kCardLeftMargin = 24;
+const double _kContentHMargin = 0;
+const double _kContentHSubMargin = 33;
+const double _kCheckBoxLeftMargin = 0;
 const double _kListViewBottomMargin = 15;
 const double _kTitleFontSize = 20;
 const double _kContentFontSize = 15;
@@ -56,7 +54,6 @@ enum SettingsTabKey {
   safety,
   network,
   display,
-  account,
   printer,
   about,
 }
@@ -75,7 +72,6 @@ class DesktopSettingPage extends StatefulWidget {
         bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y')
       SettingsTabKey.network,
     if (!bind.isIncomingOnly()) SettingsTabKey.display,
-    if (!bind.isDisableAccount()) SettingsTabKey.account,
     if (isWindows &&
         !bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideRemotePrinterSetting) != 'Y')
@@ -188,32 +184,28 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     for (final tab in DesktopSettingPage.tabKeys) {
       switch (tab) {
         case SettingsTabKey.general:
-          settingTabs.add(_TabInfo(
-              tab, 'General', Icons.settings_outlined, Icons.settings));
+          settingTabs.add(
+              _TabInfo(tab, 'Geral', Icons.settings_outlined, Icons.settings));
           break;
         case SettingsTabKey.safety:
-          settingTabs.add(_TabInfo(tab, 'Security',
+          settingTabs.add(_TabInfo(tab, 'Quem entra aqui',
               Icons.enhanced_encryption_outlined, Icons.enhanced_encryption));
           break;
         case SettingsTabKey.network:
           settingTabs
-              .add(_TabInfo(tab, 'Network', Icons.link_outlined, Icons.link));
+              .add(_TabInfo(tab, 'Rede', Icons.link_outlined, Icons.link));
           break;
         case SettingsTabKey.display:
-          settingTabs.add(_TabInfo(tab, 'Display',
+          settingTabs.add(_TabInfo(tab, 'Ao entrar em outro',
               Icons.desktop_windows_outlined, Icons.desktop_windows));
           break;
-        case SettingsTabKey.account:
-          settingTabs.add(
-              _TabInfo(tab, 'Account', Icons.person_outline, Icons.person));
-          break;
         case SettingsTabKey.printer:
-          settingTabs
-              .add(_TabInfo(tab, 'Printer', Icons.print_outlined, Icons.print));
+          settingTabs.add(
+              _TabInfo(tab, 'Impressora', Icons.print_outlined, Icons.print));
           break;
         case SettingsTabKey.about:
           settingTabs
-              .add(_TabInfo(tab, 'About', Icons.info_outline, Icons.info));
+              .add(_TabInfo(tab, 'Sobre', Icons.info_outline, Icons.info));
           break;
       }
     }
@@ -235,9 +227,6 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           break;
         case SettingsTabKey.display:
           children.add(const _Display());
-          break;
-        case SettingsTabKey.account:
-          children.add(const _Account());
           break;
         case SettingsTabKey.printer:
           children.add(const _Printer());
@@ -261,7 +250,9 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           mask: false,
           use: canBeBlocked,
           child: preventMouseKeyBuilder(
-            child: Row(children: children),
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: children),
             block: videoConnBlock,
           ),
         ),
@@ -276,122 +267,74 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    final c = AoLadoColors.of(context);
     return Scaffold(
-      backgroundColor: Theme.of(context).colorScheme.background,
+      backgroundColor: c.app,
       body: _buildBlock(
         children: <Widget>[
-          SizedBox(
-            width: _kTabWidth,
-            child: Column(
-              children: [
-                _header(context),
-                Flexible(child: _listView(tabs: _settingTabs())),
-              ],
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 20, 24, 12),
+            child: Text('Ajustes',
+                style: TextStyle(
+                    color: c.ink, fontSize: 24, fontWeight: FontWeight.w700)),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [for (final tab in _settingTabs()) _tab(tab)],
             ),
           ),
-          const VerticalDivider(width: 1),
           Expanded(
-            child: Container(
-              color: Theme.of(context).scaffoldBackgroundColor,
-              child: PageView(
-                controller: controller,
-                physics: NeverScrollableScrollPhysics(),
-                children: _children(),
-              ),
+            child: PageView(
+              controller: controller,
+              physics: const NeverScrollableScrollPhysics(),
+              children: _children(),
             ),
-          )
+          ),
         ],
       ),
     );
   }
 
-  Widget _header(BuildContext context) {
-    final settingsText = Text(
-      translate('Settings'),
-      textAlign: TextAlign.left,
-      style: const TextStyle(
-        color: _accentColor,
-        fontSize: _kTitleFontSize,
-        fontWeight: FontWeight.w400,
-      ),
-    );
-    return Row(
-      children: [
-        if (isWeb)
-          IconButton(
-            onPressed: () {
-              if (Navigator.canPop(context)) {
-                Navigator.pop(context);
-              }
-            },
-            icon: Icon(Icons.arrow_back),
-          ).marginOnly(left: 5),
-        if (isWeb)
-          SizedBox(
-            height: 62,
-            child: Align(
-              alignment: Alignment.center,
-              child: settingsText,
+  Widget _tab(_TabInfo tab) => Obx(() {
+        final c = AoLadoColors.of(context);
+        final selected = tab.key == selectedTab.value;
+        final color = selected ? c.here : c.muted;
+        return Semantics(
+          button: true,
+          selected: selected,
+          child: Material(
+            color: selected ? c.hereSoft : c.surface,
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+                side: BorderSide(color: selected ? c.hereSoft : c.line)),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () {
+                final index = DesktopSettingPage.tabKeys.indexOf(tab.key);
+                if (index == -1) return;
+                controller.jumpToPage(index);
+                selectedTab.value = tab.key;
+              },
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(tab.unselected, size: 18, color: color),
+                  const SizedBox(width: 8),
+                  Text(tab.label,
+                      style: TextStyle(
+                          color: color,
+                          fontWeight:
+                              selected ? FontWeight.w600 : FontWeight.w400)),
+                ]),
+              ),
             ),
-          ).marginOnly(left: 20),
-        if (!isWeb)
-          SizedBox(
-            height: 62,
-            child: settingsText,
-          ).marginOnly(left: 20, top: 10),
-        const Spacer(),
-      ],
-    );
-  }
-
-  Widget _listView({required List<_TabInfo> tabs}) {
-    final scrollController = ScrollController();
-    return ListView(
-      controller: scrollController,
-      children: tabs.map((tab) => _listItem(tab: tab)).toList(),
-    );
-  }
-
-  Widget _listItem({required _TabInfo tab}) {
-    return Obx(() {
-      bool selected = tab.key == selectedTab.value;
-      return SizedBox(
-        width: _kTabWidth,
-        height: _kTabHeight,
-        child: InkWell(
-          onTap: () {
-            if (selectedTab.value != tab.key) {
-              int index = DesktopSettingPage.tabKeys.indexOf(tab.key);
-              if (index == -1) {
-                return;
-              }
-              controller.jumpToPage(index);
-            }
-            selectedTab.value = tab.key;
-          },
-          child: Row(children: [
-            Container(
-              width: 4,
-              height: _kTabHeight * 0.7,
-              color: selected ? _accentColor : null,
-            ),
-            Icon(
-              selected ? tab.selected : tab.unselected,
-              color: selected ? _accentColor : null,
-              size: 20,
-            ).marginOnly(left: 13, right: 10),
-            Text(
-              translate(tab.label),
-              style: TextStyle(
-                  color: selected ? _accentColor : null,
-                  fontWeight: FontWeight.w400,
-                  fontSize: _kContentFontSize),
-            ),
-          ]),
-        ),
-      );
-    });
-  }
+          ),
+        );
+      });
 }
 
 //#region pages
@@ -407,7 +350,6 @@ class _GeneralState extends State<_General> {
   final RxBool serviceStop =
       isWeb ? RxBool(false) : Get.find<RxBool>(tag: 'stop-service');
   RxBool serviceBtnEnabled = true.obs;
-  final GlobalKey _minToolbarOptionKey = GlobalKey();
 
   @override
   Widget build(BuildContext context) {
@@ -415,15 +357,16 @@ class _GeneralState extends State<_General> {
     return ListView(
       controller: scrollController,
       children: [
-        if (!isWeb) service(),
         theme(),
-        _Card(title: 'Language', children: [language()]),
-        if (!isWeb) hwcodec(),
         if (!isWeb) audio(context),
         if (!isWeb) record(context),
-        if (!isWeb) WaylandCard(),
-        other(),
-        if (!bind.isIncomingOnly()) keyboardShortcuts(),
+        if (!isWeb) service(),
+        _Advanced(children: [
+          other(),
+          if (!isWeb) hwcodec(),
+          if (!isWeb) WaylandCard(),
+          if (!bind.isIncomingOnly()) keyboardShortcuts(),
+        ]),
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);
   }
@@ -524,8 +467,6 @@ class _GeneralState extends State<_General> {
   Widget other() {
     final incomingOnly = bind.isIncomingOnly();
     final outgoingOnly = bind.isOutgoingOnly();
-    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
-    (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
     final children = <Widget>[
       if (!isWeb && isWindows && !incomingOnly)
         _OptionCheckBox(
@@ -539,16 +480,6 @@ class _GeneralState extends State<_General> {
         _OptionCheckBox(context, 'Confirm before closing multiple tabs',
             kOptionEnableConfirmClosingTabs,
             isServer: false),
-      if (!incomingOnly)
-        _OptionCheckBox(
-          context,
-          'allow-remote-toolbar-docking-any-edge',
-          kOptionAllowMultiEdgeToolbarDock,
-          isServer: false,
-          update: (_) {
-            reloadAllWindows();
-          },
-        ),
       if (!isWeb && !outgoingOnly)
         _OptionCheckBox(context, 'Adaptive bitrate', kOptionEnableAbr),
       if (!isWeb) wallpaper(),
@@ -601,20 +532,6 @@ class _GeneralState extends State<_General> {
             ),
           ),
       ],
-      if (!isWeb && !bind.isCustomClient())
-        _OptionCheckBox(
-          context,
-          'Check for software update on startup',
-          kOptionEnableCheckUpdate,
-          isServer: false,
-        ),
-      if (showAutoUpdate)
-        _OptionCheckBox(
-          context,
-          'Auto update',
-          kOptionAllowAutoUpdate,
-          isServer: true,
-        ),
       if (isWindows && !outgoingOnly)
         _OptionCheckBox(
           context,
@@ -664,62 +581,6 @@ class _GeneralState extends State<_General> {
       ));
     }
 
-    if (!bind.isDisableAccount()) {
-      children.add(_OptionCheckBox(
-        context,
-        'note-at-conn-end-tip',
-        kOptionAllowAskForNoteAtEndOfConnection,
-        isServer: false,
-        optSetter: (key, value) async {
-          if (value && !gFFI.userModel.isLogin) {
-            final res = await loginDialog();
-            if (res != true) return;
-          }
-          await mainSetLocalBoolOption(key, value);
-        },
-      ));
-    }
-    children.add(_OptionCheckBox(
-      context,
-      'Show monitor switch button on the main toolbar',
-      kOptionAllowMonitorSwitchMainToolbar,
-      isServer: false,
-      update: (enabled) async {
-        if (!enabled) {
-          await mainSetLocalBoolOption(
-              kOptionAllowMonitorSwitchMinToolbar, false);
-        }
-        if (mounted) setState(() {});
-        reloadAllWindows();
-        if (enabled) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            final ctx = _minToolbarOptionKey.currentContext;
-            if (ctx != null) {
-              Scrollable.ensureVisible(
-                ctx,
-                alignment: 0.5,
-                duration: const Duration(milliseconds: 250),
-                curve: Curves.easeInOut,
-              );
-            }
-          });
-        }
-      },
-    ));
-    if (mainGetLocalBoolOptionSync(kOptionAllowMonitorSwitchMainToolbar)) {
-      children.add(KeyedSubtree(
-        key: _minToolbarOptionKey,
-        child: _OptionCheckBox(
-          context,
-          'Show on the minimized toolbar',
-          kOptionAllowMonitorSwitchMinToolbar,
-          isServer: false,
-          update: (_) {
-            reloadAllWindows();
-          },
-        ).marginOnly(left: _kCheckBoxLeftMargin * 3),
-      ));
-    }
     return _Card(title: 'Other', children: children);
   }
 
@@ -1045,12 +906,14 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             preventMouseKeyBuilder(
               block: locked,
               child: Column(children: [
-                permissions(context),
                 password(context),
-                _Card(title: '2FA', children: [tfa()]),
-                if (!isChangeIdDisabled())
-                  _Card(title: 'ID', children: [changeId()]),
-                more(context),
+                permissions(context),
+                _Advanced(children: [
+                  _Card(title: '2FA', children: [tfa()]),
+                  if (!isChangeIdDisabled())
+                    _Card(title: 'ID', children: [changeId()]),
+                  more(context),
+                ]),
               ]),
             ),
           ],
@@ -1153,15 +1016,16 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               child: _OptionCheckBox(context, "Enable trusted devices",
                   kOptionEnableTrustedDevices,
                   optSetter: (key, value) async {
-                try {
-                  await mainSetBoolOption(key, value);
-                } catch (error) {
-                  showToast(error.toString());
-                }
-              },
-                  enabled: !locked, update: (v) {
-                setState(() {});
-              }),
+                    try {
+                      await mainSetBoolOption(key, value);
+                    } catch (error) {
+                      showToast(error.toString());
+                    }
+                  },
+                  enabled: !locked,
+                  update: (v) {
+                    setState(() {});
+                  }),
             ),
           ),
           if (mainGetBoolOptionSync(kOptionEnableTrustedDevices))
@@ -1244,9 +1108,9 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               'view',
             ],
             values: [
-              translate('Custom'),
-              translate('Full Access'),
-              translate('Screen Share'),
+              settingText('Custom'),
+              settingText('Full Access'),
+              settingText('Screen Share'),
             ],
             enabled: enabled && !isOptionFixed(kOptionAccessMode),
             initialKey: initialKey,
@@ -1312,9 +1176,9 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             kUseBothPasswords,
           ];
           List<String> passwordValues = [
-            translate('Use one-time password'),
-            translate('Use permanent password'),
-            translate('Use both passwords'),
+            settingText('Use one-time password'),
+            settingText('Use permanent password'),
+            settingText('Use both passwords'),
           ];
           bool tmpEnabled = model.verificationMethod != kUsePermanentPassword;
           bool permEnabled = model.verificationMethod != kUseTemporaryPassword;
@@ -1400,7 +1264,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                     .marginOnly(right: 5),
                 Expanded(
                     child: Text(
-                  translate('Numeric one-time password'),
+                  settingText('Numeric one-time password'),
                   style: TextStyle(
                       color: disabledTextColor(context, isNumOPTChangable)),
                 ))
@@ -1417,9 +1281,9 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             defaultOptionApproveMode
           ];
           final modeValues = [
-            translate('Accept sessions via password'),
-            translate('Accept sessions via click'),
-            translate('Accept sessions via both'),
+            settingText('Accept sessions via password'),
+            settingText('Accept sessions via click'),
+            settingText('Accept sessions via both'),
           ];
           var modeInitialKey = model.approveMode;
           if (!modeKeys.contains(modeInitialKey)) {
@@ -1867,7 +1731,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                   child: Row(
                     children: [
                       Text(
-                        translate(title),
+                        settingText(title),
                         style: TextStyle(fontSize: _kContentFontSize),
                       ),
                       SizedBox(width: 5),
@@ -1886,7 +1750,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
               ],
             )
           : Text(
-              translate(title),
+              settingText(title),
               style: TextStyle(fontSize: _kContentFontSize),
             );
 
@@ -2035,13 +1899,16 @@ class _DisplayState extends State<_Display> {
     final scrollController = ScrollController();
     return ListView(controller: scrollController, children: [
       viewStyle(context),
-      scrollStyle(context),
       imageQuality(context),
-      codec(context),
-      if (isDesktop) trackpadSpeed(context),
-      if (shouldShowKeyboardModeSetting()) keyboardMode(),
-      if (!isWeb) privacyModeImpl(context),
       other(context),
+      _Advanced(children: [
+        if (shouldShowKeyboardModeSetting()) keyboardMode(),
+        if (!isWeb) privacyModeImpl(context),
+        scrollStyle(context),
+        if (isDesktop) trackpadSpeed(context),
+        codec(context),
+        other(context, advanced: true),
+      ]),
     ]).marginOnly(bottom: _kListViewBottomMargin);
   }
 
@@ -2295,119 +2162,40 @@ class _DisplayState extends State<_Display> {
       setState(() {});
     }
 
-    return GestureDetector(
-        child: Row(
-          children: [
-            Checkbox(
-                    value: value,
-                    onChanged: isOptFixed ? null : (_) => onChanged(!value))
-                .marginOnly(right: 5),
-            Expanded(
-              child: Text(translate(label)),
-            )
-          ],
-        ).marginOnly(left: _kCheckBoxLeftMargin),
-        onTap: isOptFixed ? null : () => onChanged(!value));
-  }
-
-  Widget other(BuildContext context) {
-    final children =
-        otherDefaultSettings().map((e) => otherRow(e.$1, e.$2)).toList();
-    return _Card(title: 'Other Default Options', children: children);
-  }
-}
-
-class _Account extends StatefulWidget {
-  const _Account({Key? key}) : super(key: key);
-
-  @override
-  State<_Account> createState() => _AccountState();
-}
-
-class _AccountState extends State<_Account> {
-  @override
-  Widget build(BuildContext context) {
-    final scrollController = ScrollController();
-    return ListView(
-      controller: scrollController,
-      children: [
-        _Card(title: 'Account', children: [accountAction(), useInfo()]),
-      ],
-    ).marginOnly(bottom: _kListViewBottomMargin);
-  }
-
-  Widget accountAction() {
-    return Obx(() => _Button(
-        gFFI.userModel.userName.value.isEmpty
-            ? 'Login'
-            : '${translate('Logout')} (${gFFI.userModel.accountLabelWithHandle})',
-        () => {
-              gFFI.userModel.userName.value.isEmpty
-                  ? loginDialog()
-                  : logOutConfirmDialog()
-            }));
-  }
-
-  Widget useInfo() {
-    return Obx(() => Offstage(
-          offstage: gFFI.userModel.userName.value.isEmpty,
-          child: Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Builder(builder: (context) {
-              final avatarWidget = _buildUserAvatar();
-              return Row(
-                children: [
-                  if (avatarWidget != null) avatarWidget,
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          gFFI.userModel.displayNameOrUserName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        SelectionArea(
-                          child: Text(
-                            '@${gFFI.userModel.userName.value}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              color:
-                                  Theme.of(context).textTheme.bodySmall?.color,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              );
-            }),
-          ),
-        )).marginOnly(left: 18, top: 16);
-  }
-
-  Widget? _buildUserAvatar() {
-    // Resolve relative avatar path at display time
-    final avatar =
-        bind.mainResolveAvatarUrl(avatar: gFFI.userModel.avatar.value);
-    return buildAvatarWidget(
-      avatar: avatar,
-      size: 44,
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: isOptFixed ? null : () => onChanged(!value),
+      child: Row(children: [
+        Expanded(
+            child: Text(settingText(label),
+                style: const TextStyle(fontSize: _kContentFontSize))),
+        const SizedBox(width: 12),
+        Switch(value: value, onChanged: isOptFixed ? null : onChanged),
+      ]),
     );
   }
+
+  /// Do que a barra do RustDesk mostrava, a nossa não tem.
+  static const _gone = {
+    kKeyShowMonitorsToolbar,
+    kOptionCollapseToolbar,
+    kOptionTerminalPersistent,
+    kOptionAllowTerminalClipboardWrite,
+  };
+  static const _common = {
+    kOptionViewOnly,
+    kOptionDisableAudio,
+    kOptionLockAfterSessionEnd,
+    kOptionPrivacyMode,
+    kKeyReverseMouseWheel,
+  };
+
+  Widget other(BuildContext context, {bool advanced = false}) =>
+      _Card(title: advanced ? 'Other' : 'Other Default Options', children: [
+        for (final (label, key) in otherDefaultSettings())
+          if (!_gone.contains(key) && _common.contains(key) != advanced)
+            otherRow(label, key),
+      ]);
 }
 
 class _Checkbox extends StatefulWidget {
@@ -2637,75 +2425,52 @@ class _AboutState extends State<_About> {
       final buildDate = data['buildDate'].toString();
       final fingerprint = data['fingerprint'].toString();
       final myId = data['myId'].toString();
-      const linkStyle = TextStyle(decoration: TextDecoration.underline);
       final scrollController = ScrollController();
       return SingleChildScrollView(
         controller: scrollController,
-        child: _Card(title: translate('About RustDesk'), children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(
-                height: 8.0,
-              ),
-              SelectionArea(
-                  child: Text('${translate('Version')}: $version')
-                      .marginSymmetric(vertical: 4.0)),
-              SelectionArea(
-                  child: Text('${translate('Build Date')}: $buildDate')
-                      .marginSymmetric(vertical: 4.0)),
-              if (!isWeb)
+        child: _Card(title: 'Sobre o Ao Lado', children: [
+          Builder(builder: (context) {
+            final c = AoLadoColors.of(context);
+            line(String label, String value) => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 3),
+                  child: SelectionArea(
+                    child: Text.rich(TextSpan(children: [
+                      TextSpan(
+                          text: '$label  ', style: TextStyle(color: c.muted)),
+                      TextSpan(text: value),
+                    ])),
+                  ),
+                );
+            link(String text, String url) => TextButton(
+                style: TextButton.styleFrom(padding: EdgeInsets.zero),
+                onPressed: () => launchUrlString(url),
+                child: Text(text));
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                line('Código deste computador', myId),
+                line('Versão do motor', version),
+                line('Gerado em', buildDate),
+                if (!isWeb) line('Impressão digital', fingerprint),
+                const SizedBox(height: 14),
+                Text(
+                    'O Ao Lado é uma versão modificada do RustDesk 1.5.5, programa livre sob a licença AGPL-3.0.',
+                    style: TextStyle(color: c.ink)),
+                Wrap(spacing: 16, children: [
+                  link('Ler a licença',
+                      'https://www.gnu.org/licenses/agpl-3.0.html'),
+                  link(
+                      'Ver o RustDesk', 'https://github.com/rustdesk/rustdesk'),
+                ]),
+                const SizedBox(height: 6),
                 SelectionArea(
-                    child: Text('${translate('Fingerprint')}: $fingerprint')
-                        .marginSymmetric(vertical: 4.0)),
-              SelectionArea(
-                  child: Text('${translate('ID')}: $myId')
-                      .marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://www.gnu.org/licenses/agpl-3.0.html');
-                  },
                   child: Text(
-                    'Licença AGPL-3.0',
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://github.com/rustdesk/rustdesk');
-                  },
-                  child: Text(
-                    'Versão modificada do RustDesk 1.5.5',
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              Container(
-                decoration: const BoxDecoration(color: MyTheme.accent),
-                padding:
-                    const EdgeInsets.symmetric(vertical: 24, horizontal: 8),
-                child: SelectionArea(
-                    child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n$license',
-                            style: const TextStyle(color: Colors.white),
-                          ),
-                          Text(
-                            translate('Slogan_tip'),
-                            style: TextStyle(
-                                fontWeight: FontWeight.w800,
-                                color: Colors.white),
-                          )
-                        ],
-                      ),
-                    ),
-                  ],
-                )),
-              ).marginSymmetric(vertical: 4.0)
-            ],
-          ).marginOnly(left: _kContentHMargin)
+                      'RustDesk: copyright © ${DateTime.now().year} Purslane Tech Pte. Ltd. $license',
+                      style: TextStyle(color: c.muted, fontSize: 13)),
+                ),
+              ],
+            );
+          }),
         ]),
       );
     });
@@ -2718,39 +2483,76 @@ class _AboutState extends State<_About> {
 
 // ignore: non_constant_identifier_names
 Widget _Card(
-    {required String title,
-    required List<Widget> children,
-    List<Widget>? title_suffix}) {
-  return Row(
-    children: [
-      Flexible(
-        child: SizedBox(
-          width: _kCardFixedWidth,
-          child: Card(
+        {required String title,
+        required List<Widget> children,
+        List<Widget>? title_suffix}) =>
+    Builder(builder: (context) {
+      final c = AoLadoColors.of(context);
+      return Align(
+        alignment: Alignment.topLeft,
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: _kCardFixedWidth),
+          margin: const EdgeInsets.fromLTRB(_kCardLeftMargin, 14, 24, 0),
+          padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
+          decoration: BoxDecoration(
+            color: c.surface,
+            border: Border.all(color: c.line),
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Material(
+            type: MaterialType.transparency,
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                        child: Text(
-                      translate(title),
-                      textAlign: TextAlign.start,
-                      style: const TextStyle(
-                        fontSize: _kTitleFontSize,
-                      ),
-                    )),
-                    ...?title_suffix
-                  ],
-                ).marginOnly(left: _kContentHMargin, top: 10, bottom: 10),
-                ...children
-                    .map((e) => e.marginOnly(top: 4, right: _kContentHMargin)),
+                Row(children: [
+                  Expanded(
+                      child: Text(settingText(title),
+                          style: TextStyle(
+                              color: c.ink,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600))),
+                  ...?title_suffix
+                ]),
+                const SizedBox(height: 6),
+                ...children.map((e) => e.marginOnly(top: 4)),
               ],
-            ).marginOnly(bottom: 10),
-          ).marginOnly(left: _kCardLeftMargin, top: 15),
+            ),
+          ),
         ),
-      ),
-    ],
-  );
+      );
+    });
+
+/// O que quase ninguém precisa mexer fica recolhido.
+class _Advanced extends StatefulWidget {
+  const _Advanced({required this.children});
+  final List<Widget> children;
+
+  @override
+  State<_Advanced> createState() => _AdvancedState();
+}
+
+class _AdvancedState extends State<_Advanced> {
+  bool _open = false;
+
+  @override
+  Widget build(BuildContext context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 24, 0),
+              child: TextButton.icon(
+                onPressed: () => setState(() => _open = !_open),
+                icon: Icon(_open ? Icons.expand_less : Icons.expand_more),
+                label:
+                    Text(_open ? 'Esconder o avançado' : 'Mostrar o avançado'),
+              ),
+            ),
+          ),
+          if (_open) ...widget.children,
+        ],
+      );
 }
 
 // ignore: non_constant_identifier_names
@@ -2799,43 +2601,33 @@ Widget _OptionCheckBox(
     enabled = false;
   }
 
-  return GestureDetector(
+  final canChange = enabled && !isOptFixed;
+  return InkWell(
+    borderRadius: BorderRadius.circular(8),
+    onTap: canChange ? () => onChanged(!ref.value) : null,
     child: Obx(
       () => Row(
         children: [
-          Checkbox(
-                  value: ref.value,
-                  onChanged: enabled && !isOptFixed ? onChanged : null)
-              .marginOnly(right: 5),
-          Offstage(
-            offstage: !ref.value || checkedIcon == null,
-            child: checkedIcon?.marginOnly(right: 5),
-          ),
-          // Without `trailing`, keep the original Expanded(Text) layout.
-          if (trailing == null)
-            Expanded(
+          Expanded(
+            child: Row(children: [
+              Flexible(
                 child: Text(
-              translate(label),
-              style: TextStyle(color: disabledTextColor(context, enabled)),
-            ))
-          else ...[
-            Flexible(
-              child: Text(
-                translate(label),
-                style: TextStyle(color: disabledTextColor(context, enabled)),
+                  settingText(label),
+                  style: TextStyle(
+                      fontSize: _kContentFontSize,
+                      color: disabledTextColor(context, enabled)),
+                ),
               ),
-            ),
-            trailing,
-            const Spacer(),
-          ],
+              if (trailing != null) trailing,
+              if (ref.value && checkedIcon != null)
+                checkedIcon.marginOnly(left: 6),
+            ]),
+          ),
+          const SizedBox(width: 12),
+          Switch(value: ref.value, onChanged: canChange ? onChanged : null),
         ],
       ),
-    ).marginOnly(left: _kCheckBoxLeftMargin),
-    onTap: enabled && !isOptFixed
-        ? () {
-            onChanged(!ref.value);
-          }
-        : null,
+    ),
   );
 }
 
@@ -2858,7 +2650,7 @@ Widget _Radio<T>(BuildContext context,
       children: [
         Radio<T>(value: value, groupValue: groupValue, onChanged: onChange2),
         Expanded(
-          child: Text(translate(label),
+          child: Text(settingText(label),
                   overflow: autoNewLine ? null : TextOverflow.ellipsis,
                   style: TextStyle(
                       fontSize: _kContentFontSize,
@@ -2866,7 +2658,7 @@ Widget _Radio<T>(BuildContext context,
               .marginOnly(left: 5),
         ),
       ],
-    ).marginOnly(left: _kRadioLeftMargin),
+    ),
     onTap: () => onChange2?.call(value),
   );
 }
@@ -3049,7 +2841,7 @@ Widget _Button(String label, Function() onPressed,
   var button = ElevatedButton(
     onPressed: enabled ? onPressed : null,
     child: Text(
-      translate(label),
+      settingText(label),
     ).marginSymmetric(horizontal: 15),
     style: style,
   );
@@ -3071,7 +2863,7 @@ Widget _SubButton(String label, Function() onPressed, [bool enabled = true]) {
       ElevatedButton(
         onPressed: enabled ? onPressed : null,
         child: Text(
-          translate(label),
+          settingText(label),
         ).marginSymmetric(horizontal: 15),
       ),
     ],
@@ -3084,7 +2876,7 @@ Widget _SubLabeledWidget(BuildContext context, String label, Widget child,
   return Row(
     children: [
       Text(
-        '${translate(label)}: ',
+        '${settingText(label)}: ',
         style: TextStyle(color: disabledTextColor(context, enabled)),
       ),
       SizedBox(
@@ -3118,7 +2910,7 @@ Widget _lock(
                               Icons.security_sharp,
                               size: 20,
                             ),
-                            Text(translate(label)).marginOnly(left: 5),
+                            Text(settingText(label)).marginOnly(left: 5),
                           ]).marginSymmetric(vertical: 2)),
                   onPressed: () async {
                     final unlockPin = bind.mainGetUnlockPin();
@@ -3158,7 +2950,7 @@ _LabeledTextField(
           Padding(
             padding: const EdgeInsets.only(right: 10),
             child: Text(
-              '${translate(label)}:',
+              '${settingText(label)}:',
               textAlign: TextAlign.right,
               style: TextStyle(
                 fontSize: 16,

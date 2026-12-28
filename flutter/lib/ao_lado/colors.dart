@@ -56,6 +56,12 @@ class AoLadoColors {
     dangerSoft: Color(0xFF45150F),
   );
 
+  /// O trilho da chave ligada, onde a bolinha é branca nos dois modos.
+  Color get hereTrack => const Color(0xFF17806B);
+
   static AoLadoColors of(BuildContext context) =>
-      Theme.of(context).brightness == Brightness.dark ? _dark : _light;
+      byBrightness(Theme.of(context).brightness);
+
+  static AoLadoColors byBrightness(Brightness brightness) =>
+      brightness == Brightness.dark ? _dark : _light;
 }

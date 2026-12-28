@@ -53,6 +53,11 @@ pub fn brand() {
         .write()
         .unwrap()
         .insert("view_style".to_owned(), "adaptive".to_owned());
+    // A conta é a do Ao Lado; a do RustDesk pediria outra senha a quem já entrou.
+    config::HARD_SETTINGS
+        .write()
+        .unwrap()
+        .insert("disable-account".to_owned(), "Y".to_owned());
     // O crédito ao RustDesk fica em Ajustes, Sobre.
     config::BUILTIN_SETTINGS
         .write()

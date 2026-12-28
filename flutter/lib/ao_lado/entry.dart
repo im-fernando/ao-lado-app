@@ -17,9 +17,9 @@ class AoLadoWindow extends StatefulWidget {
       {super.key,
       required this.byCode,
       required this.notice,
-      required this.onSettings});
+      required this.settings});
   final Widget byCode, notice;
-  final VoidCallback onSettings;
+  final WidgetBuilder settings;
 
   @override
   State<AoLadoWindow> createState() => _AoLadoWindowState();
@@ -67,7 +67,7 @@ class _AoLadoWindowState extends State<AoLadoWindow> {
       code: gFFI.serverModel.serverId,
       password: gFFI.serverModel.serverPasswd,
       onNewPassword: () => bind.mainUpdateTemporaryPassword(),
-      onSettings: widget.onSettings,
+      settings: widget.settings,
       onSite: (url) => launchUrl(Uri.parse(url)),
       notice: widget.notice,
     );

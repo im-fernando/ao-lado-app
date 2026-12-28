@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'package:auto_size_text/auto_size_text.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/ao_lado/entry.dart';
+import 'package:flutter_hbb/ao_lado/widgets.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
@@ -24,7 +25,6 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
-import '../widgets/button.dart';
 
 class DesktopHomePage extends StatefulWidget {
   const DesktopHomePage({Key? key}) : super(key: key);
@@ -65,7 +65,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         child: AoLadoWindow(
           byCode: ConnectionPage(),
           notice: Obx(() => buildHelpCards(stateGlobal.updateUrl.value)),
-          onSettings: DesktopTabPage.onAddSetting,
+          settings: (_) => DesktopSettingPage(
+              key: const ValueKey(kTabLabelSettingPage),
+              initialTabkey: DesktopTabPage.settingsPage),
         ),
       );
     }
@@ -628,95 +630,29 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       }
     }
 
-    return Stack(
-      children: [
-        Container(
-          margin: EdgeInsets.fromLTRB(
-              12, marginTop, 12, bind.isIncomingOnly() ? marginTop : 12),
-          child: Container(
-              decoration: BoxDecoration(
-                color: MyTheme.accent,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              padding: EdgeInsets.all(16),
-              child: Column(
-                  mainAxisAlignment: MainAxisAlignment.start,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: (title.isNotEmpty
-                          ? <Widget>[
-                              Center(
-                                  child: Text(
-                                translate(title),
-                                style: TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 15),
-                              ).marginOnly(bottom: 6)),
-                            ]
-                          : <Widget>[]) +
-                      <Widget>[
-                        if (content.isNotEmpty)
-                          Text(
-                            translate(content),
-                            style: TextStyle(
-                                height: 1.5,
-                                color: Colors.white,
-                                fontWeight: FontWeight.normal,
-                                fontSize: 13),
-                          ).marginOnly(bottom: 20)
-                      ] +
-                      (btnText.isNotEmpty
-                          ? <Widget>[
-                              Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    FixedWidthButton(
-                                      width: 150,
-                                      padding: 8,
-                                      isOutline: true,
-                                      text: translate(btnText),
-                                      textColor: Colors.white,
-                                      borderColor: Colors.white,
-                                      textSize: 20,
-                                      radius: 10,
-                                      onTap: onPressed,
-                                    )
-                                  ])
-                            ]
-                          : <Widget>[]) +
-                      (help != null
-                          ? <Widget>[
-                              Center(
-                                  child: InkWell(
-                                      onTap: () async =>
-                                          await launchUrl(Uri.parse(link!)),
-                                      child: Text(
-                                        translate(help),
-                                        style: TextStyle(
-                                            decoration:
-                                                TextDecoration.underline,
-                                            color: Colors.white,
-                                            fontSize: 12),
-                                      )).marginOnly(top: 6)),
-                            ]
-                          : <Widget>[]))),
-        ),
-        if (closeButton != null && closeButton == true)
-          Positioned(
-            top: 18,
-            right: 0,
-            child: IconButton(
-              icon: Icon(
-                Icons.close,
-                color: Colors.white,
-                size: 20,
-              ),
-              onPressed: closeCard,
-            ),
-          ),
-      ],
+    return SideCard(
+      title: title.isEmpty ? null : translate(title),
+      text: _cardTexts[content] ?? translate(content),
+      action: btnText.isEmpty ? null : _cardTexts[btnText] ?? translate(btnText),
+      onAction: onPressed,
+      onClose: closeButton == true ? closeCard : null,
     );
   }
+
+  static const _cardTexts = {
+    'install_tip':
+        'Instale para receber ajuda mesmo com a janela fechada e nas telas de administrador.',
+    'install_daemon_tip':
+        'Ligue o serviço para receber ajuda também com o computador bloqueado.',
+    'Install': 'Instalar',
+    'Click to upgrade': 'Atualizar',
+    'Your installation is lower version.':
+        'O Ao Lado instalado aqui é mais antigo que este.',
+    'wayland_experiment_tip':
+        'Este Linux usa Wayland: para receber ajuda aqui, entre na sessão X11.',
+    'Login screen using Wayland is not supported':
+        'Na tela de login deste Linux ninguém consegue entrar à distância.',
+  };
 
   @override
   void initState() {
