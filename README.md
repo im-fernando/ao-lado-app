@@ -12,7 +12,7 @@ computador. O computador confere sozinho e só libera o que o passe diz. Senha, 
 de abrir. Sem registro, funciona como o RustDesk.
 
 ```
-rustdesk.exe --registrar https://endereco-do-servidor CODIGO
+"C:\Program Files\RustDesk\rustdesk.exe" --registrar https://endereco-do-servidor CODIGO | more
 ```
 
 O código sai do site, em Adicionar computador. O comando pede o programa instalado e um terminal de administrador.

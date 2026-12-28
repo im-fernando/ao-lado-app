@@ -200,12 +200,12 @@ jobs:
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
           popd
           mkdir -p ./SignOutput
-          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/ao-lado-x86_64.exe
+          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/ao-lado-install.exe
 
       - name: Entregar
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ao-lado-windows
-          path: ./SignOutput/ao-lado-x86_64.exe
+          path: ./SignOutput/ao-lado-install.exe
           retention-days: 14
           if-no-files-found: error
