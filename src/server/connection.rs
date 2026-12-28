@@ -4272,8 +4272,8 @@ impl Connection<'_> {
                             }
                         }
                     }
-                    #[cfg(windows)]
                     Some(misc::Union::ElevationRequest(_)) if !self.ao_lado.can_control() => {}
+                    #[cfg(windows)]
                     Some(misc::Union::ElevationRequest(r)) => match r.union {
                         Some(elevation_request::Union::Direct(_)) => {
                             self.handle_elevation_request(portable_client::StartPara::Direct)
@@ -4297,10 +4297,10 @@ impl Connection<'_> {
                                 .map(|a| allow_err!(a.send(MediaData::AudioFormat(format))));
                         }
                     }
-                    #[cfg(feature = "flutter")]
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     // Trocar de lado abriria uma conexão sem passe no sentido contrário.
                     Some(misc::Union::SwitchSidesRequest(_)) if self.ao_lado.grant.is_some() => {}
+                    #[cfg(feature = "flutter")]
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     Some(misc::Union::SwitchSidesRequest(s)) => {
                         if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid.to_vec()[..]) {
                             if crate::server::insert_pending_switch_sides_uuid(
