@@ -30,6 +30,7 @@ class _LoginViewState extends State<LoginView> {
   final _password = TextEditingController();
   late String? _error = widget.notice;
   bool _busy = false;
+  late bool _showServer = widget.server.isEmpty;
 
   @override
   void dispose() {
@@ -42,7 +43,7 @@ class _LoginViewState extends State<LoginView> {
   Future<void> _submit() async {
     if (_busy) return;
     if ([_server, _email, _password].any((f) => f.text.trim().isEmpty)) {
-      setState(() => _error = 'Preencha os três campos.');
+      setState(() => _error = 'Preencha todos os campos.');
       return;
     }
     setState(() {
@@ -85,12 +86,14 @@ class _LoginViewState extends State<LoginView> {
                 Notice(_error!),
                 const SizedBox(height: 16),
               ],
-              LabeledField(
-                  label: 'Endereço do servidor',
-                  controller: _server,
-                  hint: 'https://',
-                  keyboard: TextInputType.url),
-              const SizedBox(height: 16),
+              if (_showServer) ...[
+                LabeledField(
+                    label: 'Endereço do servidor',
+                    controller: _server,
+                    hint: 'https://',
+                    keyboard: TextInputType.url),
+                const SizedBox(height: 16),
+              ],
               LabeledField(
                   label: 'E-mail',
                   controller: _email,
@@ -105,6 +108,12 @@ class _LoginViewState extends State<LoginView> {
               const SizedBox(height: 24),
               PrimaryButton(_busy ? 'Entrando…' : 'Entrar',
                   busy: _busy, onPressed: _submit),
+              const SizedBox(height: 8),
+              if (!_showServer)
+                TextButton(
+                    onPressed: () => setState(() => _showServer = true),
+                    child: Text('Usar outro servidor',
+                        style: TextStyle(color: c.muted))),
             ],
           ),
         ),

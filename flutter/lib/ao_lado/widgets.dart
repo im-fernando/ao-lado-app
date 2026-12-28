@@ -109,3 +109,22 @@ class LabeledField extends StatelessWidget {
     );
   }
 }
+
+class QuietButton extends StatelessWidget {
+  const QuietButton(this.label,
+      {super.key, required this.icon, this.onPressed});
+  final String label;
+  final IconData icon;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AoLadoColors.of(context);
+    return TextButton.icon(
+      onPressed: onPressed,
+      icon: Icon(icon, size: 18, color: c.here),
+      label: Text(label,
+          style: TextStyle(color: c.here, fontWeight: FontWeight.w600)),
+    );
+  }
+}

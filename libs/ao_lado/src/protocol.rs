@@ -79,13 +79,59 @@ pub fn normalize_api(address: &str) -> Result<String, String> {
     Ok(address.to_owned())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnrollError {
+    Code,
+    TooMany,
+    Network,
+    Server,
+    Save,
+}
+
+impl EnrollError {
+    const ALL: [Self; 5] = [
+        Self::Code,
+        Self::TooMany,
+        Self::Network,
+        Self::Server,
+        Self::Save,
+    ];
+
+    /// O registro roda num processo de administrador, e só isto volta para a tela.
+    pub fn exit_code(&self) -> i32 {
+        10 + Self::ALL.iter().position(|e| e == self).unwrap_or(0) as i32
+    }
+
+    pub fn from_exit_code(code: i32) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.exit_code() == code)
+    }
+
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Code => "Código inválido ou vencido. Gere outro no site.",
+            Self::TooMany => "Muitas tentativas. Espere um pouco.",
+            Self::Network => "Sem conexão com o servidor. Confira a internet e o endereço.",
+            Self::Server => "O servidor não respondeu como esperado. Tente de novo.",
+            Self::Save => "Não deu para gravar o registro neste computador.",
+        }
+    }
+}
+
+/// O código vira argumento de linha de comando: nada além de letra, número e hífen.
+pub fn normalize_code(code: &str) -> Option<String> {
+    let code: String = code.split_whitespace().collect();
+    let fine = (8..=40).contains(&code.len())
+        && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    fine.then_some(code)
+}
+
 pub fn enroll(
     transport: &impl Transport,
     api: &str,
     code: &str,
     engine_id: &str,
     os: &str,
-) -> Result<Registration, String> {
+) -> Result<Registration, EnrollError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Enrolled {
@@ -93,32 +139,31 @@ pub fn enroll(
         device_token: String,
         ticket_public_key: String,
     }
-    let api = normalize_api(api)?;
+    let api = normalize_api(api).map_err(|_| EnrollError::Network)?;
+    let code = normalize_code(code).ok_or(EnrollError::Code)?;
     let reply = transport.send(&Request {
         method: "POST",
         url: format!("{api}/api/devices/enroll"),
         authorization: None,
         cookie: None,
-        body: json!({ "code": code.trim(), "engineId": engine_id, "os": os }).to_string(),
-    })?;
+        body: json!({ "code": code, "engineId": engine_id, "os": os }).to_string(),
+    });
+    let reply = reply.map_err(|_| EnrollError::Network)?;
     if !(200..300).contains(&reply.status) {
         return Err(match reply.status {
-            400 | 401 | 404 | 409 | 410 => "Código inválido ou vencido. Gere outro no site.".into(),
-            429 => "Muitas tentativas. Espere um pouco.".into(),
-            status => format!("O servidor respondeu {status}. Tente de novo."),
+            400 | 401 | 404 | 409 | 410 => EnrollError::Code,
+            429 => EnrollError::TooMany,
+            _ => EnrollError::Server,
         });
     }
-    let enrolled: Enrolled =
-        serde_json::from_str(&reply.body).map_err(|_| "Resposta inesperada do servidor.")?;
+    let enrolled: Enrolled = serde_json::from_str(&reply.body).map_err(|_| EnrollError::Server)?;
     let registration = Registration {
         api,
         computer_id: enrolled.computer_id,
         device_token: enrolled.device_token,
         ticket_public_key: enrolled.ticket_public_key,
     };
-    registration
-        .public_key()
-        .ok_or("O servidor mandou uma chave inválida.")?;
+    registration.public_key().ok_or(EnrollError::Server)?;
     Ok(registration)
 }
 
@@ -262,10 +307,31 @@ mod tests {
 
     #[test]
     fn codigo_errado_e_chave_estranha_nao_registram() {
-        let wrong = Fake::new(401, "{}");
-        assert!(enroll(&wrong, "https://api.test", "x", "1", "w").is_err());
+        let try_code = |status, code| {
+            enroll(&Fake::new(status, "{}"), "https://api.test", code, "1", "w").unwrap_err()
+        };
+        assert_eq!(try_code(401, "ABCD-1234"), EnrollError::Code);
+        assert_eq!(try_code(429, "ABCD-1234"), EnrollError::TooMany);
+        assert_eq!(try_code(502, "ABCD-1234"), EnrollError::Server);
+        // Nem chega a sair: isto viraria outro argumento no processo de administrador.
+        assert_eq!(try_code(200, "ABCD 1234\" --x"), EnrollError::Code);
         let body = r#"{"computerId":"p","deviceToken":"t","ticketPublicKey":"AAAA"}"#;
-        assert!(enroll(&Fake::new(201, body), "https://api.test", "x", "1", "w").is_err());
+        assert!(enroll(
+            &Fake::new(201, body),
+            "https://api.test",
+            "ABCD-1234",
+            "1",
+            "w"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn o_motivo_atravessa_o_processo_de_administrador() {
+        for e in EnrollError::ALL {
+            assert_eq!(EnrollError::from_exit_code(e.exit_code()), Some(e));
+        }
+        assert_eq!(EnrollError::from_exit_code(0), None);
     }
 
     #[test]

@@ -2509,6 +2509,11 @@ pub fn elevate(arg: &str) -> ResultType<bool> {
     )
 }
 
+/// Roda este programa como administrador, espera terminar e devolve o código de saída.
+pub fn run_elevated_and_wait(parameters: &str) -> ResultType<u32> {
+    installer_shell::launch_elevated(&std::env::current_exe()?, parameters, false)?.wait()
+}
+
 pub fn run_as_system(arg: &str) -> ResultType<()> {
     let exe = std::env::current_exe()?.to_string_lossy().to_string();
     if impersonate_system::run_as_system(&exe, arg).is_err() {

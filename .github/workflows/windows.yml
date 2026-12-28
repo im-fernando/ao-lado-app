@@ -18,8 +18,23 @@ jobs:
   bridge:
     uses: ./.github/workflows/bridge.yml
 
+  # A janela que cobre a tela de lá. Sem ela, esconder a tela só funciona pelo monitor virtual.
+  esconder-tela:
+    uses: ./.github/workflows/esconder-tela.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+
   windows:
-    needs: [bridge]
+    needs: [bridge, esconder-tela]
+    env:
+      # Embutidos no programa (src/ao_lado.rs). Ficam nas variáveis do repositório.
+      AO_LADO_API: ${{ vars.AO_LADO_API }}
+      AO_LADO_RENDEZVOUS: ${{ vars.AO_LADO_RENDEZVOUS }}
+      AO_LADO_KEY: ${{ vars.AO_LADO_KEY }}
     runs-on: windows-2022
     timeout-minutes: 150
     steps:
@@ -191,13 +206,31 @@ jobs:
             ls -l ./libs/portable/Runner.res;
           fi
 
+      - name: Juntar a janela que esconde a tela
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: topmostwindow-artifacts-x64
+          path: ./rustdesk
+
+      # Uma peça que falta não derruba a geração sozinha: some um recurso, calado, em cada cliente.
+      - name: Conferir as peças
+        shell: bash
+        run: |
+          mv ./rustdesk/rustdesk.exe ./rustdesk/AoLado.exe
+          for f in AoLado.exe librustdesk.dll WindowInjection.dll usbmmidd_v2 data/flutter_assets/assets/fonts; do
+            [ -e "./rustdesk/$f" ] || { echo "::error::faltou $f"; exit 1; }
+          done
+          for v in AO_LADO_API AO_LADO_RENDEZVOUS AO_LADO_KEY; do
+            [ -n "${!v}" ] || { echo "::error::falta a variável $v"; exit 1; }
+          done
+
       - name: Build self-extracted executable
         shell: bash
         run: |
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
           pip3 install -r requirements.txt
-          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/AoLado.exe
           popd
           mkdir -p ./SignOutput
           mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/ao-lado-install.exe

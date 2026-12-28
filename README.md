@@ -11,14 +11,16 @@ Num computador **registrado**, a única entrada é um passe assinado pelo servid
 computador. O computador confere sozinho e só libera o que o passe diz. Senha, clique em "aceitar" e troca de lado deixam
 de abrir. Sem registro, funciona como o RustDesk.
 
+Para registrar: em **Este computador**, digite o código que o site mostra em Adicionar computador. Pela linha de comando,
+como administrador:
 ```
-"C:\Program Files\RustDesk\rustdesk.exe" --registrar https://endereco-do-servidor CODIGO | more
+"C:\Program Files\AoLado\AoLado.exe" --registrar https://endereco-do-servidor CODIGO | more
 ```
 
-O código sai do site, em Adicionar computador. O comando pede o programa instalado e um terminal de administrador.
+Quem entra usa **Computadores**: a conta do site, a lista por cliente e um botão. A cada conexão, inclusive a que volta
+depois de a internet cair, o app pede um passe novo ao servidor.
 
-Quem entra usa a aba **Computadores**: a conta do site, a lista por cliente e um botão. A cada conexão, inclusive a que
-volta depois de a internet cair, o app pede um passe novo ao servidor.
+O programa instala com nome, pasta e serviço próprios (`AoLado`), e convive com o RustDesk no mesmo computador.
 
 ## Onde fica cada coisa
 
@@ -30,4 +32,6 @@ volta depois de a internet cair, o app pede um passe novo ao servidor.
 
 ## Gerar o programa
 
-Pelo GitHub, em Actions, "Programa do Windows". Só roda quando pedido.
+Pelo GitHub, em Actions, "Programa do Windows". Só roda quando pedido. O endereço da API, o servidor
+de encontro e a chave pública dele entram pelas variáveis `AO_LADO_API`, `AO_LADO_RENDEZVOUS` e `AO_LADO_KEY` do
+repositório.

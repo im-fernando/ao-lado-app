@@ -67,6 +67,18 @@ class Computer {
       );
 }
 
+/// Este computador, do ponto de vista da equipe.
+class Here {
+  Here({required this.registered, required this.canRegister, this.server = ''});
+  final bool registered;
+
+  /// Só com o programa instalado, e por enquanto só no Windows.
+  final bool canRegister;
+
+  /// O servidor que veio com o programa.
+  final String server;
+}
+
 class AoLadoClient {
   AoLadoClient(this._ask);
   final Future<String> Function(String request) _ask;
@@ -84,6 +96,18 @@ class AoLadoClient {
 
   Future<void> login(String api, String email, String password) =>
       _call('login', {'api': api, 'email': email, 'password': password});
+
+  Future<Here> here() async {
+    final h = await _call('here');
+    return Here(
+        registered: h['registered'] == true,
+        canRegister: h['canRegister'] == true,
+        server: h['server'] ?? '');
+  }
+
+  /// O Windows pede permissão de administrador no meio.
+  Future<void> register(String api, String code) =>
+      _call('register', {'api': api, 'code': code});
 
   Future<void> logout() => _call('logout');
 

@@ -41,6 +41,8 @@ class Core {
   List<Object> computers = [];
   Map<String, Object?>? enterReply;
   Completer<void>? hold;
+  bool registered = false, canRegister = true;
+  Map<String, Object?> registerReply = {'ok': null};
   final asked = <Map<String, dynamic>>[];
 
   Future<String> ask(String request) async {
@@ -62,9 +64,22 @@ class Core {
           }
         },
       'computers' => {'ok': computers},
+      'here' => {
+          'ok': {
+            'registered': registered,
+            'canRegister': canRegister,
+            'server': 'https://ao.test'
+          }
+        },
+      'register' => _register(),
       'enter' => await _enter(),
       _ => throw StateError('pedido não previsto: $r'),
     });
+  }
+
+  Map<String, Object?> _register() {
+    registered = registerReply.containsKey('ok');
+    return registerReply;
   }
 
   Future<Map<String, Object?>> _enter() async {

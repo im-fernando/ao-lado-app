@@ -4,11 +4,11 @@ use ao_lado::{
     access::{Grant, Switches},
     account::{Account, Saved, Way},
     device,
-    protocol::{self, Reply, Request, Transport},
+    protocol::{self, EnrollError, Reply, Request, Transport},
     worker::Host,
 };
 use hbb_common::{
-    config::{Config, LocalConfig},
+    config::{self, Config, LocalConfig},
     log,
     password_security::{decrypt_str_or_original, encrypt_str_or_original},
     protobuf::Enum,
@@ -24,6 +24,35 @@ pub use ao_lado::{
 
 lazy_static::lazy_static! {
     pub static ref HOST: Host = Host::new(device::default_path());
+}
+
+/// O nome para gente ler.
+pub const DISPLAY_NAME: &str = "Ao Lado";
+/// O nome do programa, do serviço e das pastas. O instalador do RustDesk não aceita espaço.
+const APP_NAME: &str = "AoLado";
+/// Vêm da geração do programa (`.github/workflows/windows.yml`). Vazios, valem os do RustDesk.
+const DEFAULT_API: Option<&str> = option_env!("AO_LADO_API");
+const DEFAULT_RENDEZVOUS: Option<&str> = option_env!("AO_LADO_RENDEZVOUS");
+const DEFAULT_KEY: Option<&str> = option_env!("AO_LADO_KEY");
+
+/// Chamado antes de qualquer leitura de configuração: a pasta e o serviço saem do nome.
+pub fn brand() {
+    *config::APP_NAME.write().unwrap() = APP_NAME.to_owned();
+    let mut defaults = config::DEFAULT_SETTINGS.write().unwrap();
+    for (key, value) in [
+        ("custom-rendezvous-server", DEFAULT_RENDEZVOUS),
+        ("relay-server", DEFAULT_RENDEZVOUS),
+        ("key", DEFAULT_KEY),
+    ] {
+        if let Some(value) = value.filter(|v| !v.is_empty()) {
+            defaults.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    // O crédito ao RustDesk fica em Ajustes, Sobre.
+    config::BUILTIN_SETTINGS
+        .write()
+        .unwrap()
+        .insert("hide-powered-by-me".to_owned(), "Y".to_owned());
 }
 
 pub struct Http(reqwest::blocking::Client);
@@ -95,17 +124,64 @@ pub fn start() {
     });
 }
 
+/// `--registrar <endereço> <código>`, num processo de administrador.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-/// `--registrar <endereço> <código>`. Devolve a frase para mostrar.
-pub fn enroll(api: &str, code: &str) -> String {
-    let done = Http::new().and_then(|http| {
-        protocol::enroll(&http, api, code, &crate::ipc::get_id(), &os_name())
-            .and_then(|r| device::save(&device::default_path(), &r).map_err(|e| e.to_string()))
-    });
-    match done {
+pub fn enroll(api: &str, code: &str) -> Result<(), EnrollError> {
+    let http = Http::new().map_err(|_| EnrollError::Network)?;
+    let registration = protocol::enroll(&http, api, code, &crate::ipc::get_id(), &os_name())?;
+    device::save(&device::default_path(), &registration).map_err(|e| {
+        log::error!("Ao Lado: registro não gravado: {}", e);
+        EnrollError::Save
+    })
+}
+
+pub fn describe(outcome: &Result<(), EnrollError>) -> String {
+    match outcome {
         Ok(()) => "Computador registrado. A partir de agora só se entra pelo Ao Lado.".to_owned(),
-        Err(e) => format!("Não deu para registrar: {e}"),
+        Err(e) => format!("Não deu para registrar: {}", e.message()),
     }
+}
+
+pub fn exit_code(outcome: &Result<(), EnrollError>) -> i32 {
+    outcome.as_ref().map_or_else(EnrollError::exit_code, |_| 0)
+}
+
+/// Pela tela: pede permissão de administrador ao Windows e espera o resultado.
+fn enroll_from_ui(api: &str, code: &str) -> Result<(), String> {
+    let api = protocol::normalize_api(api)?;
+    let code = protocol::normalize_code(code).ok_or(EnrollError::Code.message())?;
+    #[cfg(windows)]
+    {
+        let exit =
+            crate::platform::windows::run_elevated_and_wait(&format!("--registrar {api} {code}"))
+                .map_err(|e| {
+                log::error!("Ao Lado: registro sem permissão: {}", e);
+                "O Windows não deu permissão de administrador.".to_owned()
+            })?;
+        match EnrollError::from_exit_code(exit as i32) {
+            Some(e) => Err(e.message().to_owned()),
+            None if exit == 0 && HOST.requires_ticket() => Ok(()),
+            None => Err(EnrollError::Server.message().to_owned()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (api, code);
+        Err("Por enquanto, só computador com Windows entra na equipe.".to_owned())
+    }
+}
+
+/// O que a tela precisa saber deste computador.
+fn here() -> serde_json::Value {
+    #[cfg(windows)]
+    let can_register = crate::platform::is_installed();
+    #[cfg(not(windows))]
+    let can_register = false;
+    serde_json::json!({
+        "registered": HOST.requires_ticket(),
+        "canRegister": can_register,
+        "server": DEFAULT_API.unwrap_or_default(),
+    })
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -219,6 +295,11 @@ pub fn ask(request: &str) -> String {
     let text = |key: &str| request[key].as_str().unwrap_or_default();
     match text("do") {
         "state" => reply(Ok(json!({ "signedIn": account.signed_in() }))),
+        "here" => reply(Ok(here())),
+        "register" => match enroll_from_ui(text("api"), text("code")) {
+            Ok(()) => reply(Ok(Value::Null)),
+            Err(e) => json!({ "error": e, "signedOut": false }).to_string(),
+        },
         "login" => reply(
             account
                 .login(text("api"), text("email"), text("password"))
