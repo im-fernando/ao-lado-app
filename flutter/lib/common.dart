@@ -3342,7 +3342,9 @@ Widget buildErrorBanner(BuildContext context,
 }
 
 String getDesktopTabLabel(String peerId, String alias) {
-  String label = alias.isEmpty ? peerId : alias;
+  // Ao Lado: o nome que a equipe deu basta. O nome do Windows só entra quando não há outro.
+  if (alias.isNotEmpty) return alias;
+  String label = peerId;
   try {
     String peer = bind.mainGetPeerSync(id: peerId);
     Map<String, dynamic> config = jsonDecode(peer);

@@ -6,7 +6,8 @@ import 'client.dart';
 import 'colors.dart';
 import 'widgets.dart';
 
-typedef Connect = void Function(String engineId, {required bool files});
+typedef Connect = void Function(String engineId,
+    {required String name, required bool files});
 
 String _plain(String text) {
   const from = 'áàâãäéèêëíìîïóòôõöúùûüç';
@@ -119,7 +120,7 @@ class _ComputersViewState extends State<ComputersView> {
     try {
       final engine = await widget.client.enter(_current!.id, computer.id,
           passwordId: option?.passwordId, secret: secret, save: save);
-      if (mounted) widget.onConnect(engine, files: files);
+      if (mounted) widget.onConnect(engine, name: computer.name, files: files);
       if (save != null) unawaited(_load());
       return true;
     } on AoLadoError catch (e) {

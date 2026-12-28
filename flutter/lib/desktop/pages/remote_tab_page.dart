@@ -4,6 +4,9 @@ import 'dart:ui' as ui;
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/ao_lado/colors.dart';
+import 'package:flutter_hbb/ao_lado/session_entry.dart';
+import 'package:flutter_hbb/ao_lado/session_frame.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -131,92 +134,96 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
 
   @override
   Widget build(BuildContext context) {
-    final child = Scaffold(
-      backgroundColor: Theme.of(context).colorScheme.background,
-      body: DesktopTab(
-        controller: tabController,
-        onWindowCloseButton: handleWindowCloseButton,
-        tail: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _RelativeMouseModeHint(tabController: tabController),
-            const AddButton(),
-          ],
-        ),
-        selectedBorderColor: MyTheme.accent,
-        pageViewBuilder: (pageView) => pageView,
-        labelGetter: DesktopTab.tablabelGetter,
-        tabBuilder: (key, icon, label, themeConf) => Obx(() {
-          final connectionType = ConnectionTypeState.find(key);
-          if (!connectionType.isValid()) {
-            return Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+    final child = Theme(
+        data: sessionTheme(),
+        child: Scaffold(
+          backgroundColor: SessionColors.bar,
+          body: DesktopTab(
+            controller: tabController,
+            onWindowCloseButton: handleWindowCloseButton,
+            tail: Row(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                icon,
-                label,
+                _RelativeMouseModeHint(tabController: tabController),
+                SessionStatus(tabs: tabController),
+                const AddButton(),
               ],
-            );
-          } else {
-            bool secure =
-                connectionType.secure.value == ConnectionType.strSecure;
-            bool direct =
-                connectionType.direct.value == ConnectionType.strDirect;
-            String msgConn = getConnectionText(
-                secure, direct, connectionType.stream_type.value);
-            var msgFingerprint = '${translate('Fingerprint')}:\n';
-            var fingerprint = FingerprintState.find(key).value;
-            if (fingerprint.isEmpty) {
-              fingerprint = 'N/A';
-            }
-            if (fingerprint.length > 5 * 8) {
-              var first = fingerprint.substring(0, 39);
-              var second = fingerprint.substring(40);
-              msgFingerprint += '$first\n$second';
-            } else {
-              msgFingerprint += fingerprint;
-            }
-
-            final tab = Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                icon,
-                Tooltip(
-                  message: '$msgConn\n$msgFingerprint',
-                  child: SvgPicture.asset(
-                    'assets/${connectionType.secure.value}${connectionType.direct.value}.svg',
-                    width: themeConf.iconSize,
-                    height: themeConf.iconSize,
-                  ).paddingOnly(right: 5),
-                ),
-                label,
-                unreadMessageCountBuilder(UnreadChatCountState.find(key))
-                    .marginOnly(left: 4),
-              ],
-            );
-
-            return Listener(
-              onPointerDown: (e) {
-                if (e.kind != ui.PointerDeviceKind.mouse) {
-                  return;
+            ),
+            selectedBorderColor: AoLadoColors.there,
+            pageViewBuilder: (pageView) => pageView,
+            labelGetter: DesktopTab.tablabelGetter,
+            tabBuilder: (key, icon, label, themeConf) => Obx(() {
+              final connectionType = ConnectionTypeState.find(key);
+              if (!connectionType.isValid()) {
+                return Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    icon,
+                    label,
+                  ],
+                );
+              } else {
+                bool secure =
+                    connectionType.secure.value == ConnectionType.strSecure;
+                bool direct =
+                    connectionType.direct.value == ConnectionType.strDirect;
+                String msgConn = getConnectionText(
+                    secure, direct, connectionType.stream_type.value);
+                var msgFingerprint = '${translate('Fingerprint')}:\n';
+                var fingerprint = FingerprintState.find(key).value;
+                if (fingerprint.isEmpty) {
+                  fingerprint = 'N/A';
                 }
-                final remotePage = tabController.state.value.tabs
-                    .firstWhere((tab) => tab.key == key)
-                    .page as RemotePage;
-                if (remotePage.ffi.ffiModel.pi.isSet.isTrue && e.buttons == 2) {
-                  showRightMenu(
-                    (CancelFunc cancelFunc) {
-                      return _tabMenuBuilder(key, cancelFunc);
-                    },
-                    target: e.position,
-                  );
+                if (fingerprint.length > 5 * 8) {
+                  var first = fingerprint.substring(0, 39);
+                  var second = fingerprint.substring(40);
+                  msgFingerprint += '$first\n$second';
+                } else {
+                  msgFingerprint += fingerprint;
                 }
-              },
-              child: tab,
-            );
-          }
-        }),
-      ),
-    );
+
+                final tab = Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    icon,
+                    Tooltip(
+                      message: '$msgConn\n$msgFingerprint',
+                      child: SvgPicture.asset(
+                        'assets/${connectionType.secure.value}${connectionType.direct.value}.svg',
+                        width: themeConf.iconSize,
+                        height: themeConf.iconSize,
+                      ).paddingOnly(right: 5),
+                    ),
+                    label,
+                    unreadMessageCountBuilder(UnreadChatCountState.find(key))
+                        .marginOnly(left: 4),
+                  ],
+                );
+
+                return Listener(
+                  onPointerDown: (e) {
+                    if (e.kind != ui.PointerDeviceKind.mouse) {
+                      return;
+                    }
+                    final remotePage = tabController.state.value.tabs
+                        .firstWhere((tab) => tab.key == key)
+                        .page as RemotePage;
+                    if (remotePage.ffi.ffiModel.pi.isSet.isTrue &&
+                        e.buttons == 2) {
+                      showRightMenu(
+                        (CancelFunc cancelFunc) {
+                          return _tabMenuBuilder(key, cancelFunc);
+                        },
+                        target: e.position,
+                      );
+                    }
+                  },
+                  child: tab,
+                );
+              }
+            }),
+          ),
+        ));
     final tabWidget = isLinux
         ? buildVirtualWindowFrame(context, child)
         : workaroundWindowBorder(
@@ -253,22 +260,6 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     final pi = ffi.ffiModel.pi;
     final perms = ffi.ffiModel.permissions;
     final sessionId = ffi.sessionId;
-    final toolbarState = remotePage.toolbarState;
-    menu.addAll([
-      MenuEntryButton<String>(
-        childBuilder: (TextStyle? style) => Obx(() => Text(
-              translate(
-                  toolbarState.hide.isTrue ? 'Show Toolbar' : 'Hide Toolbar'),
-              style: style,
-            )),
-        proc: () {
-          toolbarState.switchHide(sessionId);
-          cancelFunc();
-        },
-        padding: padding,
-      ),
-    ]);
-
     if (tabController.state.value.tabs.length > 1) {
       final splitAction = MenuEntryButton<String>(
         childBuilder: (TextStyle? style) => Text(
@@ -284,7 +275,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         },
         padding: padding,
       );
-      menu.insert(1, splitAction);
+      menu.add(splitAction);
     }
 
     if (perms['restart'] != false &&
