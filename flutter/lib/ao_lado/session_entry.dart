@@ -53,6 +53,7 @@ class SessionWindow extends StatelessWidget {
                 : _model.viewOnly || !_model.keyboard
                     ? 'Só vendo $name'
                     : 'Você está em $name',
+            titleStays: hidden || _model.viewOnly || !_model.keyboard,
             fullscreen: stateGlobal.fullscreen.value,
             onExitFullscreen: () => stateGlobal.setFullscreen(false),
             actions: [

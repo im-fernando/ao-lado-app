@@ -43,12 +43,16 @@ class SessionFrame extends StatefulWidget {
     super.key,
     required this.child,
     required this.title,
+    this.titleStays = false,
     required this.actions,
     required this.fullscreen,
     required this.onExitFullscreen,
   });
   final Widget child;
   final String title;
+
+  /// O nome já está na aba. Fica na tela só o que muda o cuidado: tela escondida, só vendo.
+  final bool titleStays;
   final List<SessionAction> actions;
   final bool fullscreen;
   final VoidCallback onExitFullscreen;
@@ -101,7 +105,8 @@ class _SessionFrameState extends State<SessionFrame> {
             if (!fullscreen)
               Align(
                 alignment: Alignment.topCenter,
-                child: IgnorePointer(child: _Label(widget.title)),
+                child: IgnorePointer(
+                    child: _Label(widget.title, stays: widget.titleStays)),
               ),
             if (open != null) ...[
               // Clique fora fecha, e não chega ao computador de lá.
@@ -184,25 +189,65 @@ class PanelScope extends InheritedWidget {
   bool updateShouldNotify(PanelScope oldWidget) => false;
 }
 
-class _Label extends StatelessWidget {
-  const _Label(this.text);
+/// Aparece ao entrar e quando muda, e sai para não tapar o alto da tela de lá.
+class _Label extends StatefulWidget {
+  const _Label(this.text, {required this.stays});
   final String text;
+  final bool stays;
 
   @override
-  Widget build(BuildContext context) => Container(
-        constraints: const BoxConstraints(maxWidth: 420),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
-        decoration: const BoxDecoration(
-          color: AoLadoColors.there,
-          borderRadius: BorderRadius.vertical(bottom: Radius.circular(10)),
-        ),
-        child: Text(text,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-                color: AoLadoColors.onThere,
-                fontSize: 13,
-                fontWeight: FontWeight.w600)),
-      );
+  State<_Label> createState() => _LabelState();
+}
+
+class _LabelState extends State<_Label> {
+  bool _shown = true;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _show();
+  }
+
+  @override
+  void didUpdateWidget(_Label old) {
+    super.didUpdateWidget(old);
+    if (old.text != widget.text || old.stays != widget.stays) _show();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _show() {
+    _timer?.cancel();
+    _shown = true;
+    if (!widget.stays) {
+      _timer = Timer(const Duration(seconds: 5), () {
+        if (mounted) setState(() => _shown = false);
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => !_shown
+      ? const SizedBox()
+      : Container(
+          constraints: const BoxConstraints(maxWidth: 420),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+          decoration: const BoxDecoration(
+            color: AoLadoColors.there,
+            borderRadius: BorderRadius.vertical(bottom: Radius.circular(10)),
+          ),
+          child: Text(widget.text,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  color: AoLadoColors.onThere,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600)),
+        );
 }
 
 class _BarButton extends StatelessWidget {
@@ -232,7 +277,7 @@ class _BarButton extends StatelessWidget {
           borderRadius: BorderRadius.circular(10),
           child: InkWell(
             borderRadius: BorderRadius.circular(10),
-            hoverColor: selected ? null : SessionColors.raised,
+            hoverColor: selected ? Colors.black12 : SessionColors.raised,
             onTap: onTap,
             child: Container(
               constraints: const BoxConstraints(minWidth: 64, minHeight: 54),
@@ -317,7 +362,8 @@ class _FullscreenTabState extends State<_FullscreenTab> {
         child: Container(
           key: const ValueKey('lingueta'),
           height: shown ? 44 : 8,
-          constraints: BoxConstraints(minWidth: shown ? 0 : 160),
+          // Sem largura escrita, a lingueta vazia se esticaria pela tela inteira.
+          width: shown ? null : 160,
           padding: EdgeInsets.symmetric(horizontal: shown ? 12 : 0),
           decoration: const BoxDecoration(
             color: AoLadoColors.there,
