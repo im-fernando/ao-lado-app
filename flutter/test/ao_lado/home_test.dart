@@ -39,7 +39,9 @@ final viewer = option('s2', 'Gerência', ['see', 'draw']);
 class Core {
   bool signedIn = true;
   List<Object> computers = [];
-  Map<String, Object?>? enterReply;
+  Map<String, Object?>? enterReply, details, usage;
+  bool canEnd = true;
+  List<Map<String, Object?>> commands = [];
   Completer<void>? hold;
   bool registered = false, canRegister = true;
   Map<String, Object?> registerReply = {'ok': null};
@@ -73,6 +75,13 @@ class Core {
         },
       'register' => _register(),
       'enter' => await _enter(),
+      'details' => {
+          'ok': {'details': details, 'reportedAt': null}
+        },
+      'usage' => {
+          'ok': {'usage': usage, 'canEndPrograms': canEnd}
+        },
+      'end-program' || 'command' => {'ok': commands.removeAt(0)},
       _ => throw StateError('pedido não previsto: $r'),
     });
   }
@@ -169,6 +178,172 @@ void main() {
     expect(core.all('enter'), isEmpty);
     expect(find.textContaining('Desligado'), findsOneWidget);
     expect(find.textContaining('Falta registrar'), findsOneWidget);
+    await close(tester);
+  });
+
+  const gb = 1024 * 1024 * 1024;
+  Map<String, Object?> program(String key, String name, num cpu, num memory,
+          {bool own = false}) =>
+      {
+        'key': key,
+        'name': name,
+        'file': '$key.exe',
+        'count': 1,
+        'processor': cpu,
+        'memoryBytes': memory * gb,
+        'diskBytesPerSecond': 0,
+        'protected': own,
+      };
+  void measuring() {
+    core.computers = [
+      computer('p1', 'RECEPÇÃO-02', 'Clínica', options: [support])
+        ..['lowDisk'] = true
+    ];
+    core.details = {
+      'system': 'Windows 11 Pro 24H2',
+      'processor': 'Intel Core i5-10400',
+      'cores': 6,
+      'memoryBytes': 8 * gb,
+      'graphics': null,
+      'model': 'OptiPlex 3080',
+      'hostname': 'RECEPCAO-02',
+      'user': 'recepcao',
+      'bootedAt': null,
+      'addresses': ['192.168.0.34'],
+      'appVersion': '29/12/2026',
+      'disks': [
+        {
+          'name': 'C:',
+          'label': '',
+          'totalBytes': 238 * gb,
+          'freeBytes': 14 * gb,
+          'system': true
+        }
+      ],
+    };
+    core.usage = {
+      'processor': 91,
+      'memoryUsedBytes': 7 * gb,
+      'memoryTotalBytes': 8 * gb,
+      'diskBytesPerSecond': 0,
+      'receivedBytesPerSecond': 2048,
+      'sentBytesPerSecond': 0,
+      'programs': [
+        program('spotify', 'Spotify', 1, 3),
+        program('chrome', 'Google Chrome', 38, 2),
+        program('defender', 'Windows Defender', 27, 1, own: true),
+      ],
+    };
+  }
+
+  testWidgets('por dentro do computador: o que ele tem, e volta para a lista',
+      (tester) async {
+    measuring();
+    await open(tester);
+    expect(find.textContaining('disco quase cheio'), findsOneWidget);
+    await tester.tap(find.text('RECEPÇÃO-02'));
+    await tester.pumpAndSettle();
+    expect(find.text('Intel Core i5-10400, 6 núcleos'), findsOneWidget);
+    expect(find.textContaining('sobram 14 GB de 238 GB'), findsOneWidget);
+    expect(find.text('94% usado'), findsOneWidget);
+    expect(find.text('Placa de vídeo'), findsNothing);
+    expect(core.all('usage'), isEmpty, reason: 'só mede com a aba aberta');
+    await tester.tap(find.text('Entrar'));
+    await tester.pumpAndSettle();
+    expect(connected, [('123456789', false)]);
+    await tester.tap(find.byTooltip('Voltar aos computadores'));
+    await tester.pumpAndSettle();
+    expect(find.text('Buscar'), findsOneWidget);
+    await close(tester);
+  });
+
+  testWidgets('uso: o que pesa vem primeiro, e para de medir ao sair',
+      (tester) async {
+    measuring();
+    await open(tester);
+    await tester.tap(find.text('RECEPÇÃO-02'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Uso agora'));
+    await tester.pumpAndSettle();
+    double top(String name) => tester.getTopLeft(find.text(name)).dy;
+    expect(find.text('Quase no limite'), findsOneWidget);
+    expect(top('Google Chrome'), lessThan(top('Spotify')));
+    await tester.tap(find.widgetWithText(TextButton, 'Memória'));
+    await tester.pump();
+    expect(top('Spotify'), lessThan(top('Google Chrome')));
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(core.all('usage').length, 2);
+
+    // Minimizada, ninguém está olhando.
+    for (final s in [AppLifecycleState.inactive, AppLifecycleState.hidden]) {
+      tester.binding.handleAppLifecycleStateChanged(s);
+    }
+    await tester.pump(const Duration(seconds: 9));
+    expect(core.all('usage').length, 2);
+    for (final s in [AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+      tester.binding.handleAppLifecycleStateChanged(s);
+    }
+    await tester.pump();
+    expect(core.all('usage').length, 3);
+
+    await tester.tap(find.text('Resumo'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 9));
+    expect(core.all('usage').length, 3);
+    await close(tester);
+  });
+
+  testWidgets('encerra só depois da resposta de lá, e mostra a recusa',
+      (tester) async {
+    measuring();
+    core.commands = [
+      {'id': 'o1', 'state': 'waiting', 'message': ''},
+      {
+        'id': 'o1',
+        'state': 'failed',
+        'message': 'O programa já tinha fechado.'
+      },
+      {'id': 'o2', 'state': 'done', 'message': ''},
+    ];
+    await open(tester);
+    await tester.tap(find.text('RECEPÇÃO-02'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Uso agora'));
+    await tester.pumpAndSettle();
+    // O do sistema não tem botão.
+    expect(find.text('Encerrar'), findsNWidgets(2));
+    await tester.ensureVisible(find.text('Encerrar').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Encerrar').first);
+    await tester.pumpAndSettle();
+    final confirm = find.descendant(
+        of: find.byType(AlertDialog), matching: find.byType(FilledButton));
+    await tester.tap(confirm);
+    await tester.pump();
+    expect(find.text('Encerrando…'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.text('O programa já tinha fechado.'), findsOneWidget);
+    await tester.tap(confirm);
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(core.all('end-program').first['programKey'], 'chrome');
+    expect(core.all('command').single['command'], 'o1');
+    await close(tester);
+  });
+
+  testWidgets('no celular a tela de uso cabe', (tester) async {
+    measuring();
+    await open(tester, size: const Size(360, 740));
+    await tester.tap(find.text('RECEPÇÃO-02'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Uso agora'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text('Windows Defender'), 200,
+        scrollable: find.byType(Scrollable).last);
+    expect(find.text('38% · 2 GB'), findsOneWidget);
+    expect(tester.takeException(), isNull);
     await close(tester);
   });
 

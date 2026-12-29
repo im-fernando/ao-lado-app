@@ -96,10 +96,10 @@ pub fn program_key(process: &Process) -> String {
     } else {
         &process.path
     };
-    digest::digest(&digest::SHA256, source.to_lowercase().as_bytes()).as_ref()[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let hash = digest::digest(&digest::SHA256, source.to_lowercase().as_bytes());
+    let mut short = [0; 8];
+    short.copy_from_slice(&hash.as_ref()[..8]);
+    format!("{:016x}", u64::from_be_bytes(short))
 }
 
 /// Encerrar derrubaria o computador, o antivírus ou o próprio Ao Lado. Na dúvida, protege.

@@ -253,6 +253,48 @@ impl<T: Transport> Account<T> {
         )
     }
 
+    /// Um pedido sobre um computador: `path` é nosso, os ids é que vêm da tela.
+    fn about(
+        &self,
+        method: &'static str,
+        organization: &str,
+        computer: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Outcome<Value> {
+        let base = format!(
+            "/organizations/{}/computers/{}",
+            id(organization)?,
+            id(computer)?
+        );
+        self.call(method, &format!("{base}/{path}"), body)
+    }
+
+    pub fn details(&self, organization: &str, computer: &str) -> Outcome<Value> {
+        self.about("GET", organization, computer, "details", None)
+    }
+
+    pub fn usage(&self, organization: &str, computer: &str) -> Outcome<Value> {
+        self.about("GET", organization, computer, "usage", None)
+    }
+
+    pub fn end_program(
+        &self,
+        organization: &str,
+        computer: &str,
+        key: &str,
+        name: &str,
+    ) -> Outcome<Value> {
+        let body = json!({ "programKey": key, "programName": name });
+        self.about("POST", organization, computer, "programs/end", Some(body))
+    }
+
+    /// Como anda uma ordem que já saiu.
+    pub fn command(&self, organization: &str, computer: &str, command: &str) -> Outcome<Value> {
+        let path = format!("commands/{}", id(command)?);
+        self.about("GET", organization, computer, &path, None)
+    }
+
     pub fn logout(&self) {
         let mut session = lock(&self.session);
         if let Some(saved) = &session.saved {
