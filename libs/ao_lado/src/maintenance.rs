@@ -1,0 +1,568 @@
+//! O que este computador conta de si, e as ordens que cumpre, sem ninguém abrir a tela.
+//!
+//! Medir custa: o uso só sai daqui enquanto a API disser que alguém está olhando.
+
+use crate::{
+    device::{self, Enrollment, Registration},
+    protocol::{device_request, Transport},
+};
+use ring::digest;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+const IDLE: Duration = Duration::from_secs(10);
+const WATCHED: Duration = Duration::from_secs(2);
+/// Rede fora: não insiste na mesma cadência de quem está respondendo.
+const RETRY: Duration = Duration::from_secs(30);
+const DETAILS_EVERY: Duration = Duration::from_secs(10 * 60);
+const MAX_PROGRAMS: usize = 60;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Disk {
+    pub name: String,
+    pub label: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub system: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Details {
+    pub system: String,
+    pub processor: String,
+    pub cores: usize,
+    pub memory_bytes: u64,
+    pub graphics: Option<String>,
+    pub model: Option<String>,
+    pub hostname: String,
+    pub user: Option<String>,
+    /// ISO 8601, em UTC.
+    pub booted_at: Option<String>,
+    pub addresses: Vec<String>,
+    pub app_version: String,
+    pub disks: Vec<Disk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    pub processor: f32,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub disk_bytes_per_second: u64,
+    pub received_bytes_per_second: u64,
+    pub sent_bytes_per_second: u64,
+    pub programs: Vec<Program>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Program {
+    pub key: String,
+    pub name: String,
+    pub file: String,
+    pub count: usize,
+    pub processor: f32,
+    pub memory_bytes: u64,
+    pub disk_bytes_per_second: u64,
+    pub protected: bool,
+}
+
+/// Um processo como o sistema conta.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Process {
+    pub pid: u32,
+    /// Vazio quando o sistema não deixa ver de quem é.
+    pub path: String,
+    pub file: String,
+    /// O nome que o fabricante deu ao programa.
+    pub title: Option<String>,
+    /// De 0 a 100, já dividido pelos núcleos.
+    pub processor: f32,
+    pub memory_bytes: u64,
+    pub disk_bytes_per_second: u64,
+}
+
+/// O apelido que viaja no lugar do caminho: o caminho traz o nome da pessoa.
+pub fn program_key(process: &Process) -> String {
+    let source = if process.path.is_empty() {
+        &process.file
+    } else {
+        &process.path
+    };
+    digest::digest(&digest::SHA256, source.to_lowercase().as_bytes()).as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Encerrar derrubaria o computador, o antivírus ou o próprio Ao Lado. Na dúvida, protege.
+pub fn is_protected(process: &Process, own_path: &str) -> bool {
+    let path = process.path.to_lowercase().replace('/', "\\");
+    if path.is_empty() || (!own_path.is_empty() && process.path.eq_ignore_ascii_case(own_path)) {
+        return true;
+    }
+    const PLACES: [&str; 8] = [
+        ":\\windows\\",
+        "\\windows defender",
+        "\\windowsapps\\microsoftwindows.",
+        "\\aolado\\",
+        // Linux, com as barras já viradas.
+        "\\usr\\lib\\systemd\\",
+        "\\usr\\libexec\\",
+        "\\usr\\sbin\\",
+        "\\usr\\lib\\xorg\\",
+    ];
+    const FILES: [&str; 6] = [
+        "systemd",
+        "gnome-shell",
+        "xwayland",
+        "dbus-daemon",
+        "aolado.exe",
+        "aolado",
+    ];
+    PLACES.iter().any(|p| path.contains(p)) || FILES.contains(&process.file.to_lowercase().as_str())
+}
+
+/// Junta os processos do mesmo programa: ninguém quer ver 14 linhas do Chrome.
+pub fn programs(processes: &[Process], own_path: &str) -> Vec<Program> {
+    let mut found: HashMap<String, Program> = HashMap::new();
+    for process in processes {
+        let key = program_key(process);
+        let program = found.entry(key.clone()).or_insert_with(|| Program {
+            key,
+            name: display_name(process),
+            file: process.file.clone(),
+            count: 0,
+            processor: 0.0,
+            memory_bytes: 0,
+            disk_bytes_per_second: 0,
+            protected: is_protected(process, own_path),
+        });
+        program.count += 1;
+        program.processor = (program.processor + process.processor.max(0.0)).min(100.0);
+        program.memory_bytes += process.memory_bytes;
+        program.disk_bytes_per_second += process.disk_bytes_per_second;
+    }
+    let mut programs: Vec<_> = found.into_values().collect();
+    // Cabem os que mais pesam, em processador ou em memória: a tela ordena pelos dois.
+    programs.sort_by_key(|p| std::cmp::Reverse(p.memory_bytes));
+    let mut rest = programs.split_off(programs.len().min(MAX_PROGRAMS / 2));
+    rest.sort_by(|a, b| b.processor.total_cmp(&a.processor));
+    programs.extend(rest.into_iter().take(MAX_PROGRAMS / 2));
+    programs.sort_by(|a, b| b.processor.total_cmp(&a.processor));
+    programs
+}
+
+fn display_name(process: &Process) -> String {
+    let title = process.title.as_deref().unwrap_or("").trim();
+    if !title.is_empty() {
+        return title.to_owned();
+    }
+    let stem = process.file.strip_suffix(".exe").unwrap_or(&process.file);
+    let mut letters = stem.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => "Sem nome".to_owned(),
+    }
+}
+
+/// O sistema por baixo. Quem mede e quem encerra de verdade.
+pub trait Machine {
+    fn details(&mut self) -> Details;
+    fn usage(&mut self) -> Usage;
+    /// `Err` leva a frase que a pessoa vai ler.
+    fn end_program(&mut self, key: &str) -> Result<(), String>;
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Outcome {
+    command_id: String,
+    ok: bool,
+    message: String,
+}
+
+#[derive(Serialize, Default)]
+struct Sync<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Details>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Usage>,
+    results: &'a [Outcome],
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    watched: bool,
+    commands: Vec<Command>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Command {
+    id: String,
+    kind: String,
+    #[serde(default)]
+    program_key: String,
+}
+
+pub struct Maintenance<M> {
+    path: PathBuf,
+    machine: M,
+    next: Option<Instant>,
+    details_at: Option<Instant>,
+    watched: bool,
+    results: Vec<Outcome>,
+    computer_id: String,
+}
+
+impl<M: Machine> Maintenance<M> {
+    pub fn new(path: PathBuf, machine: M) -> Self {
+        Self {
+            path,
+            machine,
+            next: None,
+            details_at: None,
+            watched: false,
+            results: vec![],
+            computer_id: String::new(),
+        }
+    }
+
+    /// Chame a cada segundo, numa linha só para isto: medir e esperar a rede demoram.
+    pub fn tick(&mut self, transport: &impl Transport, now: Instant) {
+        if self.next.is_some_and(|at| now < at) {
+            return;
+        }
+        let Enrollment::Registered(registration) = device::load(&self.path) else {
+            return;
+        };
+        if self.computer_id != registration.computer_id {
+            // Outro registro: o retrato e as respostas eram do anterior.
+            self.computer_id = registration.computer_id.clone();
+            self.details_at = None;
+            self.results.clear();
+        }
+        let wait = match self.sync(transport, &registration, now) {
+            Some(true) => WATCHED,
+            Some(false) => IDLE,
+            None => RETRY,
+        };
+        self.next = Some(now + wait);
+    }
+
+    /// `None` = não deu para falar com a API.
+    fn sync(
+        &mut self,
+        transport: &impl Transport,
+        registration: &Registration,
+        now: Instant,
+    ) -> Option<bool> {
+        let fresh = self
+            .details_at
+            .is_some_and(|at| now.duration_since(at) < DETAILS_EVERY);
+        let due = !fresh;
+        let body = Sync {
+            details: due.then(|| self.machine.details()),
+            usage: self.watched.then(|| self.machine.usage()),
+            results: &self.results,
+        };
+        let answer = self.ask(transport, registration, &body)?;
+        if due {
+            self.details_at = Some(now);
+        }
+        self.results.clear();
+        self.watched = answer.watched;
+        for command in answer.commands {
+            let done = match command.kind.as_str() {
+                "end-program" => self.machine.end_program(&command.program_key),
+                _ => Err("O Ao Lado deste computador é antigo e não sabe fazer isto.".to_owned()),
+            };
+            self.results.push(Outcome {
+                command_id: command.id,
+                ok: done.is_ok(),
+                message: done.err().unwrap_or_default(),
+            });
+        }
+        if !self.results.is_empty() {
+            // A pessoa está esperando: responde já, e o que sobrar vai na próxima volta.
+            let body = Sync {
+                usage: self.watched.then(|| self.machine.usage()),
+                results: &self.results,
+                ..Sync::default()
+            };
+            if self.ask(transport, registration, &body).is_some() {
+                self.results.clear();
+            }
+        }
+        Some(self.watched)
+    }
+
+    fn ask(
+        &self,
+        transport: &impl Transport,
+        registration: &Registration,
+        body: &Sync,
+    ) -> Option<Answer> {
+        let body = serde_json::to_string(body).ok()?;
+        let reply = transport
+            .send(&device_request(registration, "sync", body))
+            .ok()?;
+        (reply.status == 200)
+            .then(|| serde_json::from_str(&reply.body).ok())
+            .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Reply, Request};
+    use serde_json::{json, Value};
+    use std::cell::RefCell;
+
+    fn process(pid: u32, path: &str, processor: f32, megabytes: u64) -> Process {
+        Process {
+            pid,
+            path: path.to_owned(),
+            file: path.rsplit(['\\', '/']).next().unwrap().to_owned(),
+            title: None,
+            processor,
+            memory_bytes: megabytes << 20,
+            disk_bytes_per_second: 0,
+        }
+    }
+
+    const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+
+    #[test]
+    fn junta_os_processos_do_mesmo_programa() {
+        let mut first = process(1, CHROME, 30.0, 500);
+        first.title = Some("Google Chrome".into());
+        let list = programs(
+            &[
+                process(3, r"C:\Apps\gestor.exe", 14.0, 640),
+                first,
+                process(2, &CHROME.to_uppercase(), 8.0, 700),
+            ],
+            "",
+        );
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "Google Chrome");
+        assert_eq!((list[0].count, list[0].processor), (2, 38.0));
+        assert_eq!(list[0].memory_bytes, 1200 << 20);
+        assert_eq!(list[1].name, "Gestor");
+        // O caminho, que traz o nome da pessoa, não sai daqui.
+        assert!(!serde_json::to_string(&list)
+            .unwrap()
+            .contains("Program Files"));
+    }
+
+    #[test]
+    fn o_que_derruba_o_computador_fica_protegido() {
+        let own = r"C:\Program Files\AoLado\aolado.exe";
+        for path in [
+            "",
+            own,
+            r"C:\Windows\explorer.exe",
+            r"C:\Windows\System32\lsass.exe",
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18\MsMpEng.exe",
+            r"D:\WINDOWS\system32\svchost.exe",
+            "/usr/lib/systemd/systemd",
+        ] {
+            assert!(is_protected(&process(4, path, 0.0, 0), own), "{path}");
+        }
+        for path in [
+            CHROME,
+            r"C:\Users\Ana\AppData\Local\WhatsApp\WhatsApp.exe",
+            r"C:\Sistema\gestor.exe",
+            "/usr/bin/firefox",
+        ] {
+            assert!(!is_protected(&process(9, path, 0.0, 0), own), "{path}");
+        }
+    }
+
+    #[test]
+    fn com_programa_demais_ficam_os_que_pesam() {
+        let mut list: Vec<_> = (0..200)
+            .map(|i| process(i, &format!(r"C:\Apps\p{i}.exe"), 0.0, u64::from(i)))
+            .collect();
+        list[0].processor = 90.0;
+        let programs = programs(&list, "");
+        assert_eq!(programs.len(), MAX_PROGRAMS);
+        assert_eq!(
+            programs[0].file, "p0.exe",
+            "leve na memória, pesado no processador"
+        );
+        assert!(programs.iter().any(|p| p.file == "p199.exe"));
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        measured: usize,
+        described: usize,
+        ended: Vec<String>,
+    }
+
+    impl Machine for Fake {
+        fn details(&mut self) -> Details {
+            self.described += 1;
+            Details {
+                system: "Windows 11".into(),
+                processor: "i5".into(),
+                cores: 6,
+                memory_bytes: 8,
+                graphics: None,
+                model: None,
+                hostname: "PC".into(),
+                user: None,
+                booted_at: None,
+                addresses: vec![],
+                app_version: "1".into(),
+                disks: vec![],
+            }
+        }
+        fn usage(&mut self) -> Usage {
+            self.measured += 1;
+            Usage {
+                processor: 1.0,
+                memory_used_bytes: 1,
+                memory_total_bytes: 2,
+                disk_bytes_per_second: 0,
+                received_bytes_per_second: 0,
+                sent_bytes_per_second: 0,
+                programs: vec![],
+            }
+        }
+        fn end_program(&mut self, key: &str) -> Result<(), String> {
+            self.ended.push(key.to_owned());
+            if key == "sistema" {
+                return Err("É do sistema.".into());
+            }
+            Ok(())
+        }
+    }
+
+    /// Responde na ordem, e a última resposta se repete.
+    struct Api(RefCell<Vec<Value>>, RefCell<Vec<Value>>);
+
+    impl Api {
+        fn new(answers: &[Value]) -> Self {
+            Self(
+                RefCell::new(answers.iter().rev().cloned().collect()),
+                RefCell::default(),
+            )
+        }
+        fn sent(&self) -> Vec<Value> {
+            self.1.borrow().clone()
+        }
+    }
+
+    impl Transport for Api {
+        fn send(&self, request: &Request) -> Result<Reply, String> {
+            assert!(request.url.ends_with("/api/devices/sync"));
+            self.1
+                .borrow_mut()
+                .push(serde_json::from_str(&request.body).unwrap());
+            let mut left = self.0.borrow_mut();
+            let body = if left.len() > 1 {
+                left.pop().unwrap()
+            } else {
+                left[0].clone()
+            };
+            if body.is_null() {
+                return Err("sem rede".into());
+            }
+            Ok(Reply {
+                status: 200,
+                body: body.to_string(),
+                cookies: vec![],
+            })
+        }
+    }
+
+    fn maintenance(name: &str) -> Maintenance<Fake> {
+        let sample: Value =
+            serde_json::from_str(include_str!("../fixtures/api-ticket.json")).unwrap();
+        let dir = std::env::temp_dir().join(format!("ao-lado-m-{}-{name}", std::process::id()));
+        let path = dir.join("registro.json");
+        let registration = Registration {
+            api: "https://api.test".into(),
+            computer_id: "pc-1".into(),
+            device_token: "segredo".into(),
+            ticket_public_key: sample["publicKey"].as_str().unwrap().into(),
+        };
+        device::save(&path, &registration).unwrap();
+        Maintenance::new(path, Fake::default())
+    }
+
+    fn quiet(watched: bool) -> Value {
+        json!({ "watched": watched, "commands": [] })
+    }
+
+    #[test]
+    fn so_mede_enquanto_alguem_olha() {
+        let api = Api::new(&[quiet(false), quiet(true), quiet(true), quiet(false)]);
+        let mut m = maintenance("mede");
+        let start = Instant::now();
+        for second in 0..60 {
+            m.tick(&api, start + Duration::from_secs(second));
+        }
+        assert_eq!(m.machine.measured, 2);
+        assert_eq!(m.machine.described, 1, "o retrato vai uma vez");
+        // 0, 10 (olhando), 12, 14 (parou), 24, 34, 44, 54.
+        assert_eq!(api.sent().len(), 8);
+        m.tick(&api, start + DETAILS_EVERY + IDLE);
+        assert_eq!(m.machine.described, 2);
+    }
+
+    #[test]
+    fn cumpre_a_ordem_e_responde_na_hora() {
+        let order =
+            |id: &str, kind: &str, key: &str| json!({ "id": id, "kind": kind, "programKey": key });
+        let api = Api::new(&[
+            json!({ "watched": false, "commands": [
+                order("1", "end-program", "chrome"),
+                order("2", "end-program", "sistema"),
+                order("3", "format-disk", ""),
+            ]}),
+            quiet(false),
+        ]);
+        let mut m = maintenance("ordem");
+        m.tick(&api, Instant::now());
+        assert_eq!(m.machine.ended, ["chrome", "sistema"]);
+        let results = api.sent()[1]["results"].clone();
+        assert_eq!(
+            results[0],
+            json!({ "commandId": "1", "ok": true, "message": "" })
+        );
+        assert_eq!(results[1]["message"], "É do sistema.");
+        assert_eq!(results[2]["ok"], false);
+    }
+
+    #[test]
+    fn sem_rede_a_resposta_espera_e_a_ordem_nao_roda_duas_vezes() {
+        let api = Api::new(&[
+            json!({ "watched": false, "commands": [
+                { "id": "1", "kind": "end-program", "programKey": "chrome" }
+            ]}),
+            Value::Null,
+            quiet(false),
+        ]);
+        let mut m = maintenance("rede");
+        let start = Instant::now();
+        m.tick(&api, start);
+        m.tick(&api, start + IDLE);
+        assert_eq!(m.machine.ended.len(), 1);
+        assert_eq!(api.sent()[2]["results"][0]["commandId"], "1");
+        m.tick(&api, start + IDLE + IDLE);
+        assert_eq!(api.sent()[3]["results"], json!([]));
+    }
+}

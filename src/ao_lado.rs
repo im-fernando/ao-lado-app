@@ -4,6 +4,7 @@ use ao_lado::{
     access::{Grant, Switches},
     account::{Account, Saved, Way},
     device,
+    maintenance::Maintenance,
     protocol::{self, EnrollError, Reply, Request, Transport},
     worker::Host,
 };
@@ -126,12 +127,58 @@ pub fn start() {
                 }
                 std::thread::sleep(Duration::from_secs(30));
             };
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            maintain();
             loop {
                 HOST.tick(&http);
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
     });
+}
+
+/// Numa linha própria: medir e encerrar demoram, e a batida não pode atrasar por isso.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn maintain() {
+    use crate::ao_lado_machine::{About, ThisComputer};
+    std::thread::spawn(|| {
+        let http = match Http::new() {
+            Ok(http) => http,
+            Err(e) => return log::error!("Ao Lado: sem cliente HTTP: {}", e),
+        };
+        let about = About {
+            system: os_name,
+            hostname: crate::common::hostname,
+            user: crate::platform::get_active_username,
+            addresses,
+            // Do dia em que foi gerado: é o que diz se falta atualizar.
+            version: crate::BUILD_DATE
+                .split(' ')
+                .next()
+                .unwrap_or_default()
+                .split('-')
+                .rev()
+                .collect::<Vec<_>>()
+                .join("/"),
+        };
+        let mut maintenance = Maintenance::new(device::default_path(), ThisComputer::new(about));
+        loop {
+            maintenance.tick(&http, std::time::Instant::now());
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+/// Os endereços que levam a algum lugar: placa virtual sem saída só confunde.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn addresses() -> Vec<String> {
+    default_net::get_interfaces()
+        .into_iter()
+        .filter(|i| i.gateway.is_some() && !i.is_loopback())
+        .flat_map(|i| i.ipv4)
+        .map(|net| net.addr.to_string())
+        .take(8)
+        .collect()
 }
 
 /// `--registrar <endereço> <código>`, num processo de administrador.
