@@ -128,3 +128,144 @@ class QuietButton extends StatelessWidget {
     );
   }
 }
+
+class SecondaryButton extends StatelessWidget {
+  const SecondaryButton(this.label, {super.key, this.icon, this.onPressed});
+  final String label;
+  final IconData? icon;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AoLadoColors.of(context);
+    return OutlinedButton(
+      onPressed: onPressed,
+      style: OutlinedButton.styleFrom(
+        backgroundColor: c.surface,
+        foregroundColor: c.ink,
+        disabledForegroundColor: c.muted,
+        side: BorderSide(color: c.line),
+        minimumSize: const Size(44, 44),
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ),
+      child: _IconLabel(label, icon),
+    );
+  }
+}
+
+/// Tirar alguém, apagar: o que não se desfaz.
+class DangerButton extends StatelessWidget {
+  const DangerButton(this.label, {super.key, this.icon, this.onPressed});
+  final String label;
+  final IconData? icon;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) => FilledButton(
+        onPressed: onPressed,
+        style: FilledButton.styleFrom(
+          backgroundColor: const Color(0xFFBF2F2A),
+          foregroundColor: Colors.white,
+          minimumSize: const Size(44, 44),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        ),
+        child: _IconLabel(label, icon),
+      );
+}
+
+/// Ir para o outro lado: amarelo, porque amarelo é "lá".
+class ThereButton extends StatelessWidget {
+  const ThereButton(this.label, {super.key, this.icon, this.onPressed});
+  final String label;
+  final IconData? icon;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AoLadoColors.of(context);
+    return FilledButton(
+      onPressed: onPressed,
+      style: FilledButton.styleFrom(
+        backgroundColor: AoLadoColors.there,
+        foregroundColor: AoLadoColors.onThere,
+        disabledBackgroundColor: c.sunken,
+        disabledForegroundColor: c.muted,
+        minimumSize: const Size(44, 44),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ),
+      child: _IconLabel(label, icon),
+    );
+  }
+}
+
+class _IconLabel extends StatelessWidget {
+  const _IconLabel(this.label, this.icon);
+  final String label;
+  final IconData? icon;
+
+  @override
+  Widget build(BuildContext context) => Row(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          if (icon != null) ...[
+            Icon(icon, size: 18),
+            const SizedBox(width: 8),
+          ],
+          Flexible(
+            child: Text(label,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+          ),
+        ],
+      );
+}
+
+/// Um recado na barra lateral: instalar, atualizar, permissão.
+class SideCard extends StatelessWidget {
+  const SideCard(
+      {super.key,
+      this.title,
+      required this.text,
+      this.action,
+      this.onAction,
+      this.onClose});
+  final String? title, action;
+  final String text;
+  final VoidCallback? onAction, onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AoLadoColors.of(context);
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+          color: c.hereSoft, borderRadius: BorderRadius.circular(12)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (title != null || onClose != null)
+            Row(children: [
+              Expanded(
+                child: Text(title ?? '',
+                    style:
+                        TextStyle(color: c.ink, fontWeight: FontWeight.w600)),
+              ),
+              if (onClose != null)
+                InkWell(
+                    onTap: onClose,
+                    child: Icon(Icons.close, size: 18, color: c.muted)),
+            ]),
+          Text(text, style: TextStyle(color: c.ink, fontSize: 13)),
+          if (action != null) ...[
+            const SizedBox(height: 10),
+            PrimaryButton(action!, onPressed: onAction),
+          ],
+        ],
+      ),
+    );
+  }
+}

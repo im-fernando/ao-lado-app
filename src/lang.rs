@@ -1,6 +1,7 @@
 use hbb_common::regex::Regex;
 use std::ops::Deref;
 
+mod ao_lado;
 mod ar;
 mod az;
 mod be;
@@ -203,11 +204,10 @@ pub fn translate(name: String) -> String {
 }
 
 pub fn translate_locale(name: String, locale: &str) -> String {
-    let lang = resolve_lang(
-        &hbb_common::config::LocalConfig::get_option("lang"),
-        locale,
-        cjk_ui_unavailable(),
-    );
+    let chosen = hbb_common::config::LocalConfig::get_option("lang");
+    // As telas do Ao Lado só existem em português: sem escolha, o resto acompanha.
+    let chosen = if chosen.is_empty() { "pt" } else { chosen.as_str() };
+    let lang = resolve_lang(chosen, locale, cjk_ui_unavailable());
     let m = match lang.as_str() {
         "fr" => fr::T.deref(),
         "zh-cn" => cn::T.deref(),
@@ -266,6 +266,7 @@ pub fn translate_locale(name: String, locale: &str) -> String {
         _ => en::T.deref(),
     };
     let (name, placeholder_value) = extract_placeholder(&name);
+    let ours = ao_lado::T.get(&name as &str).filter(|_| lang.starts_with("pt") || lang == "br");
     let replace = |s: &&str| {
         let mut s = s.to_string();
         if let Some(value) = placeholder_value.as_ref() {
@@ -300,7 +301,7 @@ pub fn translate_locale(name: String, locale: &str) -> String {
         }
         s
     };
-    if let Some(v) = m.get(&name as &str) {
+    if let Some(v) = ours.or_else(|| m.get(&name as &str)) {
         if !v.is_empty() {
             return replace(v);
         }

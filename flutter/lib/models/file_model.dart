@@ -11,6 +11,7 @@ import 'package:path/path.dart' as path;
 import 'package:flutter_hbb/web/dummy.dart'
     if (dart.library.html) 'package:flutter_hbb/web/web_unique.dart';
 
+import '../ao_lado/files_view.dart' show fileName;
 import '../consts.dart';
 import '../utils/android_documents.dart';
 import 'model.dart';
@@ -223,35 +224,16 @@ class FileModel {
       cancel() => close(false);
       submit() => close(true);
       return CustomAlertDialog(
-        title: Row(
-          children: [
-            const Icon(Icons.warning_rounded, color: Colors.red),
-            Text(title).paddingOnly(
-              left: 10,
-            ),
-          ],
-        ),
+        title: Text('Já existe "${fileName(content)}"'),
         contentBoxConstraints:
             BoxConstraints(minHeight: 100, minWidth: 400, maxWidth: 400),
         content: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(translate("This file exists, skip or overwrite this file?"),
-                  style: const TextStyle(fontWeight: FontWeight.bold)),
-              const SizedBox(height: 5),
-              Text(content),
-              Offstage(
-                offstage: !isIdentical,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const SizedBox(height: 12),
-                    Text(translate("identical_file_tip"),
-                        style: const TextStyle(fontWeight: FontWeight.w500))
-                  ],
-                ),
-              ),
+              Text(isIdentical
+                  ? 'Os dois parecem iguais.'
+                  : 'Trocar pelo novo apaga o que já está em $content'),
               showCheckbox
                   ? CheckboxListTile(
                       contentPadding: const EdgeInsets.all(0),
@@ -281,11 +263,7 @@ class FileModel {
             onPressed: () => close(null),
             isOutline: true,
           ),
-          dialogButton(
-            "OK",
-            icon: Icon(Icons.done_rounded),
-            onPressed: submit,
-          ),
+          dialogButton('Trocar pelo novo', onPressed: submit),
         ],
         onSubmit: submit,
         onCancel: cancel,

@@ -391,6 +391,8 @@ struct AoLado {
     /// Conferido uma vez, na entrada: o papel deixa e este computador consegue mostrar.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     shows_marks: bool,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    draw_refused: bool,
     close: mpsc::UnboundedSender<ipc::Data>,
 }
 
@@ -405,12 +407,23 @@ impl AoLado {
             pencil: None,
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             shows_marks: false,
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            draw_refused: false,
             close,
         }
     }
 
     fn can_control(&self) -> bool {
         self.grant.is_none() || self.control
+    }
+
+    /// Quem recebe tirou ou devolveu o lápis. Tirar apaga o que já estava desenhado.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn let_draw(&mut self, enabled: bool) {
+        self.draw_refused = !enabled;
+        if !enabled {
+            self.pencil = None;
+        }
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -1017,6 +1030,9 @@ impl Connection<'_> {
                             } else if &name == "block_input" {
                                 conn.block_input = enabled;
                                 conn.send_permission(Permission::BlockInput, enabled).await;
+                            } else if &name == "draw" {
+                                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                                conn.ao_lado.let_draw(enabled);
                             } else if &name == "privacy_mode" {
                                 #[cfg(windows)]
                                 if !enabled {
@@ -2593,6 +2609,8 @@ impl Connection<'_> {
     }
 
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
+        // Com passe, vale o nome que a API assinou, e não o que o outro lado diz ter.
+        let name = self.ao_lado.grant.as_ref().map_or(name, |g| g.person.clone());
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
@@ -3132,6 +3150,7 @@ impl Connection<'_> {
     fn draw_mark(&mut self, content: &[u8]) {
         if self.authed_conn_type() != Some(AuthConnType::Remote)
             || !self.ao_lado.shows_marks
+            || self.ao_lado.draw_refused
         {
             return;
         }

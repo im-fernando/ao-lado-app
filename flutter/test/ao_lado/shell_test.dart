@@ -20,7 +20,7 @@ Widget shell(Core core,
       code: TextEditingController(text: '446 440 492'),
       password: TextEditingController(text: 'k7m2xp'),
       onNewPassword: onNewPassword ?? () {},
-      onSettings: onSettings ?? () {},
+      settings: (_) => const Text("ajustes"),
       onSite: onSite ?? (_) {},
       notice: notice,
     );

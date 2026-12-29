@@ -7,6 +7,11 @@ import 'here_view.dart';
 import 'home.dart';
 import 'logo.dart';
 
+/// Qual página está aberta. Fica fora da janela porque o RustDesk também manda abrir os ajustes.
+final shellPage = ValueNotifier(ShellPage.computers);
+
+enum ShellPage { computers, byCode, here, settings }
+
 /// A janela principal: a barra de um lado, a página do outro.
 class AoLadoShell extends StatefulWidget {
   const AoLadoShell({
@@ -19,7 +24,7 @@ class AoLadoShell extends StatefulWidget {
     required this.code,
     required this.password,
     required this.onNewPassword,
-    required this.onSettings,
+    required this.settings,
     required this.onSite,
     this.notice,
   });
@@ -31,7 +36,10 @@ class AoLadoShell extends StatefulWidget {
   /// A tela do RustDesk para entrar por código.
   final Widget byCode;
   final ValueNotifier<TextEditingValue> code, password;
-  final VoidCallback onNewPassword, onSettings;
+  final VoidCallback onNewPassword;
+
+  /// Montada só quando se abre: ela pergunta muita coisa ao motor.
+  final WidgetBuilder settings;
   final ValueChanged<String> onSite;
 
   /// Avisos do RustDesk: instalar, permissões do sistema.
@@ -42,18 +50,22 @@ class AoLadoShell extends StatefulWidget {
 }
 
 class _AoLadoShellState extends State<AoLadoShell> {
-  int _page = 0;
+  bool _settingsOpened = false;
   late String _server = widget.server;
 
   static const _pages = [
-    ('Computadores', Icons.desktop_windows_outlined),
-    ('Entrar por código', Icons.arrow_forward),
-    ('Este computador', Icons.pin_outlined),
+    (ShellPage.computers, 'Computadores', Icons.desktop_windows_outlined),
+    (ShellPage.byCode, 'Entrar por código', Icons.arrow_forward),
+    (ShellPage.here, 'Este computador', Icons.pin_outlined),
   ];
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder(
+      valueListenable: shellPage, builder: (context, page, _) => _window(page));
+
+  Widget _window(ShellPage page) {
     final c = AoLadoColors.of(context);
+    if (page == ShellPage.settings) _settingsOpened = true;
     return ColoredBox(
       color: c.app,
       child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -70,10 +82,10 @@ class _AoLadoShellState extends State<AoLadoShell> {
                 child:
                     Align(alignment: Alignment.centerLeft, child: AoLadoLogo()),
               ),
-              for (final (i, (label, icon)) in _pages.indexed)
+              for (final (target, label, icon) in _pages)
                 NavItem(label, icon,
-                    selected: _page == i,
-                    onTap: () => setState(() => _page = i)),
+                    selected: page == target,
+                    onTap: () => shellPage.value = target),
               Expanded(
                 child: Align(
                   alignment: Alignment.bottomCenter,
@@ -84,7 +96,8 @@ class _AoLadoShellState extends State<AoLadoShell> {
                 NavItem('Equipe e histórico', Icons.open_in_new,
                     onTap: () => widget.onSite(_server)),
               NavItem('Ajustes', Icons.settings_outlined,
-                  onTap: widget.onSettings),
+                  selected: page == ShellPage.settings,
+                  onTap: () => shellPage.value = ShellPage.settings),
               const SizedBox(height: 12),
             ],
           ),
@@ -92,7 +105,7 @@ class _AoLadoShellState extends State<AoLadoShell> {
         Expanded(
           // Todas ficam vivas: a de código é quem atualiza o estado do serviço.
           child: IndexedStack(
-            index: _page,
+            index: page.index,
             sizing: StackFit.expand,
             children: [
               AoLadoHome(
@@ -112,6 +125,9 @@ class _AoLadoShellState extends State<AoLadoShell> {
                 password: widget.password,
                 onNewPassword: widget.onNewPassword,
               ),
+              _settingsOpened
+                  ? Builder(builder: widget.settings)
+                  : const SizedBox(),
             ],
           ),
         ),

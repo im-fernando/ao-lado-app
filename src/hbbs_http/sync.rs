@@ -303,7 +303,9 @@ fn heartbeat_url() -> String {
         Config::get_option("api-server"),
         Config::get_option("custom-rendezvous-server"),
     );
-    if url.is_empty() || crate::is_public(&url) {
+    // Ao Lado: quem cuida de conta e computador é a nossa API. A do RustDesk Pro não existe aqui, e
+    // sem isto o programa mandaria nome e usuário deste computador para uma porta fechada.
+    if Config::get_option("api-server").is_empty() || url.is_empty() || crate::is_public(&url) {
         return "".to_owned();
     }
     format!("{}/api/heartbeat", url)
