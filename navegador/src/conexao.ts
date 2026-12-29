@@ -30,7 +30,7 @@ const FAILURE: Record<number, string> = {
 };
 
 /** Pede ao servidor que chame o computador para o repasse. */
-async function call(server: Server, engineId: string, timeout: number) {
+async function call(server: Server, engineId: string, connType: ConnType, timeout: number) {
   const channel = await Channel.open(server.rendezvous, TIMEOUT);
   try {
     channel.send(
@@ -42,7 +42,7 @@ async function call(server: Server, engineId: string, timeout: number) {
           natType: NatType.SYMMETRIC,
           forceRelay: true,
           licenceKey: server.key,
-          connType: ConnType.DEFAULT_CONN,
+          connType,
           version: VERSION,
         },
       }),
@@ -66,10 +66,10 @@ async function call(server: Server, engineId: string, timeout: number) {
   }
 }
 
-async function insist(server: Server, engineId: string) {
+async function insist(server: Server, engineId: string, connType: ConnType) {
   for (const [i, timeout] of CALLS.entries()) {
     try {
-      return await call(server, engineId, timeout);
+      return await call(server, engineId, connType, timeout);
     } catch (error) {
       // Recusa é resposta: só o silêncio merece outra tentativa.
       if (!(error instanceof Silence) || i === CALLS.length - 1) throw error;
@@ -94,21 +94,30 @@ export class Link {
     this.channel.listen((data) => onMessage(fromBinary(MessageSchema, this.cipher.open(data))));
   }
 
+  /** Quantos bytes ainda não saíram daqui. */
+  get pending() {
+    return this.channel.pending;
+  }
+
   close() {
     this.channel.close();
   }
 }
 
-export async function connect(server: Server, engineId: string): Promise<Link> {
+export async function connect(
+  server: Server,
+  engineId: string,
+  connType = ConnType.DEFAULT_CONN,
+): Promise<Link> {
   await ready();
-  const { uuid, identity } = await insist(server, engineId);
+  const { uuid, identity } = await insist(server, engineId, connType);
   const signKey = openIdentity(identity, fromBase64(server.key), engineId).pk;
   const channel = await Channel.open(server.relay, TIMEOUT);
   try {
     channel.send(
       encode({
         case: 'requestRelay',
-        value: { id: engineId, uuid, licenceKey: server.key, connType: ConnType.DEFAULT_CONN },
+        value: { id: engineId, uuid, licenceKey: server.key, connType },
       }),
     );
     const { union } = fromBinary(MessageSchema, await channel.next(TIMEOUT));
