@@ -341,6 +341,7 @@ pub fn ask(request: &str) -> String {
         Err(e) => json!({
             "error": e.message(),
             "signedOut": e == ::ao_lado::account::AccountError::SignedOut,
+            "codeNeeded": e == ::ao_lado::account::AccountError::CodeNeeded,
         })
         .to_string(),
     };
@@ -359,7 +360,12 @@ pub fn ask(request: &str) -> String {
         },
         "login" => reply(
             account
-                .login(text("api"), text("email"), text("password"))
+                .login(
+                    text("api"),
+                    text("email"),
+                    text("password"),
+                    request["code"].as_str(),
+                )
                 .map(|_| Value::Null),
         ),
         "logout" => {
