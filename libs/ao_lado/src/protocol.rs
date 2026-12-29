@@ -167,7 +167,7 @@ pub fn enroll(
     Ok(registration)
 }
 
-fn device_request(registration: &Registration, path: &str, body: String) -> Request {
+pub(crate) fn device_request(registration: &Registration, path: &str, body: String) -> Request {
     Request {
         method: "POST",
         url: format!("{}/api/devices/{path}", registration.api),

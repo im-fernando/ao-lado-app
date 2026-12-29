@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'client.dart';
 import 'colors.dart';
+import 'computer_view.dart';
 import 'widgets.dart';
 
 typedef Connect = void Function(String engineId,
@@ -60,6 +61,9 @@ class _ComputersViewState extends State<ComputersView> {
 
   /// O computador que está abrindo: segundo clique não pede outra entrada.
   String? _entering;
+
+  /// O computador aberto por dentro.
+  String? _open;
 
   @override
   void initState() {
@@ -146,6 +150,26 @@ class _ComputersViewState extends State<ComputersView> {
   Widget build(BuildContext context) {
     final c = AoLadoColors.of(context);
     final computers = _computers;
+    final open = computers?.where((x) => x.id == _open).firstOrNull;
+    if (open != null) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(24, 20, 24, 0),
+        child: Column(children: [
+          if (_error != null) ...[Notice(_error!), const SizedBox(height: 16)],
+          Expanded(
+            child: ComputerView(
+              key: ValueKey(open.id),
+              client: widget.client,
+              organization: _current!.id,
+              computer: open,
+              enter: _enterButtons(open),
+              onBack: () => setState(() => _open = null),
+              onSignedOut: widget.onSignedOut,
+            ),
+          ),
+        ]),
+      );
+    }
     final groups = groupByCustomer(computers ?? [], _search.text);
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 20, 24, 0),
@@ -218,6 +242,14 @@ class _ComputersViewState extends State<ComputersView> {
     );
   }
 
+  EnterButtons _enterButtons(Computer computer) => EnterButtons(
+        computer: computer,
+        busy: _entering == computer.id,
+        onEnter: (option, files) =>
+            _enter(computer, option: option, files: files),
+        onType: () => _typePassword(computer),
+      );
+
   Widget _group(AoLadoColors c, MapEntry<String, List<Computer>> group) {
     return Container(
       margin: const EdgeInsets.only(bottom: 16),
@@ -240,10 +272,11 @@ class _ComputersViewState extends State<ComputersView> {
             if (i > 0) Divider(height: 1, thickness: 1, color: c.line),
             ComputerRow(
               computer: computer,
-              busy: _entering == computer.id,
-              onEnter: (option, files) =>
-                  _enter(computer, option: option, files: files),
-              onType: () => _typePassword(computer),
+              enter: _enterButtons(computer),
+              onOpen: () => setState(() {
+                _open = computer.id;
+                _error = null;
+              }),
             ),
           ],
         ],
@@ -256,13 +289,11 @@ class ComputerRow extends StatelessWidget {
   const ComputerRow(
       {super.key,
       required this.computer,
-      required this.busy,
-      required this.onEnter,
-      required this.onType});
+      required this.enter,
+      required this.onOpen});
   final Computer computer;
-  final bool busy;
-  final void Function(EntryOption option, bool files) onEnter;
-  final VoidCallback onType;
+  final Widget enter;
+  final VoidCallback onOpen;
 
   static const _state = {
     ComputerState.available: 'Disponível',
@@ -274,100 +305,142 @@ class ComputerRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = AoLadoColors.of(context);
     final options = computer.options;
-    // A que mais permite vem primeiro: é a que o botão usa.
-    final screens = options.where((o) => o.seesScreen).toList()
-      ..sort((a, b) => b.capabilities.length - a.capabilities.length);
-    final files = options.where((o) => o.movesFiles).toList()
-      ..sort((a, b) => b.capabilities.length - a.capabilities.length);
-    final ready = computer.state == ComputerState.available;
-    // No celular, o atalho dos arquivos vai para o menu: o nome precisa do espaço.
     final narrow = MediaQuery.sizeOf(context).width < 480;
-    final both = files.isNotEmpty && screens.isNotEmpty;
+    final best = computer.screens.firstOrNull ?? computer.files.firstOrNull;
+    final enrolled = computer.state != ComputerState.notEnrolled;
     final dot = switch (computer.state) {
       ComputerState.available => c.here,
       ComputerState.off => c.line,
       ComputerState.notEnrolled => AoLadoColors.there,
     };
+    final about = Row(children: [
+      Icon(Icons.desktop_windows_outlined, color: c.muted, size: 22),
+      SizedBox(width: narrow ? 10 : 16),
+      Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(computer.name,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    color: c.ink, fontSize: 15, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 2),
+            Row(children: [
+              Container(
+                  width: 8,
+                  height: 8,
+                  decoration:
+                      BoxDecoration(color: dot, shape: BoxShape.circle)),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                    [
+                      _state[computer.state]!,
+                      if (options.isEmpty) 'pede a senha',
+                      if (best != null) best.role,
+                      if (computer.os != null) computer.os!,
+                      if (computer.lowDisk) 'disco quase cheio',
+                    ].join(' · '),
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: c.muted, fontSize: 13)),
+              ),
+            ]),
+          ],
+        ),
+      ),
+    ]);
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       child: Row(children: [
-        Icon(Icons.desktop_windows_outlined, color: c.muted, size: 22),
-        SizedBox(width: narrow ? 10 : 16),
         Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(computer.name,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                      color: c.ink, fontSize: 15, fontWeight: FontWeight.w600)),
-              const SizedBox(height: 2),
-              Row(children: [
-                Container(
-                    width: 8,
-                    height: 8,
-                    decoration:
-                        BoxDecoration(color: dot, shape: BoxShape.circle)),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                      [
-                        _state[computer.state]!,
-                        if (options.isEmpty)
-                          'pede a senha'
-                        else
-                          (screens.isEmpty ? files : screens).first.role,
-                        if (computer.os != null) computer.os!,
-                      ].join(' · '),
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: c.muted, fontSize: 13)),
-                ),
-              ]),
-            ],
+          child: InkWell(
+            // Sem registro ainda não há o que ver por dentro.
+            onTap: enrolled ? onOpen : null,
+            borderRadius: BorderRadius.circular(10),
+            child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                child: about),
           ),
         ),
         const SizedBox(width: 8),
-        if (both && !narrow)
-          IconButton(
-            tooltip: 'Arquivos de ${computer.name}',
-            icon: Icon(Icons.folder_outlined, color: c.ink),
-            onPressed: ready && !busy ? () => onEnter(files.first, true) : null,
-          ),
-        PrimaryButton(
-          busy
-              ? 'Abrindo…'
-              : options.isEmpty || screens.isNotEmpty
-                  ? 'Entrar'
-                  : 'Arquivos',
-          busy: busy,
-          onPressed: !ready
-              ? null
-              : options.isEmpty
-                  ? onType
-                  : () => screens.isEmpty
-                      ? onEnter(files.first, true)
-                      : onEnter(screens.first, false),
-        ),
-        PopupMenuButton<VoidCallback>(
-          tooltip: 'Outras formas de entrar em ${computer.name}',
-          enabled: ready && !busy,
-          icon: Icon(Icons.more_vert, color: c.muted),
-          onSelected: (run) => run(),
-          itemBuilder: (_) => [
-            if (both && narrow)
-              PopupMenuItem(
-                  value: () => onEnter(files.first, true),
-                  child: const Text('Abrir só os arquivos')),
-            for (final o in options)
-              PopupMenuItem(
-                  value: () => onEnter(o, !o.seesScreen),
-                  child: Text('Entrar com “${o.name}” (${o.role})')),
-            PopupMenuItem(
-                value: onType, child: const Text('Digitar outra senha')),
-          ],
-        ),
+        enter,
       ]),
     );
+  }
+}
+
+extension on Computer {
+  List<EntryOption> _best(bool Function(EntryOption) fits) =>
+      options.where(fits).toList()
+        ..sort((a, b) => b.capabilities.length - a.capabilities.length);
+
+  /// A que mais permite vem primeiro: é a que o botão usa.
+  List<EntryOption> get screens => _best((o) => o.seesScreen);
+  List<EntryOption> get files => _best((o) => o.movesFiles);
+}
+
+class EnterButtons extends StatelessWidget {
+  const EnterButtons(
+      {super.key,
+      required this.computer,
+      required this.busy,
+      required this.onEnter,
+      required this.onType});
+  final Computer computer;
+  final bool busy;
+  final void Function(EntryOption option, bool files) onEnter;
+  final VoidCallback onType;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AoLadoColors.of(context);
+    final options = computer.options;
+    final screens = computer.screens, files = computer.files;
+    final ready = computer.state == ComputerState.available;
+    // No celular, o atalho dos arquivos vai para o menu: o nome precisa do espaço.
+    final narrow = MediaQuery.sizeOf(context).width < 480;
+    final both = files.isNotEmpty && screens.isNotEmpty;
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      if (both && !narrow)
+        IconButton(
+          tooltip: 'Arquivos de ${computer.name}',
+          icon: Icon(Icons.folder_outlined, color: c.ink),
+          onPressed: ready && !busy ? () => onEnter(files.first, true) : null,
+        ),
+      PrimaryButton(
+        busy
+            ? 'Abrindo…'
+            : options.isEmpty || screens.isNotEmpty
+                ? 'Entrar'
+                : 'Arquivos',
+        busy: busy,
+        onPressed: !ready
+            ? null
+            : options.isEmpty
+                ? onType
+                : () => screens.isEmpty
+                    ? onEnter(files.first, true)
+                    : onEnter(screens.first, false),
+      ),
+      PopupMenuButton<VoidCallback>(
+        tooltip: 'Outras formas de entrar em ${computer.name}',
+        enabled: ready && !busy,
+        icon: Icon(Icons.more_vert, color: c.muted),
+        onSelected: (run) => run(),
+        itemBuilder: (_) => [
+          if (both && narrow)
+            PopupMenuItem(
+                value: () => onEnter(files.first, true),
+                child: const Text('Abrir só os arquivos')),
+          for (final o in options)
+            PopupMenuItem(
+                value: () => onEnter(o, !o.seesScreen),
+                child: Text('Entrar com “${o.name}” (${o.role})')),
+          PopupMenuItem(
+              value: onType, child: const Text('Digitar outra senha')),
+        ],
+      ),
+    ]);
   }
 }
 
