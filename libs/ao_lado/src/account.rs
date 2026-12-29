@@ -21,6 +21,8 @@ const TICKET_FRESH: Duration = Duration::from_secs(40);
 pub enum AccountError {
     /// A tela volta para a entrada.
     SignedOut,
+    /// A senha está certa, e falta o código do aplicativo autenticador.
+    CodeNeeded,
     /// Frase para mostrar.
     Message(String),
 }
@@ -29,6 +31,7 @@ impl AccountError {
     pub fn message(&self) -> &str {
         match self {
             Self::SignedOut => "Sua sessão terminou. Entre de novo.",
+            Self::CodeNeeded => "Digite o código do aplicativo autenticador.",
             Self::Message(text) => text,
         }
     }
@@ -84,9 +87,11 @@ fn offline() -> AccountError {
 }
 
 fn refusal(reply: &Reply) -> AccountError {
-    let from_api = serde_json::from_str::<Value>(&reply.body)
-        .ok()
-        .and_then(|v| v.get("message")?.as_str().map(str::to_owned));
+    let body: Value = serde_json::from_str(&reply.body).unwrap_or_default();
+    if reply.status == 401 && body["twoFactorRequired"] == true {
+        return AccountError::CodeNeeded;
+    }
+    let from_api = body["message"].as_str().map(str::to_owned);
     AccountError::Message(match (reply.status, from_api) {
         (429, _) => "Muitas tentativas. Espere um pouco.".into(),
         (400..=499, Some(text)) => text,
@@ -134,8 +139,13 @@ impl<T: Transport> Account<T> {
         lock(&self.session).saved.is_some()
     }
 
-    pub fn login(&self, api: &str, email: &str, password: &str) -> Outcome<()> {
+    /// `code` só vai quando a conta pediu.
+    pub fn login(&self, api: &str, email: &str, password: &str, code: Option<&str>) -> Outcome<()> {
         let api = normalize_api(api).map_err(AccountError::Message)?;
+        let mut body = json!({ "email": email.trim(), "password": password });
+        if let Some(code) = code {
+            body["code"] = json!(code.trim());
+        }
         let reply = self
             .transport
             .send(&Request {
@@ -143,7 +153,7 @@ impl<T: Transport> Account<T> {
                 url: format!("{api}/api/auth/login"),
                 authorization: None,
                 cookie: None,
-                body: json!({ "email": email.trim(), "password": password }).to_string(),
+                body: body.to_string(),
             })
             .map_err(|_| offline())?;
         if !is_ok(&reply) {
@@ -427,6 +437,17 @@ mod tests {
             }
             let current = *self.0.generation.lock().unwrap();
             if r.url.ends_with("/auth/login") {
+                let two_factor = r.body.contains("dois@");
+                if two_factor && r.body.contains("certa") && !r.body.contains("123456") {
+                    return Ok(if r.body.contains("\"code\"") {
+                        Self::plain(401, json!({ "message": "Código incorreto." }))
+                    } else {
+                        Self::plain(
+                            401,
+                            json!({ "message": "Falta", "twoFactorRequired": true }),
+                        )
+                    });
+                }
                 return Ok(if r.body.contains("certa") {
                     self.issue()
                 } else {
@@ -488,16 +509,34 @@ mod tests {
     #[test]
     fn senha_errada_mostra_a_frase_da_api() {
         let (a, ..) = setup(900);
-        let e = a.login("https://x.test", "a@b.c", "errada").unwrap_err();
+        let e = a
+            .login("https://x.test", "a@b.c", "errada", None)
+            .unwrap_err();
         assert_eq!(e.message(), "E-mail ou senha incorretos.");
         assert!(!a.signed_in());
-        assert!(a.login("http://x.test", "a@b.c", "certa").is_err());
+        assert!(a.login("http://x.test", "a@b.c", "certa", None).is_err());
+    }
+
+    #[test]
+    fn segundo_fator_pede_o_codigo_so_depois_da_senha_certa() {
+        let (a, ..) = setup(900);
+        let login = |password: &str, code| a.login("https://x.test", "dois@b.c", password, code);
+        assert!(matches!(
+            login("errada", None),
+            Err(AccountError::Message(_))
+        ));
+        assert_eq!(login("certa", None), Err(AccountError::CodeNeeded));
+        let wrong = login("certa", Some("000000")).unwrap_err();
+        assert_eq!(wrong.message(), "Código incorreto.");
+        assert!(!a.signed_in());
+        login("certa", Some(" 123456 ")).unwrap();
+        assert!(a.signed_in());
     }
 
     #[test]
     fn a_sessao_volta_depois_de_fechar_o_app() {
         let (a, api, disk) = setup(900);
-        a.login("https://x.test/", "a@b.c", "certa").unwrap();
+        a.login("https://x.test/", "a@b.c", "certa", None).unwrap();
         a.me().unwrap();
         drop(a);
         let again = account(&api, &disk);
@@ -510,7 +549,7 @@ mod tests {
     #[test]
     fn token_vencido_ou_recusado_renova_sozinho() {
         let (a, api, _) = setup(1);
-        a.login("https://x.test", "a@b.c", "certa").unwrap();
+        a.login("https://x.test", "a@b.c", "certa", None).unwrap();
         a.me().unwrap();
         assert_eq!(*api.generation.lock().unwrap(), 2);
         *api.expires_in.lock().unwrap() = 900;
@@ -523,7 +562,7 @@ mod tests {
     #[test]
     fn pedidos_juntos_renovam_uma_vez_so() {
         let (a, api, _) = setup(1);
-        a.login("https://x.test", "a@b.c", "certa").unwrap();
+        a.login("https://x.test", "a@b.c", "certa", None).unwrap();
         *api.expires_in.lock().unwrap() = 900;
         std::thread::scope(|s| {
             for _ in 0..8 {
@@ -536,7 +575,7 @@ mod tests {
     #[test]
     fn rede_fora_nao_desloga_e_sessao_encerrada_sim() {
         let (a, api, disk) = setup(1);
-        a.login("https://x.test", "a@b.c", "certa").unwrap();
+        a.login("https://x.test", "a@b.c", "certa", None).unwrap();
         *api.down.lock().unwrap() = true;
         assert!(matches!(a.me(), Err(AccountError::Message(_))));
         assert!(a.signed_in());
@@ -549,7 +588,7 @@ mod tests {
     #[test]
     fn cada_conexao_leva_um_passe_novo() {
         let (a, api, _) = setup(900);
-        a.login("https://x.test", "a@b.c", "certa").unwrap();
+        a.login("https://x.test", "a@b.c", "certa", None).unwrap();
         assert!(!a.knows("123"));
         assert_eq!(enter(&a), "123");
         assert!(a.knows("123"));
@@ -561,7 +600,7 @@ mod tests {
     #[test]
     fn senha_digitada_so_e_guardada_quando_pedem_e_uma_vez() {
         let (a, api, _) = setup(900);
-        a.login("https://x.test", "a@b.c", "certa").unwrap();
+        a.login("https://x.test", "a@b.c", "certa", None).unwrap();
         let way = Way::Typed("mesa-verde".into());
         a.enter("org-1", "pc-1", way, Some("PRIVATE")).unwrap();
         a.ticket("123").unwrap();
@@ -573,7 +612,7 @@ mod tests {
     #[test]
     fn aparelho_trocado_no_meio_nao_recebe_o_passe() {
         let (a, api, _) = setup(900);
-        a.login("https://x.test", "a@b.c", "certa").unwrap();
+        a.login("https://x.test", "a@b.c", "certa", None).unwrap();
         enter(&a);
         a.ticket("123").unwrap();
         *api.engine.lock().unwrap() = "999".into();
@@ -583,7 +622,7 @@ mod tests {
     #[test]
     fn sair_esquece_a_sessao_e_as_entradas() {
         let (a, _, disk) = setup(900);
-        a.login("https://x.test", "a@b.c", "certa").unwrap();
+        a.login("https://x.test", "a@b.c", "certa", None).unwrap();
         enter(&a);
         a.logout();
         assert!(!a.signed_in() && !a.knows("123") && disk.lock().unwrap().is_none());

@@ -37,7 +37,7 @@ final viewer = option('s2', 'Gerência', ['see', 'draw']);
 
 /// O motor de mentira. Pedido que ninguém previu derruba o teste.
 class Core {
-  bool signedIn = true;
+  bool signedIn = true, twoFactor = false;
   List<Object> computers = [];
   Map<String, Object?>? enterReply, details, usage;
   bool canEnd = true;
@@ -53,6 +53,11 @@ class Core {
     return jsonEncode(switch (r['do']) {
       'state' => {
           'ok': {'signedIn': signedIn}
+        },
+      'login' when twoFactor && r['code'] != '123456' => {
+          'error': r['code'] == null ? 'Falta' : 'Código incorreto.',
+          'signedOut': false,
+          'codeNeeded': r['code'] == null,
         },
       'login' => r['password'] == 'certa'
           ? {'ok': null}
@@ -146,6 +151,36 @@ void main() {
     await tester.tap(find.text('Entrar'));
     await tester.pumpAndSettle();
     expect(find.text('RECEPÇÃO-02'), findsOneWidget);
+    await close(tester);
+  });
+
+  testWidgets('conta com segundo fator pede o código sem perder a senha',
+      (tester) async {
+    core
+      ..signedIn = false
+      ..twoFactor = true
+      ..computers = [computer('p1', 'RECEPÇÃO-02', 'Clínica')];
+    await open(tester);
+    final fields = find.byType(TextField);
+    await tester.enterText(fields.at(0), 'https://ao.test');
+    await tester.enterText(fields.at(1), 'a@b.c');
+    await tester.enterText(fields.at(2), 'certa');
+    expect(find.text('Código do aplicativo'), findsNothing);
+    await tester.tap(find.text('Entrar'));
+    await tester.pumpAndSettle();
+    expect(find.text('Código do aplicativo'), findsOneWidget);
+    expect(find.text('Falta'), findsNothing);
+    await tester.enterText(fields.at(3), '999999');
+    await tester.ensureVisible(find.text('Entrar'));
+    await tester.tap(find.text('Entrar'));
+    await tester.pumpAndSettle();
+    expect(find.text('Código incorreto.'), findsOneWidget);
+    await tester.enterText(fields.at(3), '123456');
+    await tester.ensureVisible(find.text('Entrar'));
+    await tester.tap(find.text('Entrar'));
+    await tester.pumpAndSettle();
+    expect(find.text('RECEPÇÃO-02'), findsOneWidget);
+    expect(core.all('login').last['password'], 'certa');
     await close(tester);
   });
 

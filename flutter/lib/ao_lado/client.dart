@@ -3,9 +3,13 @@
 import 'dart:convert';
 
 class AoLadoError implements Exception {
-  AoLadoError(this.message, {this.signedOut = false});
+  AoLadoError(this.message,
+      {this.signedOut = false, this.codeNeeded = false});
   final String message;
   final bool signedOut;
+
+  /// A senha está certa, e falta o código do aplicativo autenticador.
+  final bool codeNeeded;
   @override
   String toString() => message;
 }
@@ -160,15 +164,24 @@ class AoLadoClient {
       [Map<String, Object?> args = const {}]) async {
     final reply = jsonDecode(await _ask(jsonEncode({'do': what, ...args})));
     if (reply['error'] != null) {
-      throw AoLadoError(reply['error'], signedOut: reply['signedOut'] == true);
+      throw AoLadoError(reply['error'],
+          signedOut: reply['signedOut'] == true,
+          codeNeeded: reply['codeNeeded'] == true);
     }
     return reply['ok'];
   }
 
   Future<bool> signedIn() async => (await _call('state'))['signedIn'] == true;
 
-  Future<void> login(String api, String email, String password) =>
-      _call('login', {'api': api, 'email': email, 'password': password});
+  /// `code` só depois de a conta pedir.
+  Future<void> login(String api, String email, String password,
+          {String? code}) =>
+      _call('login', {
+        'api': api,
+        'email': email,
+        'password': password,
+        if (code != null) 'code': code,
+      });
 
   Future<Here> here() async {
     final h = await _call('here');
