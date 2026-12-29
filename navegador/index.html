@@ -9,25 +9,33 @@
   </head>
   <body>
     <header>
-      <h1><span id="name"></span> <small id="delay"></small></h1>
-      <button id="draw" type="button" aria-pressed="false" hidden>Marcar</button>
-      <button id="files" type="button" aria-pressed="false" hidden>Arquivos</button>
-      <select id="display" aria-label="Monitor" hidden></select>
-      <button id="cad" type="button" class="wide" hidden>Ctrl+Alt+Del</button>
-      <button id="full" type="button">Tela cheia</button>
-      <button id="leave" type="button">Sair</button>
+      <h1><span id="screen-icon"></span><span id="name"></span></h1>
+      <p id="status" hidden>
+        <span id="signal"></span><span id="quality"></span><time id="elapsed"></time>
+      </p>
     </header>
-    <main>
-      <canvas tabindex="0" aria-label="Tela do outro computador"></canvas>
-      <div id="cover">
-        <p id="state" role="status">Entrando…</p>
-        <div id="choices" hidden>
-          <button id="again" type="button">Entrar de novo</button>
-          <button id="back" type="button">Voltar</button>
+    <div id="stage">
+      <div id="left"></div>
+      <main id="area">
+        <div id="frame" hidden>
+          <canvas id="screen" tabindex="0" aria-label="Tela do outro computador"></canvas>
+          <p id="label"></p>
         </div>
-      </div>
-    </main>
-    <aside id="panel" aria-label="Arquivos do outro computador" hidden></aside>
+        <div id="cover">
+          <p id="state" role="status">Entrando…</p>
+          <div id="choices" hidden>
+            <button id="again" type="button">Entrar de novo</button>
+            <button id="back" type="button">Voltar</button>
+          </div>
+        </div>
+      </main>
+      <div id="right"></div>
+      <aside id="panel" aria-label="Arquivos do outro computador" hidden></aside>
+    </div>
+    <p id="hint" hidden>Seus cliques não chegam lá enquanto você desenha. Esc volta para o mouse.</p>
+    <nav id="bar" aria-label="O que fazer neste acesso"></nav>
+    <div id="tab"></div>
+    <div id="sheet-of-panels" hidden></div>
     <script type="module" src="/src/pagina.ts"></script>
   </body>
 </html>

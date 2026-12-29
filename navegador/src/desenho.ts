@@ -1,8 +1,8 @@
-import { type ICONS, icon } from './icones';
+import { type IconName, icon } from './icones';
 import { type Ink, type Mark, Marks, type Point, type Tool } from './marcas';
 import type { Session } from './sessao';
 
-const TOOLS: [Tool, string, keyof typeof ICONS][] = [
+const TOOLS: [Tool, string, IconName][] = [
   ['pen', 'Caneta', 'pen'],
   ['arrow', 'Seta', 'arrow'],
   ['box', 'Quadrado', 'box'],
@@ -37,6 +37,7 @@ export class Drawing {
   constructor(
     private readonly session: Session,
     private readonly screen: HTMLCanvasElement,
+    sides: { left: HTMLElement; right: HTMLElement },
     private readonly onToggle: (active: boolean) => void,
   ) {
     this.marks = new Marks(
@@ -78,6 +79,7 @@ export class Drawing {
     fades.className = 'fades';
     const check = document.createElement('input');
     check.type = 'checkbox';
+    check.className = 'switch';
     check.checked = true;
     check.onchange = () => {
       this.marks.fades = check.checked;
@@ -87,12 +89,15 @@ export class Drawing {
       fades,
       railButton('Desfazer', 'undo', () => this.marks.undo()),
       railButton('Limpar', 'trash', () => this.marks.clear()),
+      railButton('Foto', 'camera', () => this.photo()),
     );
     this.listen();
     this.watcher = new ResizeObserver(() => this.refresh());
     this.watcher.observe(screen);
     this.sheet.hidden = this.tools.hidden = this.options.hidden = this.field.hidden = true;
-    screen.parentElement?.append(this.sheet, this.tools, this.options, this.field);
+    screen.parentElement?.append(this.sheet, this.field);
+    sides.left.append(this.tools);
+    sides.right.append(this.options);
   }
 
   toggle() {
@@ -102,6 +107,18 @@ export class Drawing {
       this.sheet.focus();
       this.onToggle(true);
     }
+  }
+
+  /** A tela com o que está desenhado por cima, no tamanho de lá. */
+  photo() {
+    const { width, height } = this.screen;
+    const copy = document.createElement('canvas');
+    copy.width = width;
+    copy.height = height;
+    const c = copy.getContext('2d');
+    c?.drawImage(this.screen, 0, 0);
+    if (!this.sheet.hidden) c?.drawImage(this.sheet, 0, 0, width, height);
+    savePicture(copy);
   }
 
   private stop() {
@@ -342,10 +359,24 @@ function rail(label: string): HTMLElement {
   return element;
 }
 
-function railButton(label: string, name: keyof typeof ICONS, onClick: () => void) {
+function railButton(label: string, name: IconName, onClick: () => void) {
   const button = document.createElement('button');
   button.type = 'button';
   button.append(icon(name), label);
   button.onclick = onClick;
   return button;
+}
+
+export function savePicture(canvas: HTMLCanvasElement) {
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    const now = new Date();
+    const two = (n: number) => String(n).padStart(2, '0');
+    const day = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+    link.download = `Tela ${day} ${two(now.getHours())}h${two(now.getMinutes())}.png`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+  });
 }

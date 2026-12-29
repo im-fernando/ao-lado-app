@@ -7,7 +7,12 @@ import { position } from './teclas';
 /** O texto chega lá num caminho e a tecla em outro: a tecla espera o texto estar no lugar. */
 const PASTE_WAIT = 120;
 
-export function control(session: Session, canvas: HTMLCanvasElement): () => void {
+export function control(
+  session: Session,
+  canvas: HTMLCanvasElement,
+  /** A pessoa deixou o que copia aqui ir para lá. */
+  shares: () => boolean = () => true,
+): () => void {
   const stop = new AbortController();
   const on = { signal: stop.signal };
   const pressed = new Map<string, number>();
@@ -93,7 +98,7 @@ export function control(session: Session, canvas: HTMLCanvasElement): () => void
           ...(event.getModifierState('CapsLock') ? [ControlKey.CapsLock] : []),
           ...(event.getModifierState('NumLock') ? [ControlKey.NumLock] : []),
         ];
-        const pastes = down && !event.repeat && event.ctrlKey && event.code === 'KeyV';
+        const pastes = down && !event.repeat && event.ctrlKey && event.code === 'KeyV' && shares();
         if (pastes) {
           // Deixa o navegador colar: é o `paste` que entrega o texto daqui, sem pedir permissão.
           held ??= [];
