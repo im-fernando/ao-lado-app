@@ -68,6 +68,6 @@ describe('barra', () => {
 
   it('em tela cheia os mesmos botões têm nome, mesmo só com o desenho', () => {
     const names = [...parts.tab.querySelectorAll('button')].map((b) => b.ariaLabel ?? b.textContent?.trim());
-    expect(names).toEqual(['Controlar', 'Conversa', 'Sair da tela cheia']);
+    expect(names).toEqual(['Controlar', 'Conversa, 2 por ler', 'Sair da tela cheia']);
   });
 });

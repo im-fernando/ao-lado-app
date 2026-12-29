@@ -5,6 +5,9 @@ import 'package:flutter/foundation.dart';
 
 const double kSessionBarHeight = 76;
 const double kSessionEdge = 3;
+
+/// O nome do computador, preso por fora da moldura para não tapar o alto da tela de lá.
+const double kSessionLabelHeight = 26;
 const double kSessionRailWidth = 76;
 
 /// As ferramentas de desenho estão abertas dos dois lados da imagem. Um por janela: só a aba da

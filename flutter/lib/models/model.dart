@@ -2362,7 +2362,8 @@ class CanvasModel with ChangeNotifier {
       ? tabBarHeight +
           windowBorderWidth +
           kDragToResizeAreaPadding.top +
-          _frameEdge
+          _frameEdge +
+          (_framed ? kSessionLabelHeight : 0)
       : 0;
   static double get bottomToEdge =>
       isDesktop

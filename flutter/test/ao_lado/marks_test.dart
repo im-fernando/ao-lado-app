@@ -175,7 +175,6 @@ void main() {
             listenable: marks,
             builder: (context, _) => SessionFrame(
               title: 'Desenhando em SERVIDOR',
-              titleStays: true,
               fullscreen: false,
               onExitFullscreen: () {},
               left: marks.active ? MarksToolRail(marks) : null,
@@ -213,7 +212,8 @@ void main() {
 
     /// O canto da imagem na janela.
     const corner =
-        Offset(kSessionRailWidth + kSessionEdge + 10, kSessionEdge + 10);
+        Offset(kSessionRailWidth + kSessionEdge + 10,
+            kSessionLabelHeight + kSessionEdge + 10);
 
     testWidgets('o clique vira marca e não chega lá', (tester) async {
       await open(tester);
