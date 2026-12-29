@@ -376,11 +376,9 @@ pub fn ask(request: &str) -> String {
             text("programKey"),
             text("programName"),
         )),
-        "command" => reply(account.command(
-            text("organization"),
-            text("computer"),
-            text("command"),
-        )),
+        "command" => {
+            reply(account.command(text("organization"), text("computer"), text("command")))
+        }
         "enter" => {
             let way = match request["passwordId"].as_str() {
                 Some(id) => Way::Saved(id.to_owned()),
