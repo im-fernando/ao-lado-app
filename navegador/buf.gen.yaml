@@ -1,0 +1,9 @@
+version: v2
+# A definição é a mesma que o app compila: mudou lá, muda aqui na próxima geração.
+inputs:
+  - directory: ../libs/base/protos
+  - directory: ../libs/hbb_common/protos
+plugins:
+  - local: ./node_modules/.bin/protoc-gen-es
+    out: src/gerado
+    opt: target=ts

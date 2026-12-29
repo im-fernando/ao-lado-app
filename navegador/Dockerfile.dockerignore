@@ -1,0 +1,7 @@
+**
+!navegador
+!libs/base/protos
+!libs/hbb_common/protos
+navegador/node_modules
+navegador/dist
+navegador/src/gerado

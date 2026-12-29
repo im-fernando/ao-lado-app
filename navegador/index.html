@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>Acesso · Ao Lado</title>
+    <link rel="stylesheet" href="/src/pagina.css" />
+  </head>
+  <body>
+    <header>
+      <h1><span id="name"></span> <small id="delay"></small></h1>
+      <select id="display" aria-label="Monitor" hidden></select>
+      <button id="cad" type="button" class="wide" hidden>Ctrl+Alt+Del</button>
+      <button id="full" type="button">Tela cheia</button>
+      <button id="leave" type="button">Sair</button>
+    </header>
+    <main>
+      <canvas tabindex="0" aria-label="Tela do outro computador"></canvas>
+      <div id="cover">
+        <p id="state" role="status">Entrando…</p>
+        <div id="choices" hidden>
+          <button id="again" type="button">Entrar de novo</button>
+          <button id="back" type="button">Voltar</button>
+        </div>
+      </div>
+    </main>
+    <script type="module" src="/src/pagina.ts"></script>
+  </body>
+</html>

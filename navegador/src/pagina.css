@@ -1,0 +1,84 @@
+@import '@fontsource-variable/atkinson-hyperlegible-next';
+
+/* Os mesmos tokens do site, no escuro. Amarelo é "lá": a moldura diz em que computador se mexe. */
+:root {
+  color-scheme: dark;
+  --app: #0c1614;
+  --surface: #13201d;
+  --sunken: #1f302c;
+  --ink: #f1f5f4;
+  --muted: #a5b5b1;
+  --line: #2e423d;
+  --there: #f5b52e;
+  --on-there: #3a2a06;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  overflow: hidden;
+  background: var(--app);
+  color: var(--ink);
+  font: 15px/1.45 'Atkinson Hyperlegible Next Variable', system-ui, sans-serif;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 4px 12px;
+  background: var(--there);
+  color: var(--on-there);
+}
+h1 { min-width: 0; margin: 0 auto 0 0; font-size: 1rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+h1 small { font-size: 13px; font-weight: 400; }
+button, select {
+  min-height: 44px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 10px;
+  background: rgb(58 42 6 / 0.12);
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+button:hover, select:hover { background: rgb(58 42 6 / 0.22); }
+option { background: var(--surface); color: var(--ink); }
+:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+[hidden] { display: none !important; }
+#leave { background: var(--on-there); color: var(--there); }
+main { position: relative; display: grid; place-items: center; min-height: 0; border: 3px solid var(--there); border-top: 0; }
+canvas { max-width: 100%; max-height: 100%; touch-action: none; }
+/* A moldura amarela já diz para onde vai o teclado. */
+canvas:focus-visible { outline: none; }
+#cover {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 16px;
+  padding: 24px;
+  background: var(--app);
+  text-align: center;
+}
+#cover p { max-width: 44ch; margin: 0; font-size: 1.125rem; }
+#cover div { display: flex; gap: 12px; }
+#cover button { background: var(--sunken); }
+#cover #again { background: var(--there); color: var(--on-there); }
+/* Em tela cheia a barra sai da frente e volta com o mouse no topo. */
+:fullscreen header, body.full header {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 1;
+  transform: translateY(-100%);
+  transition: transform 0.15s;
+}
+body.full header.near, body.full header:focus-within { transform: none; }
+body.full { grid-template-rows: 1fr; }
+body.full main { border-top: 3px solid var(--there); }
+@media (max-width: 640px) { .wide { display: none; } header { gap: 4px; padding: 4px 8px; } button, select { padding: 0 10px; } }
+@media (prefers-reduced-motion: reduce) { header { transition: none !important; } }

@@ -1,0 +1,25 @@
+# Entrar pelo navegador
+
+A página que mostra o computador de lá num navegador, sem instalar nada. É servida em `/acesso/` na
+mesma origem do site, que a abre dentro da página dele. As duas só trocam mensagens (`postMessage`):
+
+| De | Mensagem | Quando |
+|---|---|---|
+| daqui | `{ type: 'ask' }` | precisa de um passe: ao abrir, ao entrar de novo e quando a conexão cai |
+| do site | `{ type: 'enter', engineId, ticket, person, computer }` | o passe, que vale por segundos |
+| do site | `{ type: 'refused', message }` | a API não deixou |
+| daqui | `{ type: 'leave' }` | a pessoa clicou em Sair |
+
+Quem pode o quê não se decide aqui: o computador de lá confere o passe e recusa o resto.
+
+`npm run dev` abre em `http://localhost:5180/acesso/`. A chave pública do servidor de conexão entra na
+geração, em `VITE_AO_LADO_KEY`.
+
+Para gerar a imagem, da raiz do repositório:
+
+```
+docker build -f navegador/Dockerfile --build-arg VITE_AO_LADO_KEY=<chave pública> -t ao-lado-navegador .
+```
+
+Ela espera em `/ponte` os soquetes `id.sock` e `relay.sock`, que levam às portas de navegador do
+servidor de conexão (21118 e 21119).
