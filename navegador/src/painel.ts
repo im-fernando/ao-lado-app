@@ -2,7 +2,7 @@ import { safeParts } from './caminho';
 import type { Server } from './conexao';
 import { asDownload, asFolder, canTakeFolders, MAX_DOWNLOAD } from './destino';
 import { type FileEntry, FileType } from './gerado/message_pb';
-import { type ICONS, icon } from './icones';
+import { type IconName, icon } from './icones';
 import { type Folder, Folders, isFolder } from './pastas';
 import type { Entry } from './sessao';
 import { type Batch, dropped, together } from './soltar';
@@ -359,7 +359,7 @@ function make(tag: string, className = ''): HTMLElement {
   return element;
 }
 
-function action(label: string, name: keyof typeof ICONS, onClick: () => void): HTMLButtonElement {
+function action(label: string, name: IconName, onClick: () => void): HTMLButtonElement {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'square';

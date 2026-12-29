@@ -1,7 +1,8 @@
-import { create } from '@bufbuild/protobuf';
+import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { connect, type Link, type Server, VERSION } from './conexao';
 import {
+  ChatMessageSchema,
   type Clipboard,
   ClipboardFormat,
   ControlKey,
@@ -12,6 +13,7 @@ import {
   type Message,
   type Misc,
   OptionMessage_BoolOption,
+  OptionMessageSchema,
   PermissionInfo_Permission,
   PluginRequestSchema,
   SupportedDecoding_PreferCodec,
@@ -28,6 +30,7 @@ export type SessionEvents = {
   onControl: () => void;
   onCursor: (cursor: CursorData | string) => void;
   onCopied: (text: string) => void;
+  onChat: (text: string) => void;
   onEnd: (end: End) => void;
 };
 
@@ -48,6 +51,8 @@ export class Session {
   showsMarks = false;
   /** O papel deixa mexer, e quem está lá não desligou. */
   controls = true;
+  /** A pessoa daqui escolheu só olhar. */
+  viewOnly = false;
   readonly screen: Screen;
   /** Ida e volta até lá, em ms, medida pelo outro lado. */
   delay = 0;
@@ -115,7 +120,8 @@ export class Session {
         return this.copied(union.value.clipboards);
       case 'testDelay':
         if (union.value.fromClient) return;
-        this.delay = union.value.lastDelay;
+        // Zero é a primeira pergunta, antes de haver resposta para medir.
+        this.delay = union.value.lastDelay || this.delay;
         return this.link?.send(union);
       case 'misc':
         return this.told(union.value.union);
@@ -124,6 +130,7 @@ export class Session {
 
   private told(union: Misc['union']) {
     if (union.case === 'closeReason') return this.end(union.value, false);
+    if (union.case === 'chatMessage') return this.events.onChat(union.value.text);
     if (union.case === 'permissionInfo') {
       if (union.value.permission !== PermissionInfo_Permission.Keyboard) return;
       this.controls = union.value.enabled;
@@ -186,13 +193,17 @@ export class Session {
     this.events.onDisplays();
   }
 
+  private get acts() {
+    return this.controls && !this.viewOnly;
+  }
+
   mouse(mask: number, x: number, y: number) {
-    if (this.controls) this.link?.send({ case: 'mouseEvent', value: { mask, x, y } });
+    if (this.acts) this.link?.send({ case: 'mouseEvent', value: { mask, x, y } });
   }
 
   /** As travas vão junto: sem elas o outro lado desligaria o Caps Lock dele para acompanhar. */
   key(position: number, down: boolean, locks: ControlKey[]) {
-    if (!this.controls) return;
+    if (!this.acts) return;
     this.link?.send({
       case: 'keyEvent',
       value: {
@@ -204,16 +215,48 @@ export class Session {
     });
   }
 
-  ctrlAltDel() {
-    if (!this.controls) return;
+  /** Teclas que o navegador nunca entregaria. */
+  press(key: ControlKey.CtrlAltDel | ControlKey.LockScreen) {
+    if (!this.acts) return;
     this.link?.send({
       case: 'keyEvent',
       value: {
         down: true,
         mode: KeyboardMode.Legacy,
-        union: { case: 'controlKey', value: ControlKey.CtrlAltDel },
+        union: { case: 'controlKey', value: key },
       },
     });
+  }
+
+  /** Para o campo que não aceita colar: escreve letra por letra lá. */
+  type(text: string) {
+    if (!this.acts) return;
+    this.link?.send({
+      case: 'keyEvent',
+      value: { press: true, mode: KeyboardMode.Legacy, union: { case: 'seq', value: text } },
+    });
+  }
+
+  say(text: string) {
+    this.misc({ case: 'chatMessage', value: create(ChatMessageSchema, { text }) });
+  }
+
+  set quality(imageQuality: ImageQuality) {
+    this.option({ imageQuality });
+  }
+
+  set sharesClipboard(on: boolean) {
+    this.option({
+      disableClipboard: on ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
+    });
+  }
+
+  private option(value: MessageInitShape<typeof OptionMessageSchema>) {
+    this.misc({ case: 'option', value: create(OptionMessageSchema, value) });
+  }
+
+  refresh() {
+    this.misc({ case: 'refreshVideo', value: true });
   }
 
   mark(order: string) {

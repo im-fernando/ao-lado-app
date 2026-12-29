@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -43,12 +44,13 @@ class SessionFrame extends StatefulWidget {
     super.key,
     required this.child,
     required this.title,
-    this.titleStays = false,
     required this.actions,
     required this.fullscreen,
     required this.onExitFullscreen,
     this.left,
     this.right,
+    this.image,
+    this.canvas,
   });
   final Widget child;
 
@@ -56,8 +58,11 @@ class SessionFrame extends StatefulWidget {
   final Widget? left, right;
   final String title;
 
-  /// O nome já está na aba. Fica na tela só o que muda o cuidado: tela escondida, só vendo.
-  final bool titleStays;
+  /// Onde a imagem está dentro de `child`. A moldura fica justa nela, e não na janela.
+  final Rect? Function()? image;
+
+  /// Avisa quando a imagem muda de lugar ou de tamanho.
+  final Listenable? canvas;
   final List<SessionAction> actions;
   final bool fullscreen;
   final VoidCallback onExitFullscreen;
@@ -78,12 +83,42 @@ class _SessionFrameState extends State<SessionFrame> {
     }
   }
 
+  /// A moldura e o nome, em volta do que aparece da imagem dentro de `area`.
+  Widget _around(Rect area) {
+    final image = widget.image?.call()?.shift(area.topLeft).intersect(area);
+    final shown = image == null || image.isEmpty ? area : image;
+    final frame = widget.fullscreen ? shown : shown.inflate(kSessionEdge);
+    // Imagem estreita não espreme o nome.
+    final label = math.min(math.max(frame.width, 320.0), area.width);
+    return Stack(children: [
+      Positioned.fromRect(
+        rect: frame,
+        child: DecoratedBox(
+          key: const ValueKey('moldura'),
+          decoration: BoxDecoration(
+            border: Border.all(color: AoLadoColors.there, width: kSessionEdge),
+          ),
+        ),
+      ),
+      if (!widget.fullscreen)
+        Positioned(
+          left: (frame.center.dx - label / 2)
+              .clamp(area.left, math.max(area.left, area.right - label)),
+          top: frame.top - kSessionLabelHeight,
+          width: label,
+          height: kSessionLabelHeight,
+          child: Center(child: _Label(widget.title)),
+        ),
+    ]);
+  }
+
   @override
   Widget build(BuildContext context) {
     final fullscreen = widget.fullscreen;
     final left = widget.left == null ? 0.0 : kSessionRailWidth;
     final right = widget.right == null ? 0.0 : kSessionRailWidth;
     final edge = fullscreen ? 0.0 : kSessionEdge;
+    final top = fullscreen ? 0.0 : kSessionEdge + kSessionLabelHeight;
     final open = widget.actions
         .where((a) => a.label == _open && a.panel != null)
         .firstOrNull;
@@ -97,20 +132,20 @@ class _SessionFrameState extends State<SessionFrame> {
             Positioned.fill(
               child: Padding(
                 padding:
-                    EdgeInsets.fromLTRB(edge + left, edge, edge + right, edge),
+                    EdgeInsets.fromLTRB(edge + left, top, edge + right, edge),
                 child: widget.child,
               ),
             ),
-            Positioned(
-              left: left,
-              top: 0,
-              right: right,
-              bottom: 0,
+            Positioned.fill(
               child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    border: Border.all(
-                        color: AoLadoColors.there, width: kSessionEdge),
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([widget.canvas]),
+                  builder: (_, __) => LayoutBuilder(
+                    builder: (_, box) => _around(Rect.fromLTRB(
+                        edge + left,
+                        top,
+                        box.maxWidth - edge - right,
+                        box.maxHeight - edge)),
                   ),
                 ),
               ),
@@ -119,12 +154,6 @@ class _SessionFrameState extends State<SessionFrame> {
               Positioned(left: 0, top: 0, bottom: 0, child: widget.left!),
             if (widget.right != null)
               Positioned(right: 0, top: 0, bottom: 0, child: widget.right!),
-            if (!fullscreen)
-              Align(
-                alignment: Alignment.topCenter,
-                child: IgnorePointer(
-                    child: _Label(widget.title, stays: widget.titleStays)),
-              ),
             if (open != null) ...[
               // Clique fora fecha, e não chega ao computador de lá.
               Positioned.fill(
@@ -206,65 +235,32 @@ class PanelScope extends InheritedWidget {
   bool updateShouldNotify(PanelScope oldWidget) => false;
 }
 
-/// Aparece ao entrar e quando muda, e sai para não tapar o alto da tela de lá.
-class _Label extends StatefulWidget {
-  const _Label(this.text, {required this.stays});
+class _Label extends StatelessWidget {
+  const _Label(this.text);
   final String text;
-  final bool stays;
 
   @override
-  State<_Label> createState() => _LabelState();
-}
-
-class _LabelState extends State<_Label> {
-  bool _shown = true;
-  Timer? _timer;
-
-  @override
-  void initState() {
-    super.initState();
-    _show();
-  }
-
-  @override
-  void didUpdateWidget(_Label old) {
-    super.didUpdateWidget(old);
-    if (old.text != widget.text || old.stays != widget.stays) _show();
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  void _show() {
-    _timer?.cancel();
-    _shown = true;
-    if (!widget.stays) {
-      _timer = Timer(const Duration(seconds: 5), () {
-        if (mounted) setState(() => _shown = false);
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => !_shown
-      ? const SizedBox()
-      : Container(
-          constraints: const BoxConstraints(maxWidth: 640),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
-          decoration: const BoxDecoration(
-            color: AoLadoColors.there,
-            borderRadius: BorderRadius.vertical(bottom: Radius.circular(10)),
+  Widget build(BuildContext context) => Container(
+        height: kSessionLabelHeight,
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        decoration: const BoxDecoration(
+          color: AoLadoColors.there,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(10)),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          const Icon(Icons.desktop_windows_outlined,
+              size: 15, color: AoLadoColors.onThere),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(text,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    color: AoLadoColors.onThere,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600)),
           ),
-          child: Text(widget.text,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                  color: AoLadoColors.onThere,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600)),
-        );
+        ]),
+      );
 }
 
 class _BarButton extends StatelessWidget {

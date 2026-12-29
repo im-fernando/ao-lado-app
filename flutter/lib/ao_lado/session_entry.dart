@@ -126,7 +126,6 @@ class _SessionWindowState extends State<SessionWindow> {
           if (_peer.isSet.isFalse) {
             return SessionFrame(
               title: 'Entrando em $name',
-              titleStays: true,
               fullscreen: stateGlobal.fullscreen.value,
               onExitFullscreen: () => stateGlobal.setFullscreen(false),
               actions: [
@@ -144,8 +143,8 @@ class _SessionWindowState extends State<SessionWindow> {
                     : _model.viewOnly || !_model.keyboard
                         ? 'Só vendo $name'
                         : 'Você está em $name',
-            titleStays:
-                _marks.active || hidden || _model.viewOnly || !_model.keyboard,
+            image: () => _geometry()?.local,
+            canvas: ffi.canvasModel,
             fullscreen: stateGlobal.fullscreen.value,
             onExitFullscreen: () => stateGlobal.setFullscreen(false),
             left: _marks.active ? MarksToolRail(_marks) : null,

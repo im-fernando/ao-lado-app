@@ -58,7 +58,7 @@ void main() {
       {bool fullscreen = false,
       List<SessionAction>? actions,
       VoidCallback? onExit,
-      bool titleStays = false,
+      Rect? image,
       Size size = const Size(1200, 800)}) async {
     remoteTaps = 0;
     tester.view.physicalSize = size;
@@ -69,7 +69,7 @@ void main() {
       home: Scaffold(
         body: SessionFrame(
           title: 'Você está em RECEPÇÃO-02',
-          titleStays: titleStays,
+          image: image == null ? null : () => image,
           actions: actions ?? bar(),
           fullscreen: fullscreen,
           onExitFullscreen: onExit ?? () {},
@@ -90,7 +90,10 @@ void main() {
     await open(tester);
     expect(
         tester.getRect(find.byKey(remote)),
-        const Rect.fromLTRB(kSessionEdge, kSessionEdge, 1200 - kSessionEdge,
+        const Rect.fromLTRB(
+            kSessionEdge,
+            kSessionEdge + kSessionLabelHeight,
+            1200 - kSessionEdge,
             800 - kSessionBarHeight - kSessionEdge));
     await open(tester, fullscreen: true);
     expect(tester.getRect(find.byKey(remote)),
@@ -163,15 +166,26 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('a etiqueta sai sozinha, menos quando é um aviso',
+  testWidgets('a moldura é justa na imagem, com o nome sempre preso nela',
       (tester) async {
-    await open(tester);
-    expect(find.text('Você está em RECEPÇÃO-02'), findsOneWidget);
-    await tester.pump(const Duration(seconds: 6));
-    expect(find.text('Você está em RECEPÇÃO-02'), findsNothing);
-    await open(tester, titleStays: true);
-    await tester.pump(const Duration(seconds: 6));
-    expect(find.text('Você está em RECEPÇÃO-02'), findsOneWidget);
+    final frame = find.byKey(const ValueKey('moldura'));
+    final name = find.text('Você está em RECEPÇÃO-02');
+    // A imagem não enche a janela: sobra em cima e embaixo.
+    await open(tester, image: const Rect.fromLTWH(0, 100, 1194, 500));
+    await tester.pump(const Duration(seconds: 10));
+    final origin = tester.getTopLeft(find.byKey(remote));
+    final shown = const Rect.fromLTWH(0, 100, 1194, 500).shift(origin);
+    expect(tester.getRect(frame), shown.inflate(kSessionEdge));
+    expect(tester.getRect(name).bottom, lessThan(shown.top));
+    expect(tester.getRect(name).top,
+        greaterThan(shown.top - kSessionEdge - kSessionLabelHeight));
+    expect(tester.getCenter(name).dx, closeTo(shown.center.dx, 20));
+
+    // Ampliada, passa da janela: a moldura para na beirada.
+    await open(tester, image: const Rect.fromLTWH(-300, -300, 3000, 3000));
+    expect(tester.getRect(frame),
+        tester.getRect(find.byKey(remote)).inflate(kSessionEdge));
+    expect(tester.getRect(name).top, greaterThanOrEqualTo(0));
   });
 
   testWidgets('janela pequena não estoura', (tester) async {
