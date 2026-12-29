@@ -44,13 +44,15 @@ export function switchRow(
   value: boolean,
   onChange: (value: boolean) => void,
   detail?: string,
+  disabled = false,
 ): HTMLElement {
   const row = document.createElement('label');
-  row.className = 'row';
+  row.className = disabled ? 'row off' : 'row';
   const check = document.createElement('input');
   check.type = 'checkbox';
   check.className = 'switch';
   check.checked = value;
+  check.disabled = disabled;
   check.onchange = () => onChange(check.checked);
   row.append(icon(name), words(label, detail), check);
   return row;
