@@ -88,7 +88,11 @@ class _SessionWindowState extends State<SessionWindow> {
     _railsOpen = _marks.active;
     sessionRails.value = _railsOpen;
     // Solta o teclado de lá. Ele volta quando o mouse entrar na imagem de novo.
-    if (_railsOpen) ffi.inputModel.enterOrLeave(false);
+    if (_railsOpen) {
+      ffi.inputModel.enterOrLeave(false);
+      // A conversa abre por cima das ferramentas.
+      ffi.chatModel.hideChatWindowOverlay();
+    }
   }
 
   void _resize() => ffi.canvasModel.updateViewStyle();
