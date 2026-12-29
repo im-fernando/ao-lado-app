@@ -21,7 +21,8 @@ export class Screen {
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
-    private readonly events: { onBroken: () => void },
+    /** Pede a imagem inteira de novo. */
+    private readonly refresh: () => void,
   ) {}
 
   private open(): VideoDecoder {
@@ -38,17 +39,21 @@ export class Screen {
         this.sentAt.delete(frame.timestamp);
         frame.close();
       },
-      error: () => this.restart(),
+      error: () => {
+        this.restart();
+        this.refresh();
+      },
     });
     decoder.configure(CONFIG);
     return decoder;
   }
 
-  private restart() {
+  /** Outro monitor ou imagem estragada: recomeça do próximo quadro inteiro. */
+  restart() {
+    this.close();
     this.decoder = undefined;
     this.started = false;
     this.sentAt.clear();
-    this.events.onBroken();
   }
 
   show(frame: RemoteFrame) {
@@ -77,10 +82,11 @@ export class Screen {
       );
     } catch {
       this.restart();
+      this.refresh();
     }
   }
 
   close() {
-    if (this.decoder?.state !== 'closed') this.decoder?.close();
+    if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
   }
 }

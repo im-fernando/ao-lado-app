@@ -6,7 +6,9 @@ RUN npm ci
 COPY libs/base/protos /repo/libs/base/protos
 COPY libs/hbb_common/protos /repo/libs/hbb_common/protos
 COPY navegador ./
-RUN npm run build
+# A chave pública do servidor de conexão, a mesma que vai no app.
+ARG VITE_AO_LADO_KEY
+RUN test -n "$VITE_AO_LADO_KEY" && npm run build
 
 FROM nginx:1.27-alpine
 COPY navegador/nginx.conf /etc/nginx/conf.d/default.conf

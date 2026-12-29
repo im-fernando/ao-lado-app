@@ -1,47 +1,78 @@
-import type { Link } from './conexao';
-import { connect, type Server, VERSION } from './conexao';
+import { connect, type Link, type Server, VERSION } from './conexao';
 import {
+  type Clipboard,
+  ClipboardFormat,
+  ControlKey,
+  type CursorData,
+  type DisplayInfo,
   ImageQuality,
   KeyboardMode,
   type Message,
-  type PeerInfo,
+  type Misc,
+  OptionMessage_BoolOption,
+  PermissionInfo_Permission,
   SupportedDecoding_PreferCodec,
 } from './gerado/message_pb';
+import { copiedText } from './texto';
 import { Screen } from './video';
 
 export type Entry = { engineId: string; ticket: string; person: string };
+export type End = { reason: string; /** Caiu sozinho: vale tentar de novo sem perguntar. */ dropped: boolean };
 export type SessionEvents = {
-  onReady: (peer: PeerInfo) => void;
-  onEnd: (reason: string) => void;
+  onReady: () => void;
+  onDisplays: () => void;
+  onControl: () => void;
+  onCursor: (cursor: CursorData | string) => void;
+  onCopied: (text: string) => void;
+  onEnd: (end: End) => void;
 };
 
-/** Um acesso aberto. */
+/** De lá chega uma medida por segundo. Silêncio deste tamanho é rede morta que não avisou. */
+const SILENCE = 12_000;
+
+/** Um acesso aberto. Terminou, terminou: entrar de novo é outro. */
 export class Session {
   private link?: Link;
   private ended = false;
-  peer?: PeerInfo;
+  private ready = false;
+  private heardAt = 0;
+  private watchdog = 0;
+  displays: DisplayInfo[] = [];
+  current = 0;
+  platform = '';
+  /** O papel deixa mexer, e quem está lá não desligou. */
+  controls = true;
   readonly screen: Screen;
-  /** Ida e volta até lá, medida pelo outro lado. */
+  /** Ida e volta até lá, em ms, medida pelo outro lado. */
   delay = 0;
 
   constructor(
     canvas: HTMLCanvasElement,
     private readonly events: SessionEvents,
   ) {
-    this.screen = new Screen(canvas, {
-      onBroken: () => this.misc({ case: 'refreshVideo', value: true }),
-    });
+    this.screen = new Screen(canvas, () => this.misc({ case: 'refreshVideo', value: true }));
   }
 
   async open(server: Server, entry: Entry) {
-    const link = await connect(server, entry.engineId);
-    // Fecharam a página enquanto conectava.
-    if (this.ended) return link.close();
-    this.link = link;
-    link.listen(
-      (message) => this.receive(message, entry),
-      () => this.end('A conexão caiu.'),
-    );
+    try {
+      const link = await connect(server, entry.engineId);
+      // Fecharam a página enquanto conectava.
+      if (this.ended) return link.close();
+      this.link = link;
+      this.heardAt = performance.now();
+      this.watchdog = window.setInterval(() => {
+        if (performance.now() - this.heardAt > SILENCE) this.end('A conexão caiu.', true);
+      }, 2_000);
+      link.listen(
+        (message) => {
+          this.heardAt = performance.now();
+          this.receive(message, entry);
+        },
+        () => this.end('A conexão caiu.', true),
+      );
+    } catch (error) {
+      this.end((error as Error).message, false);
+    }
   }
 
   private receive({ union }: Message, entry: Entry) {
@@ -50,22 +81,58 @@ export class Session {
         return this.login(entry);
       case 'loginResponse': {
         const answer = union.value.union;
-        if (answer.case === 'peerInfo') {
-          this.peer = answer.value;
-          this.events.onReady(answer.value);
-        } else if (answer.case === 'error') this.end(answer.value);
-        return;
+        if (answer.case === 'error') return this.end(answer.value, false);
+        if (answer.case !== 'peerInfo') return;
+        this.ready = true;
+        this.platform = answer.value.platform;
+        this.displays = answer.value.displays;
+        this.current = answer.value.currentDisplay;
+        return this.events.onReady();
       }
+      case 'peerInfo':
+        // Ligaram, tiraram ou mudaram um monitor.
+        if (union.value.displays.length === 0) return;
+        this.displays = union.value.displays;
+        if (this.current >= this.displays.length) this.watch(0);
+        return this.events.onDisplays();
       case 'videoFrame':
-        return this.screen.show(union.value);
+        if (union.value.display === this.current) this.screen.show(union.value);
+        return;
+      case 'cursorData':
+        return this.events.onCursor(union.value);
+      case 'cursorId':
+        return this.events.onCursor(union.value);
+      case 'clipboard':
+        return this.copied([union.value]);
+      case 'multiClipboards':
+        return this.copied(union.value.clipboards);
       case 'testDelay':
         if (union.value.fromClient) return;
         this.delay = union.value.lastDelay;
         return this.link?.send(union);
       case 'misc':
-        if (union.value.union.case === 'closeReason') this.end(union.value.union.value);
-        return;
+        return this.told(union.value.union);
     }
+  }
+
+  private told(union: Misc['union']) {
+    if (union.case === 'closeReason') return this.end(union.value, false);
+    if (union.case === 'permissionInfo') {
+      if (union.value.permission !== PermissionInfo_Permission.Keyboard) return;
+      this.controls = union.value.enabled;
+      return this.events.onControl();
+    }
+    if (union.case === 'switchDisplay') {
+      const { display, x, y, width, height } = union.value;
+      const known = this.displays[display];
+      if (known && width > 0) Object.assign(known, { x, y, width, height });
+      this.events.onDisplays();
+    }
+  }
+
+  private copied(clipboards: Clipboard[]) {
+    const text = copiedText(clipboards);
+    if (text) this.events.onCopied(text);
   }
 
   private login(entry: Entry) {
@@ -83,38 +150,80 @@ export class Session {
         videoAckRequired: false,
         option: {
           imageQuality: ImageQuality.Balanced,
-          supportedDecoding: {
-            abilityVp9: 1,
-            prefer: SupportedDecoding_PreferCodec.VP9,
-          },
+          disableAudio: OptionMessage_BoolOption.Yes,
+          supportedDecoding: { abilityVp9: 1, prefer: SupportedDecoding_PreferCodec.VP9 },
         },
       },
     });
   }
 
-  private misc(union: Extract<Message['union'], { case: 'misc' }>['value']['union']) {
+  private misc(union: Misc['union']) {
     this.link?.send({ case: 'misc', value: { union } });
   }
 
-  mouse(mask: number, x: number, y: number) {
-    this.link?.send({ case: 'mouseEvent', value: { mask, x, y } });
+  get display(): DisplayInfo | undefined {
+    return this.displays[this.current];
   }
 
-  key(position: number, down: boolean) {
+  watch(display: number) {
+    this.current = display;
+    this.screen.restart();
+    this.link?.send({
+      case: 'misc',
+      value: { union: { case: 'switchDisplay', value: { display } } },
+    });
+    this.link?.send({
+      case: 'misc',
+      value: { union: { case: 'captureDisplays', value: { set: [display] } } },
+    });
+    this.events.onDisplays();
+  }
+
+  mouse(mask: number, x: number, y: number) {
+    if (this.controls) this.link?.send({ case: 'mouseEvent', value: { mask, x, y } });
+  }
+
+  /** As travas vão junto: sem elas o outro lado desligaria o Caps Lock dele para acompanhar. */
+  key(position: number, down: boolean, locks: ControlKey[]) {
+    if (!this.controls) return;
     this.link?.send({
       case: 'keyEvent',
-      value: { down, mode: KeyboardMode.Map, union: { case: 'chr', value: position } },
+      value: {
+        down,
+        mode: KeyboardMode.Map,
+        union: { case: 'chr', value: position },
+        modifiers: locks,
+      },
     });
   }
 
-  private end(reason: string) {
+  ctrlAltDel() {
+    if (!this.controls) return;
+    this.link?.send({
+      case: 'keyEvent',
+      value: {
+        down: true,
+        mode: KeyboardMode.Legacy,
+        union: { case: 'controlKey', value: ControlKey.CtrlAltDel },
+      },
+    });
+  }
+
+  copy(text: string) {
+    const clipboard = { format: ClipboardFormat.Text, content: new TextEncoder().encode(text) };
+    this.link?.send({ case: 'multiClipboards', value: { clipboards: [clipboard] } });
+  }
+
+  private end(reason: string, dropped: boolean) {
     if (this.ended) return;
+    const wasReady = this.ready;
     this.close();
-    this.events.onEnd(reason);
+    this.events.onEnd({ reason, dropped: dropped && wasReady });
   }
 
   close() {
     this.ended = true;
+    clearInterval(this.watchdog);
     this.link?.close();
     this.screen.close();
   }
