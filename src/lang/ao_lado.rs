@@ -56,6 +56,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Open", "Abrir o Ao Lado"),
         ("{} sessions", "{} acessos agora"),
         ("Copied", "Copiado"),
+        ("Directory", "Pasta"),
+        ("Change", "Trocar"),
         ("Chat", "Conversa"),
         ("Write a message", "Escreva aqui"),
         ("Your session is about to be disconnected in {}s due to inactivity.", "Ninguém mexeu por um tempo: o acesso fecha em {} segundos."),

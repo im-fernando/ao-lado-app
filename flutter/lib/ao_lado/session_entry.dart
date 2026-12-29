@@ -119,6 +119,19 @@ class _SessionWindowState extends State<SessionWindow> {
           final hidden = PrivacyModeState.find(id).value.isNotEmpty;
           final monitors = _peer.displaysCount.value;
           final unread = UnreadChatCountState.find(id).value;
+          if (_peer.isSet.isFalse) {
+            return SessionFrame(
+              title: 'Entrando em $name',
+              titleStays: true,
+              fullscreen: stateGlobal.fullscreen.value,
+              onExitFullscreen: () => stateGlobal.setFullscreen(false),
+              actions: [
+                SessionAction('Cancelar', Icons.close,
+                    danger: true, onTap: () => closeConnection(id: id)),
+              ],
+              child: Stack(children: [Positioned.fill(child: widget.child)]),
+            );
+          }
           return SessionFrame(
             title: _marks.active
                 ? 'Desenhando em $name. Esc volta para o mouse'

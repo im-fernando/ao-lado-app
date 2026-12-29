@@ -213,6 +213,13 @@ void main() {
     expect(find.text('Continuar'), findsOneWidget);
   });
 
+  test('nome e data de arquivo como se lê', () {
+    expect(fileName(r'C:\Usuários\Ana\Nota.pdf'), 'Nota.pdf');
+    expect(fileName('/home/ana/pasta/'), 'pasta');
+    expect(fileName('/'), '/');
+    expect(fileDate(DateTime(2027, 1, 5, 9, 3)), '05/01/2027 09:03');
+  });
+
   testWidgets('instalador', (t) async {
     size(t, 800, 600);
     var done = 0;

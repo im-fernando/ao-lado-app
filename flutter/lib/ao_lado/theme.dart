@@ -63,6 +63,7 @@ ThemeData aoLadoTheme(ThemeData base) {
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: c.surface,
+      hoverColor: Colors.transparent,
       isDense: true,
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
       hintStyle: TextStyle(color: c.muted),
@@ -75,6 +76,8 @@ ThemeData aoLadoTheme(ThemeData base) {
       errorBorder: border(c.danger),
       focusedErrorBorder: border(c.danger, 2),
     ),
+    filledButtonTheme:
+        FilledButtonThemeData(style: FilledButton.styleFrom(textStyle: label)),
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
         elevation: 0,

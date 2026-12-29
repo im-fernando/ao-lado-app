@@ -15,6 +15,7 @@ import 'package:get/get.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 
+import 'package:flutter_hbb/ao_lado/colors.dart';
 import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
@@ -879,7 +880,7 @@ class _PasswordWidgetState extends State<PasswordWidget> {
         icon: Icon(
             // Based on passwordVisible state choose the icon
             _passwordVisible ? Icons.visibility : Icons.visibility_off,
-            color: MyTheme.lightTheme.primaryColor),
+            color: AoLadoColors.of(context).muted),
         onPressed: () {
           // Update the state i.e. toggle the state of passwordVisible variable
           setState(() {
@@ -1133,11 +1134,7 @@ _connectDialog(
           onPressed: cancel,
           isOutline: true,
         ),
-        dialogButton(
-          'OK',
-          icon: Icon(Icons.done_rounded),
-          onPressed: submit,
-        ),
+        dialogButton('Entrar', onPressed: submit),
       ],
       onSubmit: submit,
       onCancel: cancel,
@@ -2626,7 +2623,7 @@ void setSharedAbPasswordDialog(String abName, Peer peer) {
                 suffixIcon: IconButton(
                   icon: Icon(
                       passwordVisible ? Icons.visibility : Icons.visibility_off,
-                      color: MyTheme.lightTheme.primaryColor),
+                      color: AoLadoColors.of(context).muted),
                   onPressed: () {
                     setState(() {
                       passwordVisible = !passwordVisible;

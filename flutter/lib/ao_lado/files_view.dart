@@ -48,7 +48,7 @@ class FilesFrame extends StatelessWidget {
                       child: _side(c, 'Este computador', localList,
                           color: const Color(0xFF0F5B4C), ink: Colors.white)),
                   SizedBox(
-                    width: 136,
+                    width: 152,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 8),
                       child: Column(
@@ -150,22 +150,28 @@ class Transfer {
     required this.detail,
     this.progress,
     this.onResume,
-    required this.onRemove,
+    this.onRemove,
     this.deleting = false,
+    this.title,
   });
   final String name, detail;
+
+  /// Quando a frase de quem entra não serve, como na janela de quem recebe.
+  final String? title;
 
   /// De lá para cá.
   final bool bringing, deleting;
   final TransferStage stage;
   final double? progress;
   final VoidCallback? onResume;
-  final VoidCallback onRemove;
+  final VoidCallback? onRemove;
 }
 
 /// O que está indo e vindo, embaixo das listas.
 class TransferList extends StatelessWidget {
-  const TransferList(this.transfers, {super.key, required this.there});
+  const TransferList(this.transfers,
+      {super.key, required this.there, this.maxHeight = 190});
+  final double maxHeight;
   final List<Transfer> transfers;
   final String there;
 
@@ -173,7 +179,7 @@ class TransferList extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = AoLadoColors.of(context);
     return Container(
-      constraints: const BoxConstraints(maxHeight: 190),
+      constraints: BoxConstraints(maxHeight: maxHeight),
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: c.surface,
@@ -202,11 +208,12 @@ class TransferList extends StatelessWidget {
   Widget _row(AoLadoColors c, Transfer t) {
     final failed = t.stage == TransferStage.failed;
     final done = t.stage == TransferStage.done;
-    final title = t.deleting
-        ? '${done ? 'Apagado' : 'Apagando'}: ${t.name}'
-        : t.bringing
-            ? '${done ? 'Trazido' : 'Trazendo'} de $there: ${t.name}'
-            : '${done ? 'Mandado' : 'Mandando'} para $there: ${t.name}';
+    final title = t.title ??
+        (t.deleting
+            ? '${done ? 'Apagado' : 'Apagando'}: ${t.name}'
+            : t.bringing
+                ? '${done ? 'Trazido' : 'Trazendo'} de $there: ${t.name}'
+                : '${done ? 'Mandado' : 'Mandando'} para $there: ${t.name}');
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
       child: Row(children: [
@@ -256,9 +263,21 @@ class TransferList extends StatelessWidget {
           const SizedBox(width: 12),
           SecondaryButton('Continuar', onPressed: t.onResume),
         ],
-        FileTool(done || failed ? 'Tirar da lista' : 'Cancelar', Icons.close,
-            onPressed: t.onRemove),
+        if (t.onRemove != null)
+          FileTool(done || failed ? 'Tirar da lista' : 'Cancelar', Icons.close,
+              onPressed: t.onRemove),
       ]),
     );
   }
+}
+
+/// Só o nome: a pasta já está à vista, e o caminho inteiro empurra o nome para fora.
+String fileName(String path) {
+  final parts = path.split(RegExp(r'[/\\]')).where((p) => p.isNotEmpty);
+  return parts.isEmpty ? path : parts.last;
+}
+
+String fileDate(DateTime d) {
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${two(d.day)}/${two(d.month)}/${d.year} ${two(d.hour)}:${two(d.minute)}';
 }

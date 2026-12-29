@@ -220,7 +220,7 @@ class _FileManagerPageState extends State<FileManagerPage>
         ? readableFileSize(job.totalSize.toDouble())
         : '${job.fileCount} ${job.fileCount == 1 ? 'arquivo' : 'arquivos'}';
     return Transfer(
-      name: job.jobName,
+      name: fileName(job.jobName),
       bringing: job.isRemoteToLocal,
       deleting: !moving,
       stage: switch (job.state) {
@@ -589,9 +589,8 @@ class _FileManagerViewState extends State<FileManagerView> {
         final rows = filteredEntries.map((entry) {
           final sizeStr =
               entry.isFile ? readableFileSize(entry.size.toDouble()) : "";
-          final lastModifiedStr = entry.isDrive
-              ? " "
-              : "${entry.lastModified().toString().replaceAll(".000", "")}   ";
+          final lastModifiedStr =
+              entry.isDrive ? " " : fileDate(entry.lastModified());
           var secondaryPosition = RelativeRect.fromLTRB(0, 0, 0, 0);
           onTap() {
             _keyboardNode.requestFocus();
