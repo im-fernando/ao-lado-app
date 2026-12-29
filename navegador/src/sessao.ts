@@ -1,3 +1,5 @@
+import { create } from '@bufbuild/protobuf';
+
 import { connect, type Link, type Server, VERSION } from './conexao';
 import {
   type Clipboard,
@@ -11,8 +13,10 @@ import {
   type Misc,
   OptionMessage_BoolOption,
   PermissionInfo_Permission,
+  PluginRequestSchema,
   SupportedDecoding_PreferCodec,
 } from './gerado/message_pb';
+import { MARKS_CHANNEL, MARKS_SUPPORT } from './marcas';
 import { copiedText } from './texto';
 import { Screen } from './video';
 
@@ -40,6 +44,8 @@ export class Session {
   displays: DisplayInfo[] = [];
   current = 0;
   platform = '';
+  /** O app de lá sabe mostrar marcas. */
+  showsMarks = false;
   /** O papel deixa mexer, e quem está lá não desligou. */
   controls = true;
   readonly screen: Screen;
@@ -85,6 +91,7 @@ export class Session {
         if (answer.case !== 'peerInfo') return;
         this.ready = true;
         this.platform = answer.value.platform;
+        this.showsMarks = supports(answer.value.platformAdditions, MARKS_SUPPORT);
         this.displays = answer.value.displays;
         this.current = answer.value.currentDisplay;
         return this.events.onReady();
@@ -209,6 +216,16 @@ export class Session {
     });
   }
 
+  mark(order: string) {
+    this.misc({
+      case: 'pluginRequest',
+      value: create(PluginRequestSchema, {
+        id: MARKS_CHANNEL,
+        content: new TextEncoder().encode(order),
+      }),
+    });
+  }
+
   copy(text: string) {
     const clipboard = { format: ClipboardFormat.Text, content: new TextEncoder().encode(text) };
     this.link?.send({ case: 'multiClipboards', value: { clipboards: [clipboard] } });
@@ -226,5 +243,14 @@ export class Session {
     clearInterval(this.watchdog);
     this.link?.close();
     this.screen.close();
+  }
+}
+
+/** O que o app de lá anuncia a mais vem num JSON. */
+function supports(additions: string, what: string): boolean {
+  try {
+    return JSON.parse(additions)[what] === true;
+  } catch {
+    return false;
   }
 }

@@ -5,10 +5,13 @@ mesma origem do site, que a abre dentro da página dele. As duas só trocam mens
 
 | De | Mensagem | Quando |
 |---|---|---|
-| daqui | `{ type: 'ask' }` | precisa de um passe: ao abrir, ao entrar de novo e quando a conexão cai |
-| do site | `{ type: 'enter', engineId, ticket, person, computer }` | o passe, que vale por segundos |
-| do site | `{ type: 'refused', message }` | a API não deixou |
+| daqui | `{ type: 'ask', purpose }` | precisa de um passe: ao abrir, ao entrar de novo e quando a conexão cai |
+| do site | `{ type: 'enter', purpose, engineId, ticket, person, computer, capabilities }` | o passe, que vale por segundos |
+| do site | `{ type: 'refused', purpose, message }` | a API não deixou |
 | daqui | `{ type: 'leave' }` | a pessoa clicou em Sair |
+
+`purpose` é `screen` ou `files`: a tela e os arquivos são conexões separadas, cada uma com o seu passe. Quem
+só mexe com arquivos entra por `/acesso/#arquivos`.
 
 Quem pode o quê não se decide aqui: o computador de lá confere o passe e recusa o resto.
 

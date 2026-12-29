@@ -10,6 +10,8 @@
   <body>
     <header>
       <h1><span id="name"></span> <small id="delay"></small></h1>
+      <button id="draw" type="button" aria-pressed="false" hidden>Marcar</button>
+      <button id="files" type="button" aria-pressed="false" hidden>Arquivos</button>
       <select id="display" aria-label="Monitor" hidden></select>
       <button id="cad" type="button" class="wide" hidden>Ctrl+Alt+Del</button>
       <button id="full" type="button">Tela cheia</button>
@@ -25,6 +27,7 @@
         </div>
       </div>
     </main>
+    <aside id="panel" aria-label="Arquivos do outro computador" hidden></aside>
     <script type="module" src="/src/pagina.ts"></script>
   </body>
 </html>
