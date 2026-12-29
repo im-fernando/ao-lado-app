@@ -63,11 +63,19 @@ impl ThisComputer {
             if pid.as_u32() == 0 {
                 continue;
             }
+            // As linhas internas do Linux: sem arquivo e sem memória, não são programa.
+            if process.exe().as_os_str().is_empty() && process.memory() == 0 {
+                continue;
+            }
             let io = process.disk_usage();
             list.push(Process {
                 pid: pid.as_u32(),
                 path: process.exe().to_string_lossy().into_owned(),
-                file: process.name().to_owned(),
+                // O Linux corta o nome em 15 letras; o do arquivo vem inteiro.
+                file: match process.exe().file_name() {
+                    Some(name) => name.to_string_lossy().into_owned(),
+                    None => process.name().to_owned(),
+                },
                 title: None,
                 processor: process.cpu_usage() / cores,
                 memory_bytes: process.memory(),
