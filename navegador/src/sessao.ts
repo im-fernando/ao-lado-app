@@ -2,6 +2,7 @@ import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { connect, type Link, type Server, VERSION } from './conexao';
 import {
+  type BackNotification,
   ChatMessageSchema,
   type Clipboard,
   ClipboardFormat,
@@ -17,8 +18,10 @@ import {
   PermissionInfo_Permission,
   PluginRequestSchema,
   SupportedDecoding_PreferCodec,
+  TogglePrivacyModeSchema,
 } from './gerado/message_pb';
 import { MARKS_CHANNEL, MARKS_SUPPORT } from './marcas';
+import { hidingWays } from './privacidade';
 import { copiedText } from './texto';
 import { Screen } from './video';
 
@@ -28,6 +31,7 @@ export type SessionEvents = {
   onReady: () => void;
   onDisplays: () => void;
   onControl: () => void;
+  onPrivacy: (answer: BackNotification) => void;
   onCursor: (cursor: CursorData | string) => void;
   onCopied: (text: string) => void;
   onChat: (text: string) => void;
@@ -53,6 +57,10 @@ export class Session {
   controls = true;
   /** A pessoa daqui escolheu só olhar. */
   viewOnly = false;
+  /** O que o passe deixa e ninguém de lá desligou. */
+  readonly permissions = new Map<PermissionInfo_Permission, boolean>();
+  /** Os jeitos de esconder a tela que aquele computador aceita. */
+  hidingWays: string[] = [];
   readonly screen: Screen;
   /** Ida e volta até lá, em ms, medida pelo outro lado. */
   delay = 0;
@@ -96,6 +104,7 @@ export class Session {
         if (answer.case !== 'peerInfo') return;
         this.ready = true;
         this.platform = answer.value.platform;
+        this.hidingWays = hidingWays(answer.value.platformAdditions);
         this.showsMarks = supports(answer.value.platformAdditions, MARKS_SUPPORT);
         this.displays = answer.value.displays;
         this.current = answer.value.currentDisplay;
@@ -131,9 +140,11 @@ export class Session {
   private told(union: Misc['union']) {
     if (union.case === 'closeReason') return this.end(union.value, false);
     if (union.case === 'chatMessage') return this.events.onChat(union.value.text);
+    if (union.case === 'backNotification') return this.events.onPrivacy(union.value);
     if (union.case === 'permissionInfo') {
-      if (union.value.permission !== PermissionInfo_Permission.Keyboard) return;
-      this.controls = union.value.enabled;
+      const { permission, enabled } = union.value;
+      this.permissions.set(permission, enabled);
+      if (permission === PermissionInfo_Permission.Keyboard) this.controls = enabled;
       return this.events.onControl();
     }
     if (union.case === 'switchDisplay') {
@@ -248,6 +259,23 @@ export class Session {
   set sharesClipboard(on: boolean) {
     this.option({
       disableClipboard: on ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
+    });
+  }
+
+  hide(way: string, on: boolean) {
+    this.misc({
+      case: 'togglePrivacyMode',
+      value: create(TogglePrivacyModeSchema, { implKey: way, on }),
+    });
+  }
+
+  set blocksInput(on: boolean) {
+    this.option({ blockInput: on ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.No });
+  }
+
+  set locksOnExit(on: boolean) {
+    this.option({
+      lockAfterSessionEnd: on ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.No,
     });
   }
 

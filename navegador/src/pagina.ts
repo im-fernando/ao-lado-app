@@ -1,7 +1,7 @@
 import { type Action, Bar } from './barra';
 import { Drawing, savePicture } from './desenho';
 import { control } from './entrada';
-import { ControlKey, ImageQuality } from './gerado/message_pb';
+import { ControlKey, ImageQuality, PermissionInfo_Permission } from './gerado/message_pb';
 import { icon } from './icones';
 import { reasonInPortuguese } from './motivo';
 import {
@@ -19,6 +19,7 @@ import {
 } from './paineis';
 import { FilePanel } from './painel';
 import { Pointer } from './ponteiro';
+import { Privacy } from './privacidade';
 import { Frame } from './quadro';
 import { type End, type Entry, Session } from './sessao';
 import { canDecode } from './video';
@@ -57,7 +58,40 @@ let since = 0;
 let conversation: ChatLine[] = [];
 let unread = 0;
 // O que a pessoa escolheu vale também depois de a conexão cair e voltar.
-const chosen = { quality: ImageQuality.Balanced, clipboard: true, viewOnly: false };
+const chosen = {
+  quality: ImageQuality.Balanced,
+  clipboard: true,
+  viewOnly: false,
+  lockOnExit: false,
+};
+
+const privacy = new Privacy({
+  hide: (way, on) => session?.hide(way, on),
+  block: (on) => {
+    if (session) session.blocksInput = on;
+  },
+  onChange: () => paint(),
+  onProblem: (text) => warn(text),
+  onSolved: () => {
+    find('warning').hidden = true;
+  },
+  onTaken: () =>
+    ended({
+      reason: 'Outra pessoa está neste computador com a tela escondida. Tente mais tarde.',
+      dropped: false,
+    }),
+});
+
+let warning = 0;
+/** Fica por cima da imagem, onde a pessoa está olhando. */
+function warn(text: string) {
+  clearTimeout(warning);
+  find('warning').textContent = text;
+  find('warning').hidden = false;
+  warning = window.setTimeout(() => {
+    find('warning').hidden = true;
+  }, 10_000);
+}
 
 const askFor = (purpose: Purpose) =>
   window.parent.postMessage({ type: 'ask', purpose }, location.origin);
@@ -100,10 +134,12 @@ function paint() {
     ? computer
     : drawing?.marks.active
       ? `Desenhando em ${computer}`
-      : session?.controls && !session.viewOnly
+      : privacy.hidden
+        ? `${computer}: tela de lá escondida`
+        : session?.controls && !session.viewOnly
         ? `Você está em ${computer}`
         : `Só vendo ${computer}`;
-  find('label').replaceChildren(icon('monitor'), title);
+  find('label').replaceChildren(icon(ready && privacy.hidden ? 'eyeOff' : 'monitor'), title);
   find('hint').hidden = !drawing?.marks.active;
   find('status').hidden = !ready;
   bar.show(ready ? actions() : waitingActions(), title);
@@ -189,7 +225,17 @@ function actions(): Action[] {
   if (document.fullscreenEnabled) {
     list.push({ id: 'full', label: 'Tela cheia', icon: 'full', onTap: goFull });
   }
-  list.push({ id: 'more', label: 'Mais', icon: 'more', panel: () => more(s) }, leaveAction);
+  list.push(
+    {
+      id: 'more',
+      label: 'Mais',
+      icon: 'more',
+      // Ligado e fora de vista seria fácil de esquecer.
+      active: privacy.hidden || privacy.blocked,
+      panel: () => more(s),
+    },
+    leaveAction,
+  );
   return list;
 }
 
@@ -249,8 +295,13 @@ function talk(s: Session) {
 const displays = (s: Session) =>
   makePanel(
     'Monitores de lá',
-    note('Na mesma posição em que estão na mesa'),
+    note(
+      privacy.locksDisplay
+        ? 'Mostre a tela de lá para trocar de monitor'
+        : 'Na mesma posição em que estão na mesa',
+    ),
     monitorMap(s.displays, s.current, (i) => {
+      if (privacy.locksDisplay) return;
       s.watch(i);
       bar.close();
     }),
@@ -287,7 +338,20 @@ const size = (s: Session) =>
 
 const more = (s: Session) =>
   makePanel(
-    'Outras opções',
+    'Mais',
+    ...hiding(s),
+    s.controls
+      ? switchRow(
+          'Bloquear o sistema ao sair',
+          'lock',
+          chosen.lockOnExit,
+          (on) => {
+            s.locksOnExit = chosen.lockOnExit = on;
+          },
+          'Pede a senha de quem sentar',
+        )
+      : undefined,
+    heading('Outras opções'),
     s.controls
       ? switchRow('Copiar aqui e colar lá', 'copy', chosen.clipboard, (on) => {
           s.sharesClipboard = chosen.clipboard = on;
@@ -302,6 +366,54 @@ const more = (s: Session) =>
       s.refresh();
     }),
   );
+
+/** O primeiro jeito serve; os outros aparecem para quando ele não funciona naquele computador. */
+function hiding(s: Session): HTMLElement[] {
+  const rows: HTMLElement[] = [];
+  const off = !s.controls || s.viewOnly;
+  if (privacy.mayBlock && s.platform === 'Windows') {
+    rows.push(
+      switchRow(
+        'Bloquear mouse e teclado de lá',
+        'keyboard',
+        privacy.blocked,
+        (on) => privacy.block(on),
+        'Ninguém mexe junto com você',
+        off && !privacy.blocked,
+      ),
+    );
+  }
+  const [first, ...others] = privacy.ways;
+  if ((!privacy.mayHide && !privacy.hidden) || !first) return rows;
+  rows.push(
+    switchRow(
+      'Esconder a tela de lá',
+      'eyeOff',
+      privacy.hidden,
+      (on) => (on ? privacy.hide(first, s.current) : privacy.show()),
+      privacy.isWaiting ? 'Um instante…' : 'Quem está lá não vê o que você faz',
+      privacy.isWaiting || (off && !privacy.hidden),
+    ),
+  );
+  if (privacy.hidden || privacy.isWaiting) return rows;
+  for (const [i, way] of others.entries()) {
+    rows.push(
+      actionRow(
+        `Esconder de outro jeito${others.length > 1 ? ` (${i + 1})` : ''}`,
+        'eyeOff',
+        off ? undefined : () => privacy.hide(way, s.current),
+        'Se o de cima não funcionar neste computador',
+      ),
+    );
+  }
+  return rows;
+}
+
+function syncPrivacy(s: Session) {
+  privacy.ways = s.hidingWays;
+  privacy.mayHide = s.permissions.get(PermissionInfo_Permission.PrivacyMode) === true;
+  privacy.mayBlock = s.permissions.get(PermissionInfo_Permission.BlockInput) === true;
+}
 
 /** Alguns navegadores só deixam escrever logo depois de um clique: o que falhou espera o próximo. */
 async function writeCopied() {
@@ -336,11 +448,22 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
           if (!active) canvas.focus();
         });
       }
+      if (chosen.lockOnExit) opened.locksOnExit = true;
       cover();
       canvas.focus();
+      // As permissões chegam logo depois da entrada, uma por mensagem.
+      setTimeout(() => {
+        if (session !== opened) return;
+        syncPrivacy(opened);
+        privacy.restore();
+      }, 500);
     },
     onDisplays: paint,
-    onControl: paint,
+    onControl: () => {
+      syncPrivacy(opened);
+      paint();
+    },
+    onPrivacy: (answer) => privacy.receive(answer),
     onCursor: (cursor) =>
       typeof cursor === 'string' ? pointer.use(cursor) : pointer.learn(cursor),
     onCopied: (text) => {
@@ -359,6 +482,7 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
 }
 
 function leaveSession() {
+  privacy.lost();
   drawing?.close();
   drawing = undefined;
   release?.();
@@ -379,6 +503,7 @@ function ended({ reason, dropped }: End) {
   }
   // Quem foi tirado de lá sai também dos arquivos.
   files.end();
+  privacy.forget();
   since = 0;
   conversation = [];
   unread = 0;

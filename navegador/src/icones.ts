@@ -11,6 +11,7 @@ import download from 'lucide-static/icons/download.svg?raw';
 import drive from 'lucide-static/icons/hard-drive.svg?raw';
 import eraser from 'lucide-static/icons/eraser.svg?raw';
 import exit from 'lucide-static/icons/minimize.svg?raw';
+import eyeOff from 'lucide-static/icons/eye-off.svg?raw';
 import eye from 'lucide-static/icons/eye.svg?raw';
 import file from 'lucide-static/icons/file.svg?raw';
 import folder from 'lucide-static/icons/folder.svg?raw';
@@ -49,6 +50,7 @@ export const ICONS = {
   eraser,
   exit,
   eye,
+  eyeOff,
   file,
   folder,
   full,
