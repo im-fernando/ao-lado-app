@@ -24,6 +24,22 @@ import { Frame } from './quadro';
 import { type End, type Entry, Session } from './sessao';
 import { canDecode } from './video';
 
+/** O site é da mesma origem e guarda o tema aqui (`lib/theme.ts` de lá). */
+function followTheme() {
+  try {
+    const theme = localStorage.getItem('ao-lado:theme');
+    if (theme === 'light' || theme === 'dark') {
+      document.documentElement.style.setProperty('--theme', theme);
+    } else {
+      document.documentElement.style.removeProperty('--theme');
+    }
+  } catch {
+    // Sem armazenamento, fica o tema do computador.
+  }
+}
+followTheme();
+window.addEventListener('storage', followTheme);
+
 /** A tela e os arquivos são conexões separadas, cada uma com o seu passe. */
 type Purpose = 'screen' | 'files';
 type FromSite =
