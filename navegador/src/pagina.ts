@@ -29,9 +29,9 @@ function followTheme() {
   try {
     const theme = localStorage.getItem('ao-lado:theme');
     if (theme === 'light' || theme === 'dark') {
-      document.documentElement.style.setProperty('--theme', theme);
+      document.documentElement.dataset.theme = theme;
     } else {
-      document.documentElement.style.removeProperty('--theme');
+      delete document.documentElement.dataset.theme;
     }
   } catch {
     // Sem armazenamento, fica o tema do computador.
