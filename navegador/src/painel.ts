@@ -234,9 +234,9 @@ export class FilePanel {
     );
     if (folder) (name as HTMLButtonElement).onclick = () => this.go(path);
     else {
-      const bytes = make('small');
-      bytes.textContent = size(Number(entry.size));
-      name.append(bytes);
+      const detail = make('small');
+      detail.textContent = [size(Number(entry.size)), when(entry.modifiedTime)].filter(Boolean).join(' · ');
+      label.append(detail);
     }
     row.append(name);
     const canTake =
@@ -351,6 +351,16 @@ export function describe(t: Transfer): string {
   const same = t.state === 'done' && t.skipped > 0;
   if (same && t.moved === 0) return `${t.name}: já estava lá`;
   return `${verb}: ${t.name}${same ? ` (${t.skipped} como ${t.skipped === 1 ? 'estava' : 'estavam'})` : ''}`;
+}
+
+/** Hoje, basta a hora: é o que se procura num registro que está sendo escrito agora. */
+export function when(seconds: bigint, now = new Date()): string {
+  if (seconds <= 0n) return '';
+  const date = new Date(Number(seconds) * 1000);
+  const time = date.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  return date.toDateString() === now.toDateString()
+    ? `hoje, ${time}`
+    : `${date.toLocaleDateString('pt-BR')} ${time}`;
 }
 
 function make(tag: string, className = ''): HTMLElement {
