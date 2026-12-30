@@ -162,6 +162,11 @@ fn maintain() {
                 .join("/"),
         };
         let mut maintenance = Maintenance::new(device::default_path(), ThisComputer::new(about));
+        #[cfg(windows)]
+        {
+            let station = Box::new(crate::ao_lado_station::WebPosto::new());
+            maintenance = maintenance.watching(station);
+        }
         loop {
             maintenance.tick(&http, std::time::Instant::now());
             std::thread::sleep(Duration::from_secs(1));

@@ -5,6 +5,7 @@
 use crate::{
     device::{self, Enrollment, Registration},
     protocol::{device_request, Transport},
+    station::{Orders, Report, Station, Watcher},
 };
 use ring::digest;
 use serde::{Deserialize, Serialize};
@@ -195,6 +196,8 @@ struct Sync<'a> {
     details: Option<Details>,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<Usage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    station: Option<Report>,
     results: &'a [Outcome],
 }
 
@@ -202,6 +205,8 @@ struct Sync<'a> {
 struct Answer {
     watched: bool,
     commands: Vec<Command>,
+    #[serde(default)]
+    station: Option<Orders>,
 }
 
 #[derive(Deserialize)]
@@ -211,6 +216,8 @@ struct Command {
     kind: String,
     #[serde(default)]
     program_key: String,
+    #[serde(default)]
+    part: String,
 }
 
 pub struct Maintenance<M> {
@@ -221,6 +228,7 @@ pub struct Maintenance<M> {
     watched: bool,
     results: Vec<Outcome>,
     computer_id: String,
+    watcher: Option<Watcher<Box<dyn Station>>>,
 }
 
 impl<M: Machine> Maintenance<M> {
@@ -233,7 +241,14 @@ impl<M: Machine> Maintenance<M> {
             watched: false,
             results: vec![],
             computer_id: String::new(),
+            watcher: None,
         }
+    }
+
+    /// Posto com webPosto: o vigia dá uma volta junto com cada conversa com a API.
+    pub fn watching(mut self, station: Box<dyn Station>) -> Self {
+        self.watcher = Some(Watcher::new(station));
+        self
     }
 
     /// Chame a cada segundo, numa linha só para isto: medir e esperar a rede demoram.
@@ -252,6 +267,7 @@ impl<M: Machine> Maintenance<M> {
         }
         let wait = match self.sync(transport, &registration, now) {
             Some(true) => WATCHED,
+            Some(false) if self.watcher.as_ref().is_some_and(Watcher::is_followed) => WATCHED,
             Some(false) => IDLE,
             None => RETRY,
         };
@@ -272,9 +288,13 @@ impl<M: Machine> Maintenance<M> {
         let body = Sync {
             details: due.then(|| self.machine.details()),
             usage: self.watched.then(|| self.machine.usage()),
+            station: self.watcher.as_mut().and_then(|w| w.look(now)),
             results: &self.results,
         };
         let answer = self.ask(transport, registration, &body)?;
+        if let Some((watcher, orders)) = self.watcher.as_mut().zip(answer.station) {
+            watcher.delivered(orders);
+        }
         if due {
             self.details_at = Some(now);
         }
@@ -283,6 +303,10 @@ impl<M: Machine> Maintenance<M> {
         for command in answer.commands {
             let done = match command.kind.as_str() {
                 "end-program" => self.machine.end_program(&command.program_key),
+                "restart-service" => match &mut self.watcher {
+                    Some(watcher) => watcher.restart(&command.part),
+                    None => Err("Este computador não tem webPosto.".to_owned()),
+                },
                 _ => Err("O Ao Lado deste computador é antigo e não sabe fazer isto.".to_owned()),
             };
             self.results.push(Outcome {

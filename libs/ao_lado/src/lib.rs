@@ -7,5 +7,6 @@ pub mod device;
 pub mod maintenance;
 pub mod marks;
 pub mod protocol;
+pub mod station;
 pub mod ticket;
 pub mod worker;
