@@ -86,6 +86,21 @@ fn program(command: &str) -> Option<String> {
     command[..end].rsplit(['\\', '"']).next().map(str::to_owned)
 }
 
+/// `"C:\PG\bin\pg_ctl.exe" runservice -N "x" -D "C:\PG\data" -w`: o psql ao lado, e a pasta de dados.
+fn postgres(command: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    let end = command.to_lowercase().find(".exe")? + ".exe".len();
+    let program = Path::new(command.get(..end)?.trim_start_matches('"'));
+    let data = command.get(end..)?.split_once("-D").map(|(_, rest)| {
+        let rest = rest.trim_start();
+        let path = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next(),
+            None => rest.split_whitespace().next(),
+        };
+        PathBuf::from(path.unwrap_or_default())
+    });
+    Some((program.with_file_name("psql.exe"), data))
+}
+
 fn automatic(name: &str) -> bool {
     RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(format!("{SERVICES}\\{name}"))
@@ -205,5 +220,17 @@ impl Station for WebPosto {
             let name = p.name().to_lowercase();
             name.starts_with("atualizar") || name.starts_with("setuppdv")
         })
+    }
+
+    fn database(&mut self) -> Option<(PathBuf, u16)> {
+        let name = self.name(ao_lado::station::part("database")?)?;
+        let command: String = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(format!("{SERVICES}\\{name}"))
+            .and_then(|key| key.get_value("ImagePath"))
+            .ok()?;
+        let (psql, data) = postgres(&command)?;
+        let config = data.and_then(|d| std::fs::read(d.join("postgresql.conf")).ok());
+        let port = config.map_or(5432, |c| ao_lado::database::port(&String::from_utf8_lossy(&c)));
+        psql.is_file().then_some((psql, port))
     }
 }

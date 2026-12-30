@@ -3,6 +3,7 @@
 //! Medir custa: o uso só sai daqui enquanto a API disser que alguém está olhando.
 
 use crate::{
+    database::Script,
     device::{self, Enrollment, Registration},
     protocol::{device_request, Transport},
     station::{Orders, Report, Station, Watcher},
@@ -188,6 +189,8 @@ struct Outcome {
     command_id: String,
     ok: bool,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
 }
 
 #[derive(Serialize, Default)]
@@ -218,6 +221,12 @@ struct Command {
     program_key: String,
     #[serde(default)]
     part: String,
+    #[serde(default)]
+    sql: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    password: String,
 }
 
 pub struct Maintenance<M> {
@@ -302,17 +311,36 @@ impl<M: Machine> Maintenance<M> {
         self.watched = answer.watched;
         for command in answer.commands {
             let done = match command.kind.as_str() {
-                "end-program" => self.machine.end_program(&command.program_key),
+                "end-program" => self
+                    .machine
+                    .end_program(&command.program_key)
+                    .map(|()| None),
                 "restart-service" => match &mut self.watcher {
-                    Some(watcher) => watcher.restart(&command.part),
+                    Some(watcher) => watcher.restart(&command.part).map(|()| None),
+                    None => Err("Este computador não tem webPosto.".to_owned()),
+                },
+                "run-sql" => match &mut self.watcher {
+                    Some(watcher) => watcher
+                        .run_sql(&Script {
+                            sql: &command.sql,
+                            user: &command.user,
+                            password: &command.password,
+                        })
+                        .map(Some),
                     None => Err("Este computador não tem webPosto.".to_owned()),
                 },
                 _ => Err("O Ao Lado deste computador é antigo e não sabe fazer isto.".to_owned()),
             };
+            let ok = done.is_ok();
+            let (output, message) = match done {
+                Ok(output) => (output, String::new()),
+                Err(message) => (None, message),
+            };
             self.results.push(Outcome {
                 command_id: command.id,
-                ok: done.is_ok(),
-                message: done.err().unwrap_or_default(),
+                ok,
+                message,
+                output,
             });
         }
         if !self.results.is_empty() {

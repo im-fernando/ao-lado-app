@@ -3,6 +3,7 @@
 //! Os registros têm nota e dado de cliente. São lidos aqui, e só sai o que o catálogo reconhece.
 //! Quem acompanha ao vivo recebe a linha com os números longos cobertos.
 
+use crate::database::{self, Script};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -121,6 +122,8 @@ pub trait Station {
     fn kill(&mut self, part: &Part) -> Result<(), String>;
     /// O atualizador da Quality para os serviços de propósito: ligar no meio estraga a atualização.
     fn updating(&mut self) -> bool;
+    /// O `psql` deste posto e a porta do banco.
+    fn database(&mut self) -> Option<(PathBuf, u16)>;
 }
 
 impl Station for Box<dyn Station> {
@@ -138,6 +141,9 @@ impl Station for Box<dyn Station> {
     }
     fn updating(&mut self) -> bool {
         (**self).updating()
+    }
+    fn database(&mut self) -> Option<(PathBuf, u16)> {
+        (**self).database()
     }
 }
 
@@ -338,6 +344,14 @@ impl<S: Station> Watcher<S> {
         }
         self.guard = orders.guard;
         self.follow = orders.follow;
+    }
+
+    pub fn run_sql(&mut self, script: &Script) -> Result<String, String> {
+        let (psql, port) = self
+            .station
+            .database()
+            .ok_or("Não achei o PostgreSQL neste computador.")?;
+        database::run(&psql, port, script)
     }
 
     /// Alguém pediu, e por isso não espera nem conta tentativa.
@@ -701,6 +715,9 @@ mod tests {
         }
         fn updating(&mut self) -> bool {
             self.updating
+        }
+        fn database(&mut self) -> Option<(PathBuf, u16)> {
+            None
         }
     }
 
