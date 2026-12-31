@@ -38,6 +38,26 @@ export function actionRow(
   return button;
 }
 
+export type Shortcut = [
+  label: string,
+  what: string,
+  onTap: ((event: MouseEvent) => void) | undefined,
+];
+
+/** Teclas prontas, duas por linha. O nome de cada uma já diz o que ela faz lá. */
+export function keyGrid(keys: Shortcut[]): HTMLElement {
+  const grid = make('div', 'keys');
+  for (const [label, what, onTap] of keys) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.disabled = onTap === undefined;
+    button.append(words(label, what));
+    if (onTap) button.onclick = onTap;
+    grid.append(button);
+  }
+  return grid;
+}
+
 export function switchRow(
   label: string,
   name: IconName,

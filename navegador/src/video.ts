@@ -31,6 +31,8 @@ export class Screen {
   /** Onde cada um entra na imagem. Vazio: um só, do tamanho dele. */
   private places = new Map<number, Area>();
   readonly stats = { frames: 0, bytes: 0, decodeMs: 0, dropped: 0 };
+  /** A imagem mudou. */
+  onPicture?: () => void;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -73,6 +75,7 @@ export class Screen {
             this.resize(picture.displayWidth, picture.displayHeight);
             context?.drawImage(picture, 0, 0);
           }
+          this.onPicture?.();
         },
         this.refresh,
         this.stats,

@@ -1,7 +1,8 @@
 import { type Action, Bar } from './barra';
 import { Drawing, savePicture } from './desenho';
-import { control } from './entrada';
+import { control, locksOf } from './entrada';
 import { ControlKey, ImageQuality, PermissionInfo_Permission } from './gerado/message_pb';
+import { canRecord, Recording } from './gravacao';
 import { icon } from './icones';
 import { Waiting } from './espera';
 import { isAway, reasonInPortuguese } from './motivo';
@@ -13,8 +14,10 @@ import {
   connectionQuality,
   elapsed,
   heading,
+  keyGrid,
   monitorMap,
   note,
+  type Shortcut,
   panel as makePanel,
   switchRow,
 } from './paineis';
@@ -22,7 +25,9 @@ import { FilePanel } from './painel';
 import { Pointer } from './ponteiro';
 import { Privacy } from './privacidade';
 import { Frame } from './quadro';
+import { bestResolution, inWords, type Size, sameSize, thisMonitor } from './resolucao';
 import { type End, type Entry, Session } from './sessao';
+import { SHORTCUTS } from './teclas';
 import { canDecode } from './video';
 
 /** O site é da mesma origem e guarda o tema aqui (`lib/theme.ts` de lá). */
@@ -80,8 +85,17 @@ const chosen = {
   clipboard: true,
   viewOnly: false,
   lockOnExit: false,
+  /** As teclas vão pela letra, e não pela posição. */
+  byLetter: false,
+  rightIsMeta: false,
   together: false,
 };
+
+/** O painel está perguntando antes de reiniciar. */
+let asksRestart = false;
+/** A conexão que cair logo depois disto não é queda: é o computador reiniciando. */
+let restartedAt = 0;
+const RESTART_TAKES = 3 * 60_000;
 
 const privacy = new Privacy({
   hide: (way, on) => session?.hide(way, on),
@@ -99,6 +113,32 @@ const privacy = new Privacy({
       dropped: false,
     }),
 });
+
+const recording = new Recording(canvas, {
+  onChange: () => {
+    paintRecording();
+    paint();
+  },
+  onTell: (on) => {
+    if (session) session.records = on;
+  },
+  onCut: (why) => warn(`${why} O que foi gravado até ali está salvo.`),
+  onProblem: (text) => warn(text),
+});
+/** Sem resposta, pode: o outro lado só avisa quando proíbe. */
+const mayRecord = (s: Session) =>
+  canRecord() && s.permissions.get(PermissionInfo_Permission.Recording) !== false;
+
+function paintRecording() {
+  const { state, on } = recording;
+  const text = { recording: 'Gravando', saving: 'Salvando…', saved: 'Gravação salva' };
+  const said = state in text ? text[state as keyof typeof text] : '';
+  find('recording').hidden = !said;
+  find('recording').classList.toggle('on', on);
+  // Só quando muda: quem ouve a tela não precisa escutar isto a cada segundo.
+  if (find('recording-state').textContent !== said) find('recording-state').textContent = said;
+  find('recorded').textContent = on ? elapsed(recording.elapsed) : '';
+}
 
 let warning = 0;
 /** Fica por cima da imagem, onde a pessoa está olhando. */
@@ -134,7 +174,10 @@ const bar = new Bar(
   { bar: find('bar'), tab: find('tab'), sheet: find('sheet-of-panels') },
   {
     onExitFull: () => void document.exitFullscreen(),
-    onClose: () => canvas.focus(),
+    onClose: () => {
+      asksRestart = false;
+      canvas.focus();
+    },
   },
 );
 
@@ -272,7 +315,7 @@ function actions(): Action[] {
       label: 'Mais',
       icon: 'more',
       // Ligado e fora de vista seria fácil de esquecer.
-      active: privacy.hidden || privacy.blocked,
+      active: privacy.hidden || privacy.blocked || recording.on,
       panel: () => more(s),
     },
     leaveAction,
@@ -292,10 +335,32 @@ function keyboard(s: Session) {
     'Teclado',
     s.platform === 'Mac OS'
       ? undefined
-      : actionRow(
-          'Ctrl + Alt + Del',
-          'command',
-          act(() => s.press(ControlKey.CtrlAltDel)),
+      : keyGrid([
+          ['Ctrl + Alt + Del', 'Tela de segurança', act(() => s.press(ControlKey.CtrlAltDel))],
+          ...SHORTCUTS.map(([label, codes, what]): Shortcut => [
+            label,
+            what,
+            s.viewOnly
+              ? undefined
+              : (event) => {
+                  bar.close();
+                  s.chord(codes, locksOf(event));
+                },
+          ]),
+        ]),
+    document.fullscreenEnabled
+      ? note('Em tela cheia, os atalhos do seu teclado já vão direto para lá.')
+      : undefined,
+    s.platform === 'Mac OS'
+      ? undefined
+      : switchRow(
+          'Ctrl da direita vira tecla Windows',
+          'keyboard',
+          chosen.rightIsMeta,
+          (on) => {
+            chosen.rightIsMeta = on;
+          },
+          'Para quando a sua não chega lá, como no Linux',
         ),
     actionRow(
       'Bloquear a tela de lá',
@@ -307,6 +372,18 @@ function keyboard(s: Session) {
       'type',
       act(() => void typeClipboard(s)),
       'Para campos que não aceitam colar',
+    ),
+    heading('Alguma tecla sai errada?'),
+    choices(
+      'teclas',
+      chosen.byLetter,
+      [
+        [false, 'Pela posição', 'Vale o desenho do teclado de lá'],
+        [true, 'Pela letra', 'Sai o que está na sua tecla'],
+      ],
+      (byLetter) => {
+        chosen.byLetter = byLetter;
+      },
     ),
   );
 }
@@ -379,6 +456,7 @@ const size = (s: Session) =>
         frame.isActualSize = actual;
       },
     ),
+    ...resolution(s),
     heading('O que importa mais'),
     choices(
       'qualidade',
@@ -394,7 +472,63 @@ const size = (s: Session) =>
     ),
   );
 
-const more = (s: Session) =>
+/** Muda o monitor DE LÁ, e por isso diz o que vai fazer. */
+function resolution(s: Session): HTMLElement[] {
+  const monitor = s.monitor;
+  if (!s.controls || s.viewOnly || !monitor) return [];
+  const { now, original, available } = monitor;
+  const best = bestResolution(available, thisMonitor());
+  const change = (to: Size) => () => {
+    bar.close();
+    s.resize(to);
+  };
+  return [
+    ...(best && !sameSize(best, now)
+      ? [
+          actionRow(
+            'Ajustar o monitor de lá ao meu',
+            'monitor',
+            change(best),
+            `Muda de ${inWords(now)} para ${inWords(best)} até você sair`,
+          ),
+        ]
+      : []),
+    ...(original && !sameSize(original, now)
+      ? [actionRow('Voltar à resolução de lá', 'undo', change(original), inWords(original))]
+      : []),
+  ];
+}
+
+function confirmRestart(s: Session): HTMLElement {
+  const buttons = document.createElement('div');
+  buttons.className = 'answers';
+  const answer = (label: string, className: string, onTap: () => void) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = className;
+    button.textContent = label;
+    button.onclick = onTap;
+    buttons.append(button);
+  };
+  answer('Cancelar', '', () => {
+    asksRestart = false;
+    bar.reopen('more');
+  });
+  answer('Reiniciar agora', 'there', () => {
+    bar.close();
+    restartedAt = Date.now();
+    s.restart();
+  });
+  return makePanel(
+    `Reiniciar ${computer}?`,
+    note('O que estiver aberto lá fecha sem salvar. Você entra sozinho quando ele voltar.'),
+    buttons,
+  );
+}
+
+const more = (s: Session) => (asksRestart ? confirmRestart(s) : options(s));
+
+const options = (s: Session) =>
   makePanel(
     'Mais',
     ...hiding(s),
@@ -419,10 +553,40 @@ const more = (s: Session) =>
       bar.close();
       savePicture(canvas);
     }),
+    recording.on
+      ? actionRow('Parar de gravar', 'stop', () => {
+          bar.close();
+          void recording.stop();
+        })
+      : mayRecord(s)
+        ? actionRow(
+            'Gravar',
+            'video',
+            recording.state === 'saving'
+              ? undefined
+              : () => {
+                  bar.close();
+                  void recording.start();
+                },
+            'Um vídeo da tela de lá, salvo neste computador',
+          )
+        : undefined,
     actionRow('Atualizar a imagem', 'reload', () => {
       bar.close();
       s.refresh();
     }),
+    s.controls && s.permissions.get(PermissionInfo_Permission.Restart) === true
+      ? actionRow(
+          'Reiniciar o computador de lá',
+          'power',
+          s.viewOnly
+            ? undefined
+            : () => {
+                asksRestart = true;
+                bar.reopen('more');
+              },
+        )
+      : undefined,
   );
 
 /** Todos juntos não é monitor nenhum: o jeito que só serve no 1 avisa. */
@@ -505,7 +669,13 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
       opened.viewOnly = chosen.viewOnly;
       if (chosen.quality !== ImageQuality.Balanced) opened.quality = chosen.quality;
       if (!chosen.clipboard) opened.sharesClipboard = false;
-      release = control(opened, canvas, () => chosen.clipboard);
+      release = control(
+        opened,
+        canvas,
+        () => chosen.clipboard,
+        () => chosen.byLetter,
+        () => chosen.rightIsMeta,
+      );
       if (opened.showsMarks && capabilities.includes('draw')) {
         const sides = { left: find('left'), right: find('right') };
         drawing = new Drawing(opened, canvas, sides, (active) => {
@@ -527,6 +697,7 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
     onDisplays: paint,
     onControl: () => {
       syncPrivacy(opened);
+      if (!mayRecord(opened)) void recording.stop('O outro lado não deixa mais gravar.');
       paint();
     },
     onPrivacy: (answer) => privacy.receive(answer),
@@ -543,11 +714,14 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
     },
     onEnd: ended,
   });
+  opened.screen.onPicture = () => recording.touch();
   session = opened;
   void opened.open(server, message);
 }
 
 function leaveSession() {
+  // Antes de fechar: ainda dá para contar ao outro lado que parou.
+  void recording.stop('A gravação parou junto com o acesso.');
   privacy.lost();
   drawing?.close();
   drawing = undefined;
@@ -560,6 +734,12 @@ function leaveSession() {
 function ended({ reason, dropped }: End) {
   leaveSession();
   bar.close();
+  if (Date.now() - restartedAt < RESTART_TAKES) {
+    restartedAt = 0;
+    waiting.missed();
+    cover(`${computer} está reiniciando`, true);
+    return;
+  }
   const wait = RETRIES[retries];
   if (dropped && wait !== undefined) {
     retries += 1;
@@ -603,9 +783,13 @@ function leave() {
     return;
   }
   waiting.stop();
+  // Quem pediu para sair não precisa ler por que parou.
+  void recording.stop();
   leaveSession();
   files.end();
-  window.parent.postMessage({ type: 'leave' }, location.origin);
+  // O site tira esta página do ar assim que ouve: o arquivo precisa estar pronto antes.
+  if (recording.state === 'saving') cover('Salvando a gravação…');
+  void recording.stop().then(() => window.parent.postMessage({ type: 'leave' }, location.origin));
 }
 find('back').onclick = leave;
 find('again').onclick = () => {
@@ -627,7 +811,14 @@ document.addEventListener('fullscreenchange', () => {
   const { keyboard } = window.parent.navigator as {
     keyboard?: { lock(): Promise<void>; unlock(): void };
   };
-  if (full) void keyboard?.lock().catch(() => {});
+  // Recusado uma vez, o navegador não pergunta mais: sem dizer, o Alt+Tab daqui pareceria defeito.
+  if (full) {
+    void keyboard?.lock().catch(() => {
+      if (document.fullscreenElement) {
+        warn('O navegador não deixou levar os atalhos. Libere o teclado no cadeado do endereço.');
+      }
+    });
+  }
   else keyboard?.unlock();
   paint();
   canvas.focus();
@@ -638,8 +829,15 @@ for (const type of ['pointerdown', 'keydown']) {
 setInterval(() => {
   find('quality').textContent = connectionQuality(session?.delay ?? 0);
   find('elapsed').textContent = since ? elapsed(Date.now() - since) : '';
+  if (recording.on) paintRecording();
 }, 1_000);
-window.addEventListener('pagehide', leaveSession);
+window.addEventListener('beforeunload', (event) => {
+  if (recording.isOnlyInMemory) event.preventDefault();
+});
+window.addEventListener('pagehide', () => {
+  leaveSession();
+  recording.abandon();
+});
 
 let dragging = 0;
 const carriesFiles = (event: DragEvent) =>

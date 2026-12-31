@@ -10,6 +10,7 @@ import {
   ControlKey,
   type CursorData,
   type DisplayInfo,
+  DisplayResolutionSchema,
   ImageQuality,
   KeyboardMode,
   type Message,
@@ -23,6 +24,8 @@ import {
 } from './gerado/message_pb';
 import { MARKS_CHANNEL, MARKS_SUPPORT } from './marcas';
 import { hidingWays } from './privacidade';
+import type { Size } from './resolucao';
+import { position } from './teclas';
 import { copiedText } from './texto';
 import { type Area, around, Screen } from './video';
 
@@ -62,6 +65,8 @@ export class Session {
   viewOnly = false;
   /** O que o passe deixa e ninguém de lá desligou. */
   readonly permissions = new Map<PermissionInfo_Permission, boolean>();
+  /** As resoluções que cada monitor de lá aceita. Chegam junto com ele, ao entrar ou trocar. */
+  private readonly resolutions = new Map<number, Size[]>();
   /** Os jeitos de esconder a tela que aquele computador aceita. */
   hidingWays: string[] = [];
   readonly screen: Screen;
@@ -111,6 +116,7 @@ export class Session {
         this.showsMarks = supports(answer.value.platformAdditions, MARKS_SUPPORT);
         this.displays = answer.value.displays;
         this.current = answer.value.currentDisplay;
+        this.resolutions.set(this.current, answer.value.resolutions?.resolutions ?? []);
         return this.events.onReady();
       }
       case 'peerInfo':
@@ -153,11 +159,13 @@ export class Session {
       return this.events.onControl();
     }
     if (union.case === 'switchDisplay') {
-      const { display, x, y, width, height } = union.value;
+      const { display, x, y, width, height, resolutions, originalResolution } = union.value;
+      if (resolutions?.resolutions.length) this.resolutions.set(display, resolutions.resolutions);
       const known = this.displays[display];
       if (known && width > 0) {
         const { x: left, y: top, width: wide, height: high } = known;
         Object.assign(known, { x, y, width, height });
+        if (originalResolution) known.originalResolution = originalResolution;
         const moved = left !== x || top !== y || wide !== width || high !== height;
         if (this.together && moved) this.watchAll();
       }
@@ -233,6 +241,35 @@ export class Session {
     this.events.onDisplays();
   }
 
+  /** O monitor que se vê, com o que ele aceita. Juntos, não há um só para mudar. */
+  get monitor(): { now: Size; original?: Size; available: Size[] } | undefined {
+    const now = this.displays[this.current];
+    if (this.together || !now) return undefined;
+    const original = now.originalResolution;
+    return {
+      now,
+      ...(original && original.width > 0 && { original }),
+      available: this.resolutions.get(this.current) ?? [],
+    };
+  }
+
+  /** O programa de lá volta ao que era quando o acesso termina. */
+  resize({ width, height }: Size) {
+    if (!this.acts) return;
+    this.misc({
+      case: 'changeDisplayResolution',
+      value: create(DisplayResolutionSchema, {
+        display: this.current,
+        resolution: { width, height },
+      }),
+    });
+  }
+
+  /** Na hora, sem esperar nenhum programa de lá. */
+  restart() {
+    if (this.acts) this.misc({ case: 'restartRemoteDevice', value: true });
+  }
+
   private get acts() {
     return this.controls && !this.viewOnly;
   }
@@ -255,6 +292,13 @@ export class Session {
     });
   }
 
+  /** Aperta todas, na ordem, e solta de trás para a frente. */
+  chord(codes: string[], locks: ControlKey[]) {
+    const keys = codes.map((code) => position(code, this.platform)).filter((k) => k !== undefined);
+    for (const key of keys) this.key(key, true, locks);
+    for (const key of keys.reverse()) this.key(key, false, locks);
+  }
+
   /** Teclas que o navegador nunca entregaria. */
   press(key: ControlKey.CtrlAltDel | ControlKey.LockScreen) {
     if (!this.acts) return;
@@ -264,6 +308,22 @@ export class Session {
         down: true,
         mode: KeyboardMode.Legacy,
         union: { case: 'controlKey', value: key },
+      },
+    });
+  }
+
+  /** O texto que a tecla fez aqui, seja qual for o teclado de lá. */
+  write(text: string, locks: ControlKey[]) {
+    if (!this.acts) return;
+    this.link?.send({
+      case: 'keyEvent',
+      value: {
+        down: true,
+        // Letra por letra, o outro lado cortaria um emoji ao meio neste modo.
+        mode: /[\u{10000}-\u{10ffff}]/u.test(text) ? KeyboardMode.Legacy : KeyboardMode.Translate,
+        union: { case: 'seq', value: text },
+        // No Windows a trava não muda a letra: dizer a daqui evita que ele a ligue e desligue a cada uma.
+        modifiers: this.platform === 'Windows' ? locks : [],
       },
     });
   }
@@ -306,6 +366,11 @@ export class Session {
     this.option({
       lockAfterSessionEnd: on ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.No,
     });
+  }
+
+  /** Está gravando: o outro lado fica sabendo, como acontece com o app. */
+  set records(on: boolean) {
+    this.misc({ case: 'clientRecordStatus', value: on });
   }
 
   private option(value: MessageInitShape<typeof OptionMessageSchema>) {

@@ -24,15 +24,18 @@ import more from 'lucide-static/icons/ellipsis.svg?raw';
 import number from 'lucide-static/icons/hash.svg?raw';
 import pen from 'lucide-static/icons/pencil.svg?raw';
 import plus from 'lucide-static/icons/folder-plus.svg?raw';
+import power from 'lucide-static/icons/power.svg?raw';
 import reload from 'lucide-static/icons/refresh-cw.svg?raw';
 import send from 'lucide-static/icons/send.svg?raw';
 import signal from 'lucide-static/icons/signal.svg?raw';
 import size from 'lucide-static/icons/zoom-in.svg?raw';
+import stop from 'lucide-static/icons/circle-stop.svg?raw';
 import text from 'lucide-static/icons/type.svg?raw';
 import trash from 'lucide-static/icons/trash-2.svg?raw';
 import type from 'lucide-static/icons/clipboard-type.svg?raw';
 import undo from 'lucide-static/icons/undo-2.svg?raw';
 import up from 'lucide-static/icons/corner-left-up.svg?raw';
+import video from 'lucide-static/icons/video.svg?raw';
 import x from 'lucide-static/icons/x.svg?raw';
 
 export const ICONS = {
@@ -62,15 +65,18 @@ export const ICONS = {
   number,
   pen,
   plus,
+  power,
   reload,
   send,
   signal,
   size,
+  stop,
   text,
   trash,
   type,
   undo,
   up,
+  video,
   x,
 };
 export type IconName = keyof typeof ICONS;

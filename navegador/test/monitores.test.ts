@@ -91,3 +91,49 @@ it('no mapa, todos juntos acende todos', () => {
   expect(pressed()).toEqual(['true', 'true']);
   expect(pressed(1)).toEqual(['false', 'true']);
 });
+
+it('muda a resolução do monitor que se vê, e lembra a de cada um', () => {
+  expect(session.monitor?.available).toEqual([]);
+  const resolutions = { resolutions: [{ width: 1366, height: 768 }] };
+  const originalResolution = { width: 1280, height: 720 };
+  link.hear({
+    union: {
+      case: 'misc',
+      value: {
+        union: {
+          case: 'switchDisplay',
+          value: { display: 1, ...left, resolutions, originalResolution },
+        },
+      },
+    },
+  });
+  session.watch(1);
+  expect(session.monitor).toMatchObject({
+    now: left,
+    original: originalResolution,
+    available: resolutions.resolutions,
+  });
+  link.sent = [];
+  session.resize({ width: 1366, height: 768 });
+  expect(misc()).toEqual([
+    [
+      'changeDisplayResolution',
+      expect.objectContaining({
+        display: 1,
+        resolution: expect.objectContaining({ width: 1366, height: 768 }) as unknown,
+      }),
+    ],
+  ]);
+  session.watchAll();
+  expect(session.monitor).toBeUndefined();
+});
+
+it('só olhando, não reinicia nem muda a resolução', () => {
+  session.viewOnly = true;
+  session.restart();
+  session.resize({ width: 1366, height: 768 });
+  expect(misc()).toEqual([]);
+  session.viewOnly = false;
+  session.restart();
+  expect(misc()).toEqual([['restartRemoteDevice', true]]);
+});

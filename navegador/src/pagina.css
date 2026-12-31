@@ -68,11 +68,24 @@ h1 svg { width: 18px; height: 18px; }
 #signal { display: grid; }
 #elapsed { margin-left: 8px; color: var(--muted); font: 400 13px 'Atkinson Hyperlegible Mono Variable', monospace; }
 
+/* Gravando sem ninguém lembrar é o que não pode: fica à vista o tempo todo. */
+#recording { display: flex; flex: none; align-items: center; gap: 8px; height: 30px; margin: 0 0 0 auto; padding: 0 12px; border-radius: 15px; background: var(--sunken); font-size: 13px; font-weight: 600; white-space: nowrap; }
+#recording.on::before { content: ''; width: 10px; height: 10px; border-radius: 50%; background: #ff5a4f; }
+#recorded { font: 400 13px 'Atkinson Hyperlegible Mono Variable', monospace; }
+#recorded:empty { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  #recording.on::before { animation: recording 2s ease-in-out infinite; }
+}
+@keyframes recording { 50% { opacity: 0.35; } }
+@media (max-width: 760px) { #recording.on #recording-state { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
+
 /* No meio: a imagem, com a moldura justa nela, e as ferramentas dos lados. */
 #stage { grid-row: 2; display: flex; gap: 8px; min-height: 0; padding: 0 8px; }
 #area { position: relative; display: grid; flex: 1; place-content: center; place-items: center; min-width: 0; min-height: 0; padding-top: 28px; }
 #area.scrolls { place-content: safe center; overflow: auto; }
 #frame { position: relative; display: grid; border: 3px solid var(--there); border-radius: 4px; }
+/* Só recebe as teclas: nada dele aparece nem pega clique. */
+#typing { position: absolute; inset: 0 auto auto 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; pointer-events: none; }
 #screen { display: block; background: #000; touch-action: none; }
 /* A moldura já diz para onde vai o teclado. */
 #screen:focus-visible, #sheet:focus-visible { outline: none; }
@@ -152,7 +165,8 @@ h1 svg { width: 18px; height: 18px; }
 /* Em tela cheia a barra vira uma lingueta no alto. */
 #tab { display: none; }
 body.full { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
-body.full header, body.full #bar, body.full #hint, body.full #label { display: none; }
+body.full header { display: contents; }
+body.full header > :not(#recording), body.full #bar, body.full #hint, body.full #label { display: none; }
 body.full #stage { grid-row: 1; padding: 0; }
 body.full #area { padding-top: 0; }
 body.full #frame { border: 0; border-radius: 0; outline: 3px solid var(--there); outline-offset: -3px; }
@@ -179,6 +193,9 @@ body.full #tab.resting { width: 160px; height: 8px; }
 #tab > span:first-child { margin-right: 8px; font-weight: 600; }
 #tab button { display: inline-flex; align-items: center; gap: 6px; min-height: 38px; padding: 0 9px; background: none; font-weight: 400; }
 #tab button:hover, #tab button[aria-pressed='true'] { background: rgb(58 42 6 / 0.16); }
+
+/* No canto e deixando o clique passar: embaixo dele há uma janela de lá. */
+body.full #recording { position: fixed; top: 10px; left: 10px; z-index: 1; opacity: 0.9; pointer-events: none; }
 
 /* Os painéis seguem o tema escolhido no site; sem escolha, o do computador. */
 #sheet-of-panels { position: fixed; inset: 0; z-index: 2; display: grid; place-items: end center; padding: 12px 12px 84px; }
@@ -217,6 +234,14 @@ body.full #sheet-of-panels { place-items: start center; padding-top: 56px; }
 .choices label:has(:checked) { border-color: var(--p-here); background: var(--p-here-soft); }
 .choices label:has(:focus-visible) { outline: 2px solid var(--p-here); }
 .choices input { width: 20px; height: 20px; margin: 0; accent-color: var(--p-here); outline: none; }
+.keys { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 12px; }
+.keys button { padding: 6px 12px; background: var(--p-sunken); text-align: left; font-size: 14px; }
+.keys small { font-weight: 400; }
+.keys button:hover:not(:disabled) { background: var(--p-line); }
+.answers { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.answers button { background: var(--p-sunken); }
+.answers .there { background: var(--there); color: var(--on-there); }
+.answers .there:hover:not(:disabled) { background: var(--there); filter: brightness(0.95); }
 .monitors { position: relative; width: 100%; margin: 0 auto 12px; }
 .monitors button { position: absolute; min-height: 0; padding: 0; border: 2px solid var(--p-surface); background: var(--p-sunken); font-size: 1.25rem; font-weight: 700; }
 .monitors button[aria-pressed='true'] { background: var(--there); color: var(--on-there); }
