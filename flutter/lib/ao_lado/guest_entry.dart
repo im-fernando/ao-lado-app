@@ -1,5 +1,7 @@
 // O encaixe da janela de quem recebe no RustDesk.
 
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
@@ -8,11 +10,24 @@ import 'package:window_manager/window_manager.dart';
 import '../common.dart';
 import '../common/widgets/audio_input.dart';
 import '../consts.dart';
-import '../desktop/pages/server_page.dart' show checkClickTime;
+import '../desktop/pages/server_page.dart' show checkClickTime, closeByOperator;
 import '../models/chat_model.dart';
 import '../models/platform_model.dart';
 import '../models/server_model.dart';
+import '../models/state_model.dart';
+import 'brand.dart';
 import 'guest_view.dart';
+
+/// Lida uma vez por janela: ela nasce a cada atendimento.
+final Future<CompanyBrand?> _brand = () async {
+  try {
+    final reply = await bind.aoLadoAsk(request: jsonEncode({'do': 'brand'}));
+    return CompanyBrand.fromJson(jsonDecode(reply)['ok']);
+  } catch (e) {
+    debugPrint('Ao Lado: sem a marca: $e');
+    return null;
+  }
+}();
 
 class GuestPage extends StatefulWidget {
   const GuestPage({super.key, required this.client});
@@ -26,6 +41,7 @@ class _GuestPageState extends State<GuestPage>
     with AutomaticKeepAliveClientMixin {
   /// O RustDesk não guarda esta: quem recebe começa deixando desenhar, que só aponta.
   bool _draw = true;
+  CompanyBrand? _company;
 
   Client get _client => widget.client;
 
@@ -35,6 +51,9 @@ class _GuestPageState extends State<GuestPage>
   @override
   void initState() {
     super.initState();
+    _brand.then((brand) {
+      if (mounted && brand != null) setState(() => _company = brand);
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       gFFI.serverModel.tabController.onSelected?.call(_client.id.toString());
     });
@@ -192,11 +211,26 @@ class _GuestPageState extends State<GuestPage>
           })),
       ];
 
+  /// Com um atendimento só, a faixa da marca é a barra de título. Com mais, as abas voltam.
+  void _placeTabs(bool alone) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (stateGlobal.showTabBar.value == alone) {
+        stateGlobal.showTabBar.value = !alone;
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    return Consumer<ServerModel>(
-      builder: (context, model, _) => Obx(() => GuestCard(
+    return Consumer<ServerModel>(builder: (context, model, _) {
+      final alone = _company != null && model.clients.length <= 1;
+      _placeTabs(alone);
+      return Obx(() => GuestCard(
+            brand: _company,
+            onDrag: alone ? windowManager.startDragging : null,
+            onMinimize: alone ? windowManager.minimize : null,
+            onShut: alone ? closeByOperator : null,
             name: _client.name,
             code: _client.peerId,
             kind: _kind,
@@ -212,7 +246,7 @@ class _GuestPageState extends State<GuestPage>
             onRefuse: _mine(() => bind.cmCloseConnection(connId: _client.id)),
             onRemove: _mine(() => bind.cmCloseConnection(connId: _client.id)),
             onClose: _mine(_close),
-          )),
-    );
+          ));
+    });
   }
 }

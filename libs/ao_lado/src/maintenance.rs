@@ -3,6 +3,7 @@
 //! Medir custa: o uso só sai daqui enquanto a API disser que alguém está olhando.
 
 use crate::{
+    brand::{Brand, Shelf},
     clock::Watchmaker,
     database::Script,
     device::{self, Enrollment, Registration},
@@ -236,6 +237,9 @@ struct Sync<'a> {
     update_error: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     clock: Option<&'a ClockFix>,
+    /// A versão da marca que já está aqui.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brand: Option<String>,
     results: &'a [Outcome],
 }
 
@@ -252,6 +256,8 @@ struct Answer {
     /// A hora da API, em milissegundos.
     #[serde(default)]
     now: Option<i64>,
+    #[serde(default)]
+    brand: Option<Brand>,
 }
 
 #[derive(Deserialize)]
@@ -292,6 +298,7 @@ pub struct Maintenance<M> {
     computer_id: String,
     watcher: Option<Watcher<Box<dyn Station>>>,
     updates: Option<Updates>,
+    brand: Option<Shelf>,
     watchmaker: Watchmaker,
     clock: Option<ClockFix>,
     /// Desde quando a API não responde.
@@ -311,6 +318,7 @@ impl<M: Machine> Maintenance<M> {
             computer_id: String::new(),
             watcher: None,
             updates: None,
+            brand: None,
             watchmaker: Watchmaker::default(),
             clock: None,
             silent_since: None,
@@ -320,6 +328,12 @@ impl<M: Machine> Maintenance<M> {
     /// Posto com webPosto: o vigia dá uma volta junto com cada conversa com a API.
     pub fn watching(mut self, station: Box<dyn Station>) -> Self {
         self.watcher = Some(Watcher::new(station));
+        self
+    }
+
+    /// Programa com janela para mostrar a marca da empresa.
+    pub fn branded(mut self, path: PathBuf) -> Self {
+        self.brand = Some(Shelf::new(path));
         self
     }
 
@@ -380,6 +394,10 @@ impl<M: Machine> Maintenance<M> {
             build: self.updates.as_ref().and_then(Updates::build),
             update_error: self.updates.as_ref().and_then(Updates::error),
             clock: self.clock.as_ref(),
+            brand: self
+                .brand
+                .as_mut()
+                .map(|shelf| shelf.version(&registration.computer_id)),
             results: &self.results,
         };
         let posto = body.station.is_some();
@@ -392,6 +410,10 @@ impl<M: Machine> Maintenance<M> {
             let local = local + took.as_millis() as i64;
             let server = server + took.as_millis() as i64 / 2;
             self.set_clock(local, server, took, now);
+        }
+        if let Some((shelf, brand)) = self.brand.as_mut().zip(answer.brand) {
+            // Não gravou: a versão continua a antiga, e na próxima volta ela vem de novo.
+            shelf.keep(&registration.computer_id, brand).ok();
         }
         if let Some((watcher, orders)) = self.watcher.as_mut().zip(answer.station) {
             watcher.delivered(orders);
@@ -715,6 +737,24 @@ mod tests {
         assert_eq!(api.sent().len(), 8);
         m.tick(&api, start + DETAILS_EVERY + IDLE);
         assert_eq!(m.machine.described, 2);
+    }
+
+    #[test]
+    fn a_marca_so_viaja_quando_muda() {
+        let mut with_brand = quiet(false);
+        with_brand["brand"] =
+            json!({ "version": "v1", "name": "JS System", "color": "#0024a8", "logo": null });
+        let api = Api::new(&[with_brand, quiet(false)]);
+        let m = maintenance("marca");
+        let shelf = m.path.with_file_name("marca.json");
+        let mut m = m.branded(shelf.clone());
+        let start = Instant::now();
+        for second in [0, 10] {
+            m.tick(&api, start + Duration::from_secs(second));
+        }
+        let told: Vec<_> = api.sent().iter().map(|s| s["brand"].clone()).collect();
+        assert_eq!(told, [json!(""), json!("v1")]);
+        assert_eq!(crate::brand::load(&shelf).unwrap().name, "JS System");
     }
 
     /// Um posto em que nada importa, a não ser que é um posto.

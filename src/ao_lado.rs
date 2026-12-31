@@ -180,7 +180,8 @@ fn maintain() {
                 .collect::<Vec<_>>()
                 .join("/"),
         };
-        let mut maintenance = Maintenance::new(device::default_path(), ThisComputer::new(about));
+        let mut maintenance = Maintenance::new(device::default_path(), ThisComputer::new(about))
+            .branded(::ao_lado::brand::default_path());
         #[cfg(windows)]
         {
             let station = Box::new(crate::ao_lado_station::WebPosto::new());
@@ -371,11 +372,16 @@ pub fn ask(request: &str) -> String {
         })
         .to_string(),
     };
+    let request: Value = serde_json::from_str(request).unwrap_or_default();
+    // Antes da conta: a janela de quem recebe não tem conta nenhuma.
+    if request["do"] == "brand" {
+        let path = ::ao_lado::brand::default_path();
+        return json!({ "ok": ::ao_lado::brand::load(&path) }).to_string();
+    }
     let account = match account() {
         Ok(account) => account,
         Err(e) => return json!({ "error": e, "signedOut": false }).to_string(),
     };
-    let request: Value = serde_json::from_str(request).unwrap_or_default();
     let text = |key: &str| request[key].as_str().unwrap_or_default();
     match text("do") {
         "state" => reply(Ok(json!({ "signedIn": account.signed_in() }))),

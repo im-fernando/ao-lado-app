@@ -28,6 +28,12 @@ import '../../models/server_model.dart';
 /// are different widgets.
 bool _cmClosedByOperator = false;
 
+/// O fechar da faixa da marca (`ao_lado/brand.dart`), que substitui o da barra de título.
+void closeByOperator() {
+  _cmClosedByOperator = true;
+  windowManager.close();
+}
+
 class DesktopServerPage extends StatefulWidget {
   const DesktopServerPage({Key? key}) : super(key: key);
 

@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod account;
+pub mod brand;
 pub mod clock;
 pub mod database;
 pub mod device;
