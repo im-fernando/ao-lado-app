@@ -1,5 +1,5 @@
 import { create } from '@bufbuild/protobuf';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Paths, safeParts } from '../src/caminho';
 import {
@@ -18,11 +18,17 @@ class There {
   log: string[] = [];
   private jobs = new Map<number, { path: string; names: string[] }>();
   identical = false;
+  marks: number[] = [];
+  /** Rede lenta: os pedaços saíram daqui e ainda não chegaram. */
+  echoes = true;
   transfers = new Transfers(
     {
       action: (union) => this.action(create(FileActionSchema, { union }).union),
       response: (union) => this.response(create(FileResponseSchema, { union }).union),
-      pending: () => 0,
+      mark: (mark) => {
+        this.marks.push(mark);
+        if (this.echoes) queueMicrotask(() => this.transfers.arrived(mark));
+      },
     },
     () => {},
   );
@@ -70,7 +76,10 @@ class There {
     const key = `${id}:${name}`;
     const before = this.started.has(key) ? (this.files.get(name) as Uint8Array) : new Uint8Array();
     this.started.add(key);
-    this.files.set(name, new Uint8Array([...before, ...data]));
+    const all = new Uint8Array(before.length + data.length);
+    all.set(before);
+    all.set(data, before.length);
+    this.files.set(name, all);
   }
   private started = new Set<string>();
 }
@@ -86,6 +95,33 @@ beforeEach(() => {
 });
 
 describe('mandar', () => {
+  it('a barra conta o que chegou lá, e não enche a rede enquanto nada chega', async () => {
+    there.echoes = false;
+    const sent = there.transfers.send('/x', 'grande', [file('grande', 5 * 1024 * 1024)]);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(sent).toMatchObject({ state: 'moving', moved: 0 });
+    const afloat = there.marks.length * 128 * 1024;
+    expect(afloat).toBeGreaterThan(1024 * 1024);
+    expect(afloat).toBeLessThan(3 * 1024 * 1024);
+    there.transfers.arrived(there.marks[3] as number);
+    expect(sent.moved).toBe(4 * 128 * 1024);
+    there.echoes = true;
+    there.transfers.arrived(there.marks.at(-1) as number);
+    await vi.waitFor(() => expect(sent.state).toBe('done'));
+    expect(sent.moved).toBe(sent.total);
+  });
+
+  it('cancelar solta quem esperava a rede', async () => {
+    there.echoes = false;
+    const sent = there.transfers.send('/x', 'grande', [file('grande', 5 * 1024 * 1024)]);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const before = there.marks.length;
+    there.transfers.cancel(sent.id);
+    await tick();
+    expect(sent.state).toBe('canceled');
+    expect(there.marks.length).toBe(before);
+  });
+
   it('uma pasta com arquivo vazio chega inteira', async () => {
     const files = [file('fotos/a.png', 300_000), file('fotos/vazio.txt', 0)];
     const transfer = there.transfers.send('/casa', 'fotos', files);

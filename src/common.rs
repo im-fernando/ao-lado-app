@@ -1262,7 +1262,9 @@ pub fn get_full_name() -> String {
 }
 
 pub fn is_setup(name: &str) -> bool {
-    !config::is_disable_installation() && name.to_lowercase().ends_with("install.exe")
+    // O nome do arquivo, e não a pasta: a mesma regra de `libs/portable/src/main.rs`.
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    !config::is_disable_installation() && name.to_lowercase().contains("install")
 }
 
 pub fn get_custom_rendezvous_server(custom: String) -> String {

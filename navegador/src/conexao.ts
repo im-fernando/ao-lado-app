@@ -95,11 +95,6 @@ export class Link {
     this.channel.listen((data) => onMessage(fromBinary(MessageSchema, this.cipher.open(data))));
   }
 
-  /** Quantos bytes ainda não saíram daqui. */
-  get pending() {
-    return this.channel.pending;
-  }
-
   close() {
     this.channel.close();
   }

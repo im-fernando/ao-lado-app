@@ -42,7 +42,8 @@ export class Folders {
       {
         action: (union) => this.link?.send({ case: 'fileAction', value: { union } }),
         response: (union) => this.link?.send({ case: 'fileResponse', value: { union } }),
-        pending: () => this.link?.pending ?? 0,
+        mark: (mark) =>
+          this.link?.send({ case: 'testDelay', value: { time: BigInt(mark), fromClient: true } }),
       },
       () => events.onTransfers(),
     );
@@ -93,7 +94,8 @@ export class Folders {
         return this.events.onReady();
       }
       case 'testDelay':
-        return union.value.fromClient ? undefined : this.link?.send(union);
+        if (!union.value.fromClient) return this.link?.send(union);
+        return this.transfers.arrived(Number(union.value.time));
       case 'fileAction':
         return this.transfers.confirmed(union.value);
       case 'fileResponse': {

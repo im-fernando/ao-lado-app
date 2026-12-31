@@ -15,8 +15,11 @@ import {
 import { inflate } from './texto';
 
 const BLOCK = 128 * 1024;
-/** Mais que isto na fila de saída só ocupa memória e faz o progresso mentir. */
-const MAX_PENDING = 2 * 1024 * 1024;
+/**
+ * O que pode estar a caminho sem o lado de lá ter confirmado. A rede guarda dezenas de megas no
+ * meio: sem este limite a barra enchia antes da hora e a resposta de vida ficava presa atrás.
+ */
+const MAX_AFLOAT = 2 * 1024 * 1024;
 
 export type Outgoing = { /** Com a pasta, se veio de uma. */ name: string; file: File };
 export type Answer = 'replace' | 'skip' | 'replace-all' | 'skip-all';
@@ -26,6 +29,7 @@ export type Transfer = {
   direction: 'send' | 'take';
   name: string;
   total: number;
+  /** O que já chegou do outro lado, e não o que saiu daqui. */
   moved: number;
   state: 'waiting' | 'moving' | 'asking' | 'done' | 'failed' | 'canceled';
   /** O arquivo que já existe, enquanto pergunta. */
@@ -49,7 +53,8 @@ export type Destination = {
 export type Wire = {
   action(union: MessageInitShape<typeof FileActionSchema>['union']): void;
   response(union: MessageInitShape<typeof FileResponseSchema>['union']): void;
-  pending(): number;
+  /** Pede ao lado de lá que devolva este número. Volta depois de tudo o que foi mandado antes. */
+  mark(mark: number): void;
 };
 
 type Upload = {
@@ -69,12 +74,14 @@ type Download = {
   queue: Promise<void>;
 };
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 export class Transfers {
   private lastId = 0;
   private readonly uploads = new Map<number, Upload>();
   private readonly downloads = new Map<number, Download>();
+  private lastMark = 0;
+  /** Pedaços a caminho, na ordem em que saíram. */
+  private afloat: { mark: number; bytes: number; transfer: Transfer }[] = [];
+  private arrival?: () => void;
   /** As mais novas primeiro. */
   list: Transfer[] = [];
 
@@ -162,16 +169,47 @@ export class Transfers {
       transfer.state = 'moving';
       for (let at = 0; at < file.size; at += BLOCK) {
         const data = new Uint8Array(await file.slice(at, at + BLOCK).arrayBuffer());
-        while (alive() && this.wire.pending() > MAX_PENDING) await wait(20);
+        while (alive() && this.bytesAfloat > MAX_AFLOAT) await this.nextArrival();
         if (!alive()) return;
         this.wire.response({ case: 'block', value: { id, fileNum, data } });
-        transfer.moved += data.length;
-        this.changed();
+        this.lastMark += 1;
+        this.afloat.push({ mark: this.lastMark, bytes: data.length, transfer });
+        this.wire.mark(this.lastMark);
       }
       // O pedaço vazio diz que este arquivo acabou, e cria o que não tem nada dentro.
       this.wire.response({ case: 'block', value: { id, fileNum, data: new Uint8Array() } });
     }
     this.wire.response({ case: 'done', value: { id, fileNum: files.length } });
+  }
+
+  private get bytesAfloat() {
+    return this.afloat.reduce((sum, { bytes }) => sum + bytes, 0);
+  }
+
+  private nextArrival() {
+    return new Promise<void>((resolve) => {
+      const before = this.arrival;
+      this.arrival = () => {
+        before?.();
+        resolve();
+      };
+    });
+  }
+
+  private wake() {
+    const { arrival } = this;
+    this.arrival = undefined;
+    arrival?.();
+  }
+
+  /** O lado de lá devolveu a marca: tudo até ela chegou. */
+  arrived(mark: number) {
+    const landed = this.afloat.filter((piece) => piece.mark <= mark);
+    if (landed.length === 0) return;
+    this.afloat = this.afloat.filter((piece) => piece.mark > mark);
+    for (const { transfer, bytes } of landed) transfer.moved += bytes;
+    this.wake();
+    this.changed();
   }
 
   take(path: string, name: string, size: number, to: Destination): Transfer {
@@ -335,6 +373,11 @@ export class Transfers {
     this.uploads.delete(transfer.id);
     this.downloads.delete(transfer.id);
     transfer.state = state;
+    if (state === 'done' && transfer.direction === 'send' && transfer.skipped === 0) {
+      transfer.moved = transfer.total;
+    }
+    // Quem esperava vez para mandar acorda e vê que acabou.
+    this.wake();
     transfer.exists = undefined;
     transfer.error = error;
     this.changed();
