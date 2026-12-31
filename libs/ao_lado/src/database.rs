@@ -2,7 +2,7 @@
 
 use std::{
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -21,6 +21,34 @@ const NULL: char = '\u{1c}';
 /// Posto vendendo: desiste em 5 s em vez de pôr o PDV na fila atrás do script.
 const OPTIONS: &str = "-c lock_timeout=5s -c statement_timeout=60s -c client_min_messages=notice";
 
+/// Um PostgreSQL rodando neste computador.
+#[derive(Debug, Clone)]
+pub struct Postgres {
+    pub psql: PathBuf,
+    pub port: u16,
+    /// Onde moram o `postgresql.conf` e o `pg_hba.conf`.
+    pub data: Option<PathBuf>,
+}
+
+impl Postgres {
+    /// `...\PostgreSQL\9.5\bin\psql.exe`: a pasta diz a versão.
+    pub fn title(&self) -> String {
+        let version = self.psql.parent().and_then(Path::parent);
+        let version = version.and_then(Path::file_name).unwrap_or_default();
+        format!("Banco {}, porta {}", version.to_string_lossy(), self.port)
+    }
+
+    /// Os dois que o banco relê sem reiniciar.
+    pub fn configs(&self) -> Vec<PathBuf> {
+        let names = ["pg_hba.conf", "postgresql.conf"];
+        let data = self.data.iter();
+        data.flat_map(|d| names.map(|n| d.join(n)))
+            .filter(|file| file.is_file())
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct Script<'a> {
     pub sql: &'a str,
     pub user: &'a str,
@@ -39,17 +67,27 @@ fn is_name(database: &str) -> bool {
 
 /// Com dois PostgreSQL no computador: é neste que está o banco do webPosto? Só pergunta, não muda.
 pub fn is_home(psql: &Path, port: u16, script: &Script) -> bool {
-    let ask = Script {
-        sql: "SELECT 1;",
-        user: script.user,
-        password: script.password,
-        database: "",
-        rows: false,
-    };
-    match run(psql, port, &ask) {
-        Ok(_) => true,
+    match knock(
+        psql,
+        port,
+        &Script {
+            database: "",
+            ..*script
+        },
+    ) {
+        Ok(()) => true,
         Err(error) => may_be_home(&error),
     }
+}
+
+/// O banco deixa entrar? `Err` é a frase que a pessoa vai ler.
+pub fn knock(psql: &Path, port: u16, script: &Script) -> Result<(), String> {
+    let ask = Script {
+        sql: "SELECT 1;",
+        rows: false,
+        ..*script
+    };
+    run(psql, port, &ask).map(|_| ())
 }
 
 /// Senha errada pode ser dele, e a pessoa precisa saber. Sem o usuário ou sem o banco, é outro.

@@ -4,7 +4,8 @@
 //! Quem acompanha ao vivo recebe a linha com os números longos cobertos.
 
 use crate::{
-    database::{self, Script},
+    database::{self, Postgres, Script},
+    files::{shown, Group, Shortcuts},
     pay::{self, Antivirus, Firewall, Listener},
     pdv_config::{self, PdvConfig},
 };
@@ -129,8 +130,10 @@ pub trait Station {
     fn kill(&mut self, part: &Part) -> Result<(), String>;
     /// O atualizador da Quality para os serviços de propósito: ligar no meio estraga a atualização.
     fn updating(&mut self) -> bool;
-    /// O `psql` e a porta de cada PostgreSQL rodando aqui. Costuma ser um, mas há posto com dois.
-    fn databases(&mut self) -> Vec<(PathBuf, u16)>;
+    /// Os PostgreSQL rodando aqui. Costuma ser um, mas há posto com dois.
+    fn databases(&mut self) -> Vec<Postgres>;
+    /// Relê os arquivos de configuração. Ninguém é desconectado.
+    fn reload_database(&mut self, database: &Postgres) -> Result<(), String>;
     /// Quem atende nesta porta.
     fn listener(&mut self, port: u16) -> Option<Listener>;
     fn end_process(&mut self, pid: u32) -> Result<(), String>;
@@ -162,8 +165,11 @@ impl Station for Box<dyn Station> {
     fn updating(&mut self) -> bool {
         (**self).updating()
     }
-    fn databases(&mut self) -> Vec<(PathBuf, u16)> {
+    fn databases(&mut self) -> Vec<Postgres> {
         (**self).databases()
+    }
+    fn reload_database(&mut self, database: &Postgres) -> Result<(), String> {
+        (**self).reload_database(database)
     }
     fn listener(&mut self, port: u16) -> Option<Listener> {
         (**self).listener(port)
@@ -417,7 +423,8 @@ impl<S: Station> Watcher<S> {
         self.follow = orders.follow;
     }
 
-    pub fn run_sql(&mut self, script: &Script) -> Result<String, String> {
+    /// `pause` para o webPosto enquanto o script roda, para ninguém gravar no meio.
+    pub fn run_sql(&mut self, script: &Script, pause: bool) -> Result<String, String> {
         let found = self.station.databases();
         if found.is_empty() {
             return Err("Não achei o PostgreSQL neste computador.".to_owned());
@@ -427,11 +434,106 @@ impl<S: Station> Watcher<S> {
         } else {
             found
                 .iter()
-                .find(|(psql, port)| database::is_home(psql, *port, script))
+                .find(|d| database::is_home(&d.psql, d.port, script))
         };
         // Nenhum respondeu que é o do webPosto: o erro do primeiro ainda diz alguma coisa.
-        let (psql, port) = home.unwrap_or(&found[0]);
-        database::run(psql, *port, script)
+        let Postgres { psql, port, .. } = home.unwrap_or(&found[0]);
+        if !pause {
+            return database::run(psql, *port, script);
+        }
+        // Senha errada não pode parar o posto.
+        database::knock(psql, *port, script)?;
+        self.paused(script.rows, || database::run(psql, *port, script))
+    }
+
+    /// Para os serviços que estiverem ligados, faz, e liga de volta os mesmos, dê certo ou não.
+    fn paused(
+        &mut self,
+        rows: bool,
+        work: impl FnOnce() -> Result<String, String>,
+    ) -> Result<String, String> {
+        if self.station.updating() {
+            return Err("O webPosto está sendo atualizado. Tente quando terminar.".to_owned());
+        }
+        let mut stopped = vec![];
+        let mut refused = None;
+        for part in PARTS.iter().filter(|p| p.guarded) {
+            if matches!(
+                self.station.service(part).state,
+                State::Missing | State::Stopped
+            ) {
+                continue;
+            }
+            stopped.push(part);
+            if let Err(error) = self.station.kill(part) {
+                refused = Some(format!("Um serviço não parou, e nada foi mudado. {error}"));
+                break;
+            }
+        }
+        let done = refused.map_or_else(work, Err);
+        let mut silent = vec![];
+        for part in stopped {
+            if let Some(watched) = self.watched.get_mut(part.key) {
+                watched.attempts.clear();
+                watched.bad_since = None;
+                watched.heard_at = None;
+            }
+            if self.station.start(part).is_err() {
+                silent.push(part.programs[0]);
+            }
+        }
+        if silent.is_empty() {
+            return done;
+        }
+        let warning = format!(
+            "Não ligou de volta: {}. O vigia tenta de novo.",
+            silent.join(", ")
+        );
+        match done {
+            // Em colunas, a frase estragaria a tabela: o alerta do vigia avisa.
+            Ok(output) if rows => Ok(output),
+            Ok(output) => Ok([output, warning].join("\n")),
+            Err(error) => Err([error, warning].join(" ")),
+        }
+    }
+
+    pub fn shortcuts(&mut self) -> Shortcuts {
+        let mut groups: Vec<_> = self
+            .station
+            .databases()
+            .iter()
+            .map(|d| Group {
+                title: d.title(),
+                paths: d.configs().iter().map(|p| shown(p)).collect(),
+            })
+            .collect();
+        let mut folders = vec![];
+        if let Some(root) = self.station.root() {
+            groups.push(Group {
+                title: "webPosto".to_owned(),
+                paths: configs_in(&root.join("Conf")),
+            });
+            folders.extend(root.ancestors().map(shown));
+        }
+        groups.retain(|g| !g.paths.is_empty());
+        Shortcuts { groups, folders }
+    }
+
+    /// O PostgreSQL que lê este arquivo.
+    pub fn database_of(&mut self, path: &str) -> Option<Postgres> {
+        let file = std::fs::canonicalize(path).ok()?;
+        self.station.databases().into_iter().find(|d| {
+            d.configs()
+                .iter()
+                .any(|c| std::fs::canonicalize(c).map_or(false, |c| c == file))
+        })
+    }
+
+    pub fn reload_database(&mut self, path: &str) -> Result<(), String> {
+        let database = self
+            .database_of(path)
+            .ok_or("Este arquivo não é de um banco que esteja rodando.")?;
+        self.station.reload_database(&database)
     }
 
     /// Um passo de "o Pay não conecta". Devolve a frase, certo ou não.
@@ -859,6 +961,26 @@ fn server_port(config: &str) -> u16 {
         .unwrap_or(PAY_PORT)
 }
 
+fn configs_in(folder: &Path) -> Vec<String> {
+    let mut found: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| {
+            path.extension().map_or(false, |e| {
+                ["ini", "properties", "conf", "cfg"]
+                    .iter()
+                    .any(|k| e.eq_ignore_ascii_case(k))
+            })
+        })
+        .map(|path| shown(&path))
+        .take(30)
+        .collect();
+    found.sort_by_key(|path| path.to_lowercase());
+    found
+}
+
 fn join(root: &Path, name: &str) -> PathBuf {
     name.split('\\')
         .fold(root.to_owned(), |path, piece| path.join(piece))
@@ -892,6 +1014,7 @@ mod tests {
         /// Quem segura a porta, da última olhada para a primeira.
         listeners: Vec<Listener>,
         port_open: bool,
+        databases: Vec<Postgres>,
     }
     impl Station for Fake {
         fn root(&self) -> Option<PathBuf> {
@@ -916,8 +1039,12 @@ mod tests {
         fn updating(&mut self) -> bool {
             self.updating
         }
-        fn databases(&mut self) -> Vec<(PathBuf, u16)> {
-            vec![]
+        fn databases(&mut self) -> Vec<Postgres> {
+            self.databases.clone()
+        }
+        fn reload_database(&mut self, database: &Postgres) -> Result<(), String> {
+            self.calls.push(format!("reload {}", database.port));
+            Ok(())
         }
         fn listener(&mut self, _: u16) -> Option<Listener> {
             self.listeners.pop()
@@ -976,6 +1103,7 @@ mod tests {
             calls: vec![],
             listeners: vec![],
             port_open: false,
+            databases: vec![],
         });
         watcher.delivered(orders(None));
         watcher
@@ -1277,6 +1405,82 @@ mod tests {
                 "',fim"
             ]
         );
+    }
+
+    #[test]
+    fn para_o_webposto_faz_e_liga_de_volta_so_o_que_estava_ligado() {
+        let mut w = watcher("pausa");
+        w.station.states = HashMap::from([
+            ("pumps", State::Running),
+            ("cloud", State::Stopped),
+            ("fiscal", State::Stopping),
+            ("pdv", State::Running),
+            ("database", State::Running),
+        ]);
+        let done = w.paused(false, || Ok("Criada".to_owned()));
+        assert_eq!(done.unwrap(), "Criada");
+        let all = ["kill pumps", "kill fiscal", "start pumps", "start fiscal"];
+        assert_eq!(w.station.calls, all);
+        // Deu errado no banco: liga do mesmo jeito, e o erro é o do banco.
+        w.station.calls.clear();
+        let done = w.paused(false, || Err("Falhou.".to_owned()));
+        assert_eq!(done.unwrap_err(), "Falhou.");
+        assert_eq!(w.station.calls, all);
+        w.station.updating = true;
+        w.station.calls.clear();
+        assert!(w.paused(false, || panic!("rodou")).is_err());
+        assert!(w.station.calls.is_empty());
+    }
+
+    #[test]
+    fn senha_errada_nao_para_o_posto() {
+        let mut w = watcher("pausa-senha");
+        w.station.databases = vec![Postgres {
+            psql: PathBuf::from("/nao/existe/psql"),
+            port: 5432,
+            data: None,
+        }];
+        let script = Script {
+            sql: "SELECT 1",
+            user: "postgres",
+            password: "x",
+            database: "",
+            rows: false,
+        };
+        assert!(w.run_sql(&script, true).is_err());
+        assert!(w.station.calls.is_empty());
+    }
+
+    #[test]
+    fn mostra_os_arquivos_dos_dois_bancos_e_rele_o_certo() {
+        let mut w = watcher("arquivos");
+        let root = w.station.root.clone();
+        let mut databases = vec![];
+        for (version, port) in [("13", 5432), ("9.5", 5433)] {
+            let data = root.join(version).join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("pg_hba.conf"), "").unwrap();
+            databases.push(Postgres {
+                psql: root.join(version).join("bin").join("psql.exe"),
+                port,
+                data: Some(data),
+            });
+        }
+        std::fs::create_dir_all(root.join("Conf")).unwrap();
+        std::fs::write(root.join("Conf").join("PDV.ini"), "").unwrap();
+        std::fs::write(root.join("Conf").join("logo.png"), "").unwrap();
+        w.station.databases = databases;
+        let found = w.shortcuts();
+        let titles: Vec<_> = found.groups.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Banco 13, porta 5432", "Banco 9.5, porta 5433", "webPosto"]
+        );
+        assert_eq!(found.groups[2].paths.len(), 1);
+        let file = found.groups[1].paths[0].clone();
+        w.reload_database(&file).unwrap();
+        assert_eq!(w.station.calls, ["reload 5433"]);
+        assert!(w.reload_database(&found.groups[2].paths[0]).is_err());
     }
 
     #[test]

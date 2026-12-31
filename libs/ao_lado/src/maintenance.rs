@@ -7,6 +7,7 @@ use crate::{
     clock::Watchmaker,
     database::Script,
     device::{self, Enrollment, Registration},
+    files,
     protocol::{device_request, Transport},
     station::{Orders, Report, Station, Watcher},
     update::{Installer, Offer, Updates},
@@ -285,6 +286,20 @@ struct Command {
     fix: bool,
     #[serde(default)]
     server: String,
+    /// Parar o webPosto enquanto o script roda.
+    #[serde(default)]
+    pause: bool,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    stamp: String,
+    /// O banco relê o arquivo depois de gravado.
+    #[serde(default)]
+    apply: bool,
 }
 
 pub struct Maintenance<M> {
@@ -449,16 +464,20 @@ impl<M: Machine> Maintenance<M> {
                 },
                 "run-sql" => match &mut self.watcher {
                     Some(watcher) => watcher
-                        .run_sql(&Script {
-                            sql: &command.sql,
-                            user: &command.user,
-                            password: &command.password,
-                            database: &command.database,
-                            rows: command.rows,
-                        })
+                        .run_sql(
+                            &Script {
+                                sql: &command.sql,
+                                user: &command.user,
+                                password: &command.password,
+                                database: &command.database,
+                                rows: command.rows,
+                            },
+                            command.pause,
+                        )
                         .map(Some),
                     None => Err("Este computador não tem webPosto.".to_owned()),
                 },
+                "list-files" | "read-file" | "write-file" => self.file(&command).map(Some),
                 _ => Err("O Ao Lado deste computador é antigo e não sabe fazer isto.".to_owned()),
             };
             let ok = done.is_ok();
@@ -490,6 +509,37 @@ impl<M: Machine> Maintenance<M> {
             updates.offered(&registration.api, &device, &offer, now);
         }
         Some(self.watched)
+    }
+
+    fn file(&mut self, command: &Command) -> Result<String, String> {
+        let private = self.path.parent().unwrap_or(&self.path).to_owned();
+        let watcher = self
+            .watcher
+            .as_mut()
+            .ok_or("Este computador não tem webPosto.")?;
+        let answer = match command.kind.as_str() {
+            "list-files" if command.path.is_empty() => serde_json::to_string(&watcher.shortcuts()),
+            "list-files" => serde_json::to_string(&files::list(&command.path, &private)?),
+            "read-file" => {
+                let mut found = files::read(&command.path, &private)?;
+                found.database = watcher.database_of(&found.path).is_some();
+                serde_json::to_string(&found)
+            }
+            _ => {
+                let mut saved = files::write(
+                    &command.path,
+                    &command.text,
+                    &command.version,
+                    &command.stamp,
+                    &private,
+                )?;
+                if command.apply {
+                    saved.apply_error = watcher.reload_database(&command.path).err();
+                }
+                serde_json::to_string(&saved)
+            }
+        };
+        answer.map_err(|e| e.to_string())
     }
 
     fn set_clock(&mut self, local: i64, server: i64, took: Duration, now: Instant) {
@@ -524,6 +574,7 @@ impl<M: Machine> Maintenance<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::Postgres;
     use crate::pay::{Antivirus, Firewall, Listener};
     use crate::protocol::{Reply, Request};
     use crate::station::{Part, Service, State};
@@ -778,8 +829,11 @@ mod tests {
         fn updating(&mut self) -> bool {
             false
         }
-        fn databases(&mut self) -> Vec<(PathBuf, u16)> {
+        fn databases(&mut self) -> Vec<Postgres> {
             vec![]
+        }
+        fn reload_database(&mut self, _: &Postgres) -> Result<(), String> {
+            Ok(())
         }
         fn listener(&mut self, _: u16) -> Option<Listener> {
             None
@@ -799,6 +853,41 @@ mod tests {
         fn trust_services(&mut self) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn le_e_grava_o_arquivo_e_nao_mostra_a_propria_chave() {
+        let folder = std::env::temp_dir().join(format!("ao-lado-m-{}-texto", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("PDV.ini");
+        std::fs::write(&file, "IP=1\r\n").unwrap();
+        let mut m = maintenance("arquivo").watching(Box::new(Posto(folder)));
+        let key = m.path.clone();
+        let mut go = |order: Value| {
+            let api = Api::new(&[
+                json!({ "watched": false, "fast": true, "commands": [order] }),
+                quiet(false),
+            ]);
+            m.next = None;
+            m.tick(&api, Instant::now());
+            api.sent()[1]["results"][0].clone()
+        };
+        let read = go(json!({ "id": "1", "kind": "read-file", "path": file }));
+        let found: Value = serde_json::from_str(read["output"].as_str().unwrap()).unwrap();
+        assert_eq!(found["text"], "IP=1\n");
+        assert_eq!(found["database"], false);
+        let saved = go(json!({
+            "id": "2", "kind": "write-file", "path": file, "text": "IP=2\n",
+            "version": found["version"], "stamp": "20261231-1500", "apply": false,
+        }));
+        let saved: Value = serde_json::from_str(saved["output"].as_str().unwrap()).unwrap();
+        assert!(saved["applyError"].is_null());
+        assert_eq!(std::fs::read(&file).unwrap(), b"IP=2\r\n");
+        let key = go(json!({ "id": "3", "kind": "read-file", "path": key }));
+        assert_eq!(key["ok"], false);
+        assert!(!key.to_string().contains("segredo"));
+        let list = go(json!({ "id": "4", "kind": "list-files", "path": "" }));
+        assert!(list["output"].as_str().unwrap().contains("folders"));
     }
 
     #[test]

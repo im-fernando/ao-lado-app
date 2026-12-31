@@ -1,6 +1,7 @@
 //! O Windows por baixo de `ao_lado::station`: os serviços do webPosto, como o sistema os vê.
 
 use ao_lado::{
+    database::Postgres,
     pay::{listening_pid, Antivirus, Firewall, Listener, Owner},
     station::{Part, Service, State, Station},
     system_command::output,
@@ -313,7 +314,7 @@ impl Station for WebPosto {
         })
     }
 
-    fn databases(&mut self) -> Vec<(PathBuf, u16)> {
+    fn databases(&mut self) -> Vec<Postgres> {
         let services = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(SERVICES);
         let Ok(services) = services else {
             return vec![];
@@ -331,13 +332,25 @@ impl Station for WebPosto {
                     return None;
                 }
                 let (psql, data) = postgres(&command)?;
-                let config = data.and_then(|d| std::fs::read(d.join("postgresql.conf")).ok());
+                let config = data
+                    .as_ref()
+                    .and_then(|d| std::fs::read(d.join("postgresql.conf")).ok());
                 let port = config.map_or(5432, |c| {
                     ao_lado::database::port(&String::from_utf8_lossy(&c))
                 });
-                psql.is_file().then_some((psql, port))
+                psql.is_file().then_some(Postgres { psql, port, data })
             })
             .collect()
+    }
+
+    fn reload_database(&mut self, database: &Postgres) -> Result<(), String> {
+        let refused = "O banco não releu o arquivo. Ele vale quando o banco reiniciar.";
+        let data = database.data.as_ref().ok_or(refused)?;
+        let program = database.psql.with_file_name("pg_ctl.exe");
+        let (program, data) = (program.to_string_lossy(), data.to_string_lossy());
+        output(&program, &["reload", "-D", &data], LIMIT)
+            .map(|_| ())
+            .ok_or_else(|| refused.to_owned())
     }
 
     fn listener(&mut self, port: u16) -> Option<Listener> {

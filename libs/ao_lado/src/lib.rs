@@ -6,6 +6,7 @@ pub mod brand;
 pub mod clock;
 pub mod database;
 pub mod device;
+pub mod files;
 pub mod maintenance;
 pub mod marks;
 pub mod pay;
