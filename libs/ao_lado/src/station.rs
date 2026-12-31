@@ -129,8 +129,8 @@ pub trait Station {
     fn kill(&mut self, part: &Part) -> Result<(), String>;
     /// O atualizador da Quality para os serviços de propósito: ligar no meio estraga a atualização.
     fn updating(&mut self) -> bool;
-    /// O `psql` deste posto e a porta do banco.
-    fn database(&mut self) -> Option<(PathBuf, u16)>;
+    /// O `psql` e a porta de cada PostgreSQL rodando aqui. Costuma ser um, mas há posto com dois.
+    fn databases(&mut self) -> Vec<(PathBuf, u16)>;
     /// Quem atende nesta porta.
     fn listener(&mut self, port: u16) -> Option<Listener>;
     fn end_process(&mut self, pid: u32) -> Result<(), String>;
@@ -162,8 +162,8 @@ impl Station for Box<dyn Station> {
     fn updating(&mut self) -> bool {
         (**self).updating()
     }
-    fn database(&mut self) -> Option<(PathBuf, u16)> {
-        (**self).database()
+    fn databases(&mut self) -> Vec<(PathBuf, u16)> {
+        (**self).databases()
     }
     fn listener(&mut self, port: u16) -> Option<Listener> {
         (**self).listener(port)
@@ -418,11 +418,20 @@ impl<S: Station> Watcher<S> {
     }
 
     pub fn run_sql(&mut self, script: &Script) -> Result<String, String> {
-        let (psql, port) = self
-            .station
-            .database()
-            .ok_or("Não achei o PostgreSQL neste computador.")?;
-        database::run(&psql, port, script)
+        let found = self.station.databases();
+        if found.is_empty() {
+            return Err("Não achei o PostgreSQL neste computador.".to_owned());
+        }
+        let home = if found.len() == 1 {
+            None
+        } else {
+            found
+                .iter()
+                .find(|(psql, port)| database::is_home(psql, *port, script))
+        };
+        // Nenhum respondeu que é o do webPosto: o erro do primeiro ainda diz alguma coisa.
+        let (psql, port) = home.unwrap_or(&found[0]);
+        database::run(psql, *port, script)
     }
 
     /// Um passo de "o Pay não conecta". Devolve a frase, certo ou não.
@@ -907,8 +916,8 @@ mod tests {
         fn updating(&mut self) -> bool {
             self.updating
         }
-        fn database(&mut self) -> Option<(PathBuf, u16)> {
-            None
+        fn databases(&mut self) -> Vec<(PathBuf, u16)> {
+            vec![]
         }
         fn listener(&mut self, _: u16) -> Option<Listener> {
             self.listeners.pop()

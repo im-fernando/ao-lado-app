@@ -778,8 +778,8 @@ mod tests {
         fn updating(&mut self) -> bool {
             false
         }
-        fn database(&mut self) -> Option<(PathBuf, u16)> {
-            None
+        fn databases(&mut self) -> Vec<(PathBuf, u16)> {
+            vec![]
         }
         fn listener(&mut self, _: u16) -> Option<Listener> {
             None

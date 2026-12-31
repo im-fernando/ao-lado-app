@@ -313,18 +313,31 @@ impl Station for WebPosto {
         })
     }
 
-    fn database(&mut self) -> Option<(PathBuf, u16)> {
-        let name = self.name(ao_lado::station::part("database")?)?;
-        let command: String = RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey(format!("{SERVICES}\\{name}"))
-            .and_then(|key| key.get_value("ImagePath"))
-            .ok()?;
-        let (psql, data) = postgres(&command)?;
-        let config = data.and_then(|d| std::fs::read(d.join("postgresql.conf")).ok());
-        let port = config.map_or(5432, |c| {
-            ao_lado::database::port(&String::from_utf8_lossy(&c))
-        });
-        psql.is_file().then_some((psql, port))
+    fn databases(&mut self) -> Vec<(PathBuf, u16)> {
+        let services = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(SERVICES);
+        let Ok(services) = services else {
+            return vec![];
+        };
+        let programs = ao_lado::station::part("database").map_or(&[][..], |p| p.programs);
+        // Todos, e não o primeiro: há posto com dois, e só um deles é o do webPosto.
+        services
+            .enum_keys()
+            .flatten()
+            .filter_map(|name| {
+                let service = services.open_subkey(&name).ok()?;
+                let command: String = service.get_value("ImagePath").ok()?;
+                let program = program(&command)?;
+                if !programs.contains(&program.as_str()) || state(&name) != State::Running {
+                    return None;
+                }
+                let (psql, data) = postgres(&command)?;
+                let config = data.and_then(|d| std::fs::read(d.join("postgresql.conf")).ok());
+                let port = config.map_or(5432, |c| {
+                    ao_lado::database::port(&String::from_utf8_lossy(&c))
+                });
+                psql.is_file().then_some((psql, port))
+            })
+            .collect()
     }
 
     fn listener(&mut self, port: u16) -> Option<Listener> {

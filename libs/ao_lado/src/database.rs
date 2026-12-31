@@ -37,6 +37,26 @@ fn is_name(database: &str) -> bool {
     database.chars().count() <= 63 && !database.starts_with('-') && database.chars().all(ok)
 }
 
+/// Com dois PostgreSQL no computador: é neste que está o banco do webPosto? Só pergunta, não muda.
+pub fn is_home(psql: &Path, port: u16, script: &Script) -> bool {
+    let ask = Script {
+        sql: "SELECT 1;",
+        user: script.user,
+        password: script.password,
+        database: "",
+        rows: false,
+    };
+    match run(psql, port, &ask) {
+        Ok(_) => true,
+        Err(error) => may_be_home(&error),
+    }
+}
+
+/// Senha errada pode ser dele, e a pessoa precisa saber. Sem o usuário ou sem o banco, é outro.
+fn may_be_home(error: &str) -> bool {
+    error.starts_with("Senha errada") || error.starts_with("O banco pediu a senha")
+}
+
 /// `Ok` leva o que o banco respondeu; `Err`, a frase que a pessoa vai ler. Falhou, nada muda.
 pub fn run(psql: &Path, port: u16, script: &Script) -> Result<String, String> {
     if !USERS.contains(&script.user) {
@@ -167,36 +187,39 @@ fn tidy(text: &str) -> String {
 fn explain(error: &str, user: &str) -> String {
     let low = error.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
-    let known = if has(&[
-        "password authentication failed",
-        "falhou para usu",
-        "falhou para o usu",
-    ]) {
-        "Senha errada ou vencida. A senha do dia muda à meia-noite."
-    } else if has(&["no password supplied", "nenhuma senha"]) {
-        "O banco pediu a senha deste usuário."
-    } else if user == "suporte"
-        && has(&[
-            "must be owner",
-            "permission denied",
-            "deve ser o dono",
-            "deve ser dono",
-            "negada",
-        ])
-    {
-        "O usuário suporte não pode fazer isto. Este script precisa do postgres."
-    } else if has(&[
-        "could not connect",
-        "connection refused",
-        "pôde conectar",
-        "conexão recusada",
-    ]) {
-        "O banco de dados não respondeu. Confira se o serviço está rodando."
-    } else if has(&["lock timeout", "tempo de espera"]) {
-        "O PDV estava usando esta tabela. Nada foi mudado: tente de novo em instantes."
-    } else {
-        ""
-    };
+    let known =
+        if low.contains("\"suporte\"") && has(&["does not exist", "não existe", "nao existe"]) {
+            "O banco deste posto não tem o usuário suporte. Este script precisa do postgres."
+        } else if has(&[
+            "password authentication failed",
+            "falhou para usu",
+            "falhou para o usu",
+        ]) {
+            "Senha errada ou vencida. A senha do dia muda à meia-noite."
+        } else if has(&["no password supplied", "nenhuma senha"]) {
+            "O banco pediu a senha deste usuário."
+        } else if user == "suporte"
+            && has(&[
+                "must be owner",
+                "permission denied",
+                "deve ser o dono",
+                "deve ser dono",
+                "negada",
+            ])
+        {
+            "O usuário suporte não pode fazer isto. Este script precisa do postgres."
+        } else if has(&[
+            "could not connect",
+            "connection refused",
+            "pôde conectar",
+            "conexão recusada",
+        ]) {
+            "O banco de dados não respondeu. Confira se o serviço está rodando."
+        } else if has(&["lock timeout", "tempo de espera"]) {
+            "O PDV estava usando esta tabela. Nada foi mudado: tente de novo em instantes."
+        } else {
+            ""
+        };
     let detail: Vec<_> = tidy(error)
         .lines()
         .filter(|l| !l.starts_with("CONTEXT") && !l.starts_with("CONTEXTO"))
@@ -301,6 +324,22 @@ mod tests {
             "suporte",
         );
         assert_eq!(ours, "Nada foi mudado: era para mudar 1.");
+    }
+
+    #[test]
+    fn entre_dois_bancos_fica_com_o_do_webposto() {
+        let other = explain(
+            "psql: error: FATAL:  database \"posto\" does not exist",
+            "postgres",
+        );
+        assert!(!may_be_home(&other));
+        let none = explain(
+            "psql: error: FATAL:  role \"suporte\" does not exist",
+            "suporte",
+        );
+        assert!(!may_be_home(&none) && none.contains("precisa do postgres"));
+        let wrong = "psql: FATAL:  password authentication failed for user \"suporte\"";
+        assert!(may_be_home(&explain(wrong, "suporte")));
     }
 
     /// Com `AO_LADO_PSQL` e `AO_LADO_PSQL_PORT`, contra um banco de verdade.
