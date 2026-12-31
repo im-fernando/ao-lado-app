@@ -26,7 +26,8 @@ const GRACE: Duration = Duration::from_secs(60);
 /// "Iniciando" por mais que isto não termina mais.
 const STUCK: Duration = Duration::from_secs(90);
 const ATTEMPTS: usize = 3;
-const WINDOW: Duration = Duration::from_secs(30 * 60);
+/// Cabem nela três tentativas do que só se percebe travado depois de dez minutos calado.
+const WINDOW: Duration = Duration::from_secs(60 * 60);
 
 pub enum Log {
     File(&'static str),
@@ -194,6 +195,8 @@ pub struct PartReport {
     pub silent: bool,
     /// Tentou ligar várias vezes e desistiu por ora.
     pub gave_up: bool,
+    /// Está com problema e o vigia ainda está tentando: não é hora de chamar ninguém.
+    pub handling: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -308,26 +311,38 @@ impl<S: Station> Watcher<S> {
                 watched.heard_at = None;
             }
             let heard = *watched.heard_at.get_or_insert(now);
-            if self.guard && part.guarded && service.automatic && !updating {
-                if let Some(action) = guard(&mut self.station, part, service.state, watched, now) {
+            let silent = service.state == State::Running
+                && part
+                    .silence
+                    .is_some_and(|max| now.duration_since(heard) > max);
+            // Quem nunca escreveu desde que o vigia olha pode só ter o registro em outro lugar.
+            let frozen = silent && watched.last_line_at.is_some();
+            let bad = service.state != State::Running || frozen;
+            let guarded = self.guard && part.guarded && service.automatic;
+            let mut fixed = false;
+            if guarded && !updating {
+                if let Some(action) =
+                    guard(&mut self.station, part, service.state, frozen, watched, now)
+                {
+                    fixed = action.ok;
                     self.actions.push(action);
                 }
             } else {
                 watched.bad_since = None;
             }
+            let gave_up = bad && !fixed && watched.attempts.len() >= ATTEMPTS;
             parts.push(PartReport {
                 key: part.key,
                 state: service.state,
                 version: watched.version.clone(),
                 last_line_at: watched.last_line_at.clone(),
-                silent: service.state == State::Running
-                    && part
-                        .silence
-                        .is_some_and(|max| now.duration_since(heard) > max),
-                gave_up: watched.attempts.len() >= ATTEMPTS && service.state != State::Running,
+                silent,
+                gave_up,
+                handling: guarded && bad && !gave_up,
             });
         }
         self.opened = false;
+        drop_code(&mut lines);
         // As mais novas: quem abre quer o que está acontecendo.
         lines.drain(..lines.len().saturating_sub(MAX_LIVE));
         Some(Report {
@@ -386,22 +401,25 @@ fn guard(
     station: &mut impl Station,
     part: &'static Part,
     state: State,
+    frozen: bool,
     watched: &mut Watched,
     now: Instant,
 ) -> Option<Action> {
-    if state == State::Running {
+    if state == State::Running && !frozen {
         watched.bad_since = None;
         return None;
     }
     let since = match watched.bad_since {
         Some((before, at)) if before == state => at,
+        // O silêncio já foi a espera.
+        _ if frozen => now,
         _ => {
             watched.bad_since = Some((state, now));
             return None;
         }
     };
     let stuck = state != State::Stopped;
-    if now.duration_since(since) < if stuck { STUCK } else { GRACE } {
+    if !frozen && now.duration_since(since) < if stuck { STUCK } else { GRACE } {
         return None;
     }
     watched
@@ -412,6 +430,8 @@ fn guard(
     }
     watched.attempts.push(now);
     watched.bad_since = None;
+    // Religado, tem o tempo dele para voltar a escrever.
+    watched.heard_at = None;
     let done = if stuck {
         station.kill(part).and_then(|()| station.start(part))
     } else {
@@ -547,6 +567,7 @@ fn cover(line: &str) -> String {
         Some(at) => format!("{}[nota]", &rest[..at]),
         None => rest.chars().take(600).collect(),
     };
+    let rest = hide_code(&rest);
     let mut out = String::with_capacity(rest.len());
     let mut digits = String::new();
     let flush = |digits: &mut String, out: &mut String| {
@@ -571,8 +592,44 @@ fn cover(line: &str) -> String {
     format!("{when}{}", secrets(&out))
 }
 
+const HIDDEN: &str = "[código escondido]";
+fn is_code(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
+}
+
+/// Certificado e assinatura viajam assim: o Integra escreve o certificado do posto no registro.
+fn hide_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    // O espaço do fim só fecha a última sequência.
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if is_code(c) {
+            run.push(c);
+            continue;
+        }
+        out.push_str(if run.len() >= 48 { HIDDEN } else { &run });
+        run.clear();
+        out.push(c);
+    }
+    out.pop();
+    out
+}
+
+/// O resto do bloco, inclusive a última linha, que é curta.
+fn drop_code(lines: &mut Vec<String>) {
+    let mut inside = false;
+    lines.retain(|line| {
+        let rest = inside && !line.is_empty() && line.chars().all(is_code);
+        let again = inside && line == HIDDEN;
+        if !rest {
+            inside = line.ends_with(HIDDEN);
+        }
+        !rest && !again
+    });
+}
+
 fn secrets(text: &str) -> String {
-    let mut out = text.to_owned();
+    let mut out = hide_code(text);
     for word in [
         "senha",
         "password",
@@ -1010,6 +1067,73 @@ mod tests {
         assert!(w.station.calls.is_empty(), "calado só avisa");
         write(&w, LOG, b"2026-12-30 18:00:00.000 lerStatus\r\n");
         assert!(!after(&mut w, start, 310).parts[0].silent);
+    }
+
+    #[test]
+    fn travado_reinicia_e_so_depois_de_tres_vira_alerta() {
+        let mut w = watcher("travado-reinicia");
+        let start = Instant::now();
+        after(&mut w, start, 0);
+        write(&w, LOG, b"2026-12-30 10:00:01.000 lerStatus\r\n");
+        after(&mut w, start, 1);
+        assert!(w.station.calls.is_empty());
+        let report = after(&mut w, start, 310);
+        assert_eq!(w.station.calls, ["kill pumps", "start pumps"]);
+        assert_eq!(report.actions[0].what, "unstuck");
+        assert!(!report.parts[0].gave_up);
+        // Religado, tem mais cinco minutos para escrever.
+        after(&mut w, start, 400);
+        assert_eq!(w.station.calls.len(), 2);
+        after(&mut w, start, 720);
+        after(&mut w, start, 730);
+        after(&mut w, start, 1_040);
+        assert_eq!(w.station.calls.len(), 6);
+        after(&mut w, start, 1_050);
+        let last = after(&mut w, start, 1_360);
+        assert_eq!(w.station.calls.len(), 6, "três tentativas e para");
+        assert!(last.parts[0].gave_up && !last.parts[0].handling);
+    }
+
+    #[test]
+    fn calado_que_nunca_escreveu_nao_e_reiniciado() {
+        let mut w = watcher("sem-registro");
+        let start = Instant::now();
+        after(&mut w, start, 0);
+        let report = after(&mut w, start, 900);
+        assert!(report.parts[0].silent && !report.parts[0].handling);
+        assert!(w.station.calls.is_empty());
+    }
+
+    #[test]
+    fn enquanto_tenta_diz_que_esta_cuidando() {
+        let mut w = watcher("cuidando");
+        let start = Instant::now();
+        w.station.states.insert("pumps", State::Stopped);
+        assert!(after(&mut w, start, 0).parts[0].handling);
+        w.guard = false;
+        assert!(!after(&mut w, start, 1).parts[0].handling);
+    }
+
+    #[test]
+    fn o_certificado_do_posto_nao_sai_no_registro() {
+        let mut w = watcher("certificado");
+        let now = Instant::now();
+        w.look(now);
+        w.delivered(orders(Some("pumps")));
+        let code = "MIIKabc+/9".repeat(8);
+        write(
+            &w,
+            LOG,
+            format!("2026-12-30 18:00:00.000 Retorno {code}\r\n{code}\r\n{code}\r\nxYz12A==\r\n',fim\r\n").as_bytes(),
+        );
+        let lines = w.look(now).unwrap().lines;
+        assert_eq!(
+            lines[1..],
+            [
+                "2026-12-30 18:00:00.000 Retorno [código escondido]",
+                "',fim"
+            ]
+        );
     }
 
     #[test]
