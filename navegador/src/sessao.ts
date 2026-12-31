@@ -2,6 +2,8 @@ import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { connect, type Link, type Server, VERSION } from './conexao';
 import {
+  type AudioFormat,
+  AudioFormatSchema,
   type BackNotification,
   CaptureDisplaysSchema,
   ChatMessageSchema,
@@ -39,6 +41,11 @@ export type SessionEvents = {
   onCursor: (cursor: CursorData | string) => void;
   onCopied: (text: string) => void;
   onChat: (text: string) => void;
+  /** Atenderam ou não. */
+  onAnswer: (accepted: boolean, at: bigint) => void;
+  /** Desligaram a chamada de lá. */
+  onHangUp: () => void;
+  onSound: (format: AudioFormat | Uint8Array) => void;
   onEnd: (end: End) => void;
 };
 
@@ -143,6 +150,13 @@ export class Session {
         // Zero é a primeira pergunta, antes de haver resposta para medir.
         this.delay = union.value.lastDelay || this.delay;
         return this.link?.send(union);
+      case 'voiceCallResponse':
+        return this.events.onAnswer(union.value.accepted, union.value.reqTimestamp);
+      case 'voiceCallRequest':
+        if (!union.value.isConnect) this.events.onHangUp();
+        return;
+      case 'audioFrame':
+        return this.events.onSound(union.value.data);
       case 'misc':
         return this.told(union.value.union);
     }
@@ -150,6 +164,7 @@ export class Session {
 
   private told(union: Misc['union']) {
     if (union.case === 'closeReason') return this.end(union.value, false);
+    if (union.case === 'audioFormat') return this.events.onSound(union.value);
     if (union.case === 'chatMessage') return this.events.onChat(union.value.text);
     if (union.case === 'backNotification') return this.events.onPrivacy(union.value);
     if (union.case === 'permissionInfo') {
@@ -339,6 +354,27 @@ export class Session {
 
   say(text: string) {
     this.misc({ case: 'chatMessage', value: create(ChatMessageSchema, { text }) });
+  }
+
+  /** Sem ser pedido, o som gastaria a internet do posto à toa. */
+  set hears(on: boolean) {
+    this.option({ disableAudio: on ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes });
+  }
+
+  /** Chama, ou desliga. */
+  call(isConnect: boolean, reqTimestamp = BigInt(Date.now())) {
+    this.link?.send({ case: 'voiceCallRequest', value: { isConnect, reqTimestamp } });
+  }
+
+  startVoice() {
+    this.misc({
+      case: 'audioFormat',
+      value: create(AudioFormatSchema, { sampleRate: 48_000, channels: 1 }),
+    });
+  }
+
+  voice(data: Uint8Array) {
+    this.link?.send({ case: 'audioFrame', value: { data } });
   }
 
   set quality(imageQuality: ImageQuality) {

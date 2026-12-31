@@ -70,6 +70,10 @@ h1 svg { width: 18px; height: 18px; }
 
 /* Gravando sem ninguém lembrar é o que não pode: fica à vista o tempo todo. */
 #recording { display: flex; flex: none; align-items: center; gap: 8px; height: 30px; margin: 0 0 0 auto; padding: 0 12px; border-radius: 15px; background: var(--sunken); font-size: 13px; font-weight: 600; white-space: nowrap; }
+#call { display: flex; flex: none; align-items: center; gap: 8px; height: 30px; margin: 0 0 0 auto; padding: 0 12px; border-radius: 15px; background: var(--here-track); font-size: 13px; font-weight: 600; white-space: nowrap; }
+#call svg { width: 16px; height: 16px; }
+#recording:not([hidden]) + #call { margin-left: 0; }
+#call-icon { display: grid; }
 #recording.on::before { content: ''; width: 10px; height: 10px; border-radius: 50%; background: #ff5a4f; }
 #recorded { font: 400 13px 'Atkinson Hyperlegible Mono Variable', monospace; }
 #recorded:empty { display: none; }
@@ -166,7 +170,7 @@ h1 svg { width: 18px; height: 18px; }
 #tab { display: none; }
 body.full { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
 body.full header { display: contents; }
-body.full header > :not(#recording), body.full #bar, body.full #hint, body.full #label { display: none; }
+body.full header > :not(#recording, #call), body.full #bar, body.full #hint, body.full #label { display: none; }
 body.full #stage { grid-row: 1; padding: 0; }
 body.full #area { padding-top: 0; }
 body.full #frame { border: 0; border-radius: 0; outline: 3px solid var(--there); outline-offset: -3px; }
@@ -195,6 +199,7 @@ body.full #tab.resting { width: 160px; height: 8px; }
 #tab button:hover, #tab button[aria-pressed='true'] { background: rgb(58 42 6 / 0.16); }
 
 /* No canto e deixando o clique passar: embaixo dele há uma janela de lá. */
+body.full #call { position: fixed; top: 10px; right: 10px; z-index: 1; opacity: 0.9; pointer-events: none; }
 body.full #recording { position: fixed; top: 10px; left: 10px; z-index: 1; opacity: 0.9; pointer-events: none; }
 
 /* Os painéis seguem o tema escolhido no site; sem escolha, o do computador. */

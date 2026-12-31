@@ -42,6 +42,9 @@ beforeEach(async () => {
     onCursor: none,
     onCopied: none,
     onChat: none,
+    onAnswer: none,
+    onHangUp: none,
+    onSound: none,
     onEnd: none,
   });
   await session.open({} as never, { engineId: '1', ticket: '', person: '' });

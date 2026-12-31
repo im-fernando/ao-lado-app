@@ -24,6 +24,10 @@ import more from 'lucide-static/icons/ellipsis.svg?raw';
 import number from 'lucide-static/icons/hash.svg?raw';
 import pen from 'lucide-static/icons/pencil.svg?raw';
 import plus from 'lucide-static/icons/folder-plus.svg?raw';
+import phone from 'lucide-static/icons/phone.svg?raw';
+import phoneOff from 'lucide-static/icons/phone-off.svg?raw';
+import micOff from 'lucide-static/icons/mic-off.svg?raw';
+import sound from 'lucide-static/icons/volume-2.svg?raw';
 import power from 'lucide-static/icons/power.svg?raw';
 import reload from 'lucide-static/icons/refresh-cw.svg?raw';
 import send from 'lucide-static/icons/send.svg?raw';
@@ -65,6 +69,10 @@ export const ICONS = {
   number,
   pen,
   plus,
+  phone,
+  phoneOff,
+  micOff,
+  sound,
   power,
   reload,
   send,

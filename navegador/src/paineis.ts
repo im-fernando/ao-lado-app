@@ -135,7 +135,13 @@ export function monitorMap(
 
 export type ChatLine = { mine: boolean; text: string };
 
-export function chat(lines: ChatLine[], there: string, onSend: (text: string) => void) {
+export function chat(
+  lines: ChatLine[],
+  there: string,
+  onSend: (text: string) => void,
+  /** A chamada de voz, em cima das mensagens. */
+  ...call: HTMLElement[]
+) {
   const list = make('ol', 'chat');
   for (const { mine, text } of lines) {
     const line = make('li', mine ? 'mine' : 'theirs');
@@ -163,7 +169,7 @@ export function chat(lines: ChatLine[], there: string, onSend: (text: string) =>
   queueMicrotask(() => {
     list.scrollTop = list.scrollHeight;
   });
-  return panel('Conversa', list, form);
+  return panel('Conversa', ...call, list, form);
 }
 
 /** "Conexão boa" em vez de milissegundos. */

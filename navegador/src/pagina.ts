@@ -29,6 +29,7 @@ import { bestResolution, inWords, type Size, sameSize, thisMonitor } from './res
 import { type End, type Entry, Session } from './sessao';
 import { SHORTCUTS } from './teclas';
 import { canDecode } from './video';
+import { Call, canTalk, type Line, Speaker } from './voz';
 
 /** O site é da mesma origem e guarda o tema aqui (`lib/theme.ts` de lá). */
 function followTheme() {
@@ -88,6 +89,7 @@ const chosen = {
   /** As teclas vão pela letra, e não pela posição. */
   byLetter: false,
   rightIsMeta: false,
+  hears: false,
   together: false,
 };
 
@@ -138,6 +140,65 @@ function paintRecording() {
   // Só quando muda: quem ouve a tela não precisa escutar isto a cada segundo.
   if (find('recording-state').textContent !== said) find('recording-state').textContent = said;
   find('recorded').textContent = on ? elapsed(recording.elapsed) : '';
+}
+
+const speaker = new Speaker();
+const call = new Call({
+  onChange: () => {
+    paintCall();
+    paint();
+  },
+  onProblem: (text) => warn(text),
+});
+
+/** Microfone aberto não pode ficar escondido num painel. */
+function paintCall() {
+  const text = { idle: '', asking: 'Pedindo o microfone', ringing: 'Chamando…', talking: 'Em chamada' };
+  const said = call.state === 'talking' && call.muted ? 'Em chamada, sem microfone' : text[call.state];
+  find('call').hidden = !said;
+  if (find('call-state').textContent !== said) find('call-state').textContent = said;
+  find('called').textContent = call.state === 'talking' ? elapsed(call.elapsed) : '';
+}
+
+const callTo = (s: Session): Line => ({
+  ask: (at) => s.call(true, at),
+  start: () => s.startVoice(),
+  send: (data) => s.voice(data),
+  hangUp: () => s.call(false),
+  // Quem já ouvia o som de lá continua ouvindo depois.
+  listen: (on) => {
+    s.hears = on || chosen.hears;
+  },
+});
+
+function calling(s: Session): HTMLElement[] {
+  if (!canTalk()) return [];
+  if (call.state === 'idle') {
+    const allowed = s.permissions.get(PermissionInfo_Permission.Audio) !== false;
+    return [
+      actionRow(
+        'Falar por voz',
+        'phone',
+        allowed
+          ? () => {
+              speaker.open();
+              void call.start(callTo(s));
+            }
+          : undefined,
+        allowed ? 'Quem está lá precisa atender' : 'Este computador não deixa',
+      ),
+    ];
+  }
+  const off = actionRow(call.state === 'talking' ? 'Desligar a chamada' : 'Cancelar a chamada', 'phoneOff', () =>
+    call.hangUp(),
+  );
+  if (call.state !== 'talking') return [off];
+  return [
+    switchRow('Silenciar meu microfone', 'micOff', call.muted, (on) => {
+      call.muted = on;
+    }),
+    off,
+  ];
 }
 
 let warning = 0;
@@ -296,7 +357,7 @@ function actions(): Action[] {
       },
     });
   }
-  list.push({ id: 'chat', label: 'Conversa', icon: 'chat', badge: unread, panel: () => talk(s) });
+  list.push({ id: 'chat', label: 'Conversa', icon: 'chat', active: call.state !== 'idle', badge: unread, panel: () => talk(s) });
   if (s.displays.length > 1) {
     list.push({
       id: 'displays',
@@ -407,7 +468,7 @@ function talk(s: Session) {
     conversation.push({ mine: true, text });
     // Abre de novo, com a mensagem na lista e o campo vazio.
     bar.reopen('chat');
-  });
+  }, ...calling(s));
 }
 
 const displays = (s: Session) =>
@@ -549,6 +610,13 @@ const options = (s: Session) =>
           s.sharesClipboard = chosen.clipboard = on;
         })
       : undefined,
+    canTalk() && s.permissions.get(PermissionInfo_Permission.Audio) !== false
+      ? switchRow('Ouvir o som de lá', 'sound', chosen.hears, (on) => {
+          speaker.open();
+          chosen.hears = on;
+          s.hears = on || call.state === 'talking';
+        })
+      : undefined,
     actionRow('Foto da tela', 'camera', () => {
       bar.close();
       savePicture(canvas);
@@ -685,6 +753,7 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
       }
       if (chosen.lockOnExit) opened.locksOnExit = true;
       if (chosen.together) opened.watchAll();
+      if (chosen.hears) opened.hears = true;
       cover();
       canvas.focus();
       // As permissões chegam logo depois da entrada, uma por mensagem.
@@ -712,6 +781,13 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
       if (bar.isOpen !== 'chat') unread += 1;
       paint();
     },
+    onAnswer: (accepted, at) => call.answered(accepted, at),
+    onHangUp: () => call.closedThere(),
+    onSound: (sound) => {
+      if (!canTalk()) return;
+      if (sound instanceof Uint8Array) speaker.hear(sound);
+      else speaker.tune(sound);
+    },
     onEnd: ended,
   });
   opened.screen.onPicture = () => recording.touch();
@@ -720,6 +796,7 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
 }
 
 function leaveSession() {
+  call.lost();
   // Antes de fechar: ainda dá para contar ao outro lado que parou.
   void recording.stop('A gravação parou junto com o acesso.');
   privacy.lost();
@@ -830,6 +907,7 @@ setInterval(() => {
   find('quality').textContent = connectionQuality(session?.delay ?? 0);
   find('elapsed').textContent = since ? elapsed(Date.now() - since) : '';
   if (recording.on) paintRecording();
+  if (call.state === 'talking') paintCall();
 }, 1_000);
 window.addEventListener('beforeunload', (event) => {
   if (recording.isOnlyInMemory) event.preventDefault();
@@ -867,6 +945,7 @@ window.addEventListener('drop', (event) => {
 
 find('screen-icon').append(icon('monitor'));
 find('signal').append(icon('signal'));
+find('call-icon').append(icon('phone'));
 paint();
 if (onlyFiles) {
   document.body.classList.add('only-files');
