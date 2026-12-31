@@ -3,6 +3,8 @@
 use ao_lado::maintenance::{
     is_protected, program_key, programs, Details, Disk, Machine, Process, Usage,
 };
+#[cfg(windows)]
+use ao_lado::system_command::output;
 use hbb_common::sysinfo::{Disks, Networks, Pid, System};
 use std::{
     collections::HashMap,
@@ -13,6 +15,9 @@ use std::{
 const SAMPLE: Duration = Duration::from_millis(600);
 /// Depois disto a medida anterior já não diz nada sobre agora.
 const STALE: Duration = Duration::from_secs(6);
+
+#[cfg(windows)]
+const CLOCK_LIMIT: Duration = Duration::from_secs(30);
 
 /// O que só o resto do programa sabe.
 pub struct About {
@@ -205,6 +210,31 @@ impl Machine for ThisComputer {
             }
         }
         Err("O sistema não deixou encerrar.".to_owned())
+    }
+
+    #[cfg(windows)]
+    fn move_clock(&mut self, milliseconds: i64) -> Result<(), String> {
+        // Anda a diferença, em vez de gravar uma hora: o tempo de abrir o programa não atrapalha.
+        let script = format!(
+            "$ErrorActionPreference='Stop';Set-Date -Adjust ([TimeSpan]::FromMilliseconds({milliseconds}))|Out-Null"
+        );
+        let args = ["-NoProfile", "-NonInteractive", "-Command", &script];
+        output("powershell.exe", &args, CLOCK_LIMIT)
+            .map(|_| ())
+            .ok_or_else(|| "O Windows não deixou acertar a hora.".to_owned())
+    }
+    #[cfg(not(windows))]
+    fn move_clock(&mut self, _: i64) -> Result<(), String> {
+        Err("Só se acerta a hora no Windows.".to_owned())
+    }
+
+    fn ask_time(&mut self) {
+        #[cfg(windows)]
+        {
+            // Desligado, o serviço de hora recusa o pedido. Já ligado, este comando só reclama.
+            let _ = output("net.exe", &["start", "w32time"], CLOCK_LIMIT);
+            let _ = output("w32tm.exe", &["/resync", "/force"], CLOCK_LIMIT);
+        }
     }
 }
 

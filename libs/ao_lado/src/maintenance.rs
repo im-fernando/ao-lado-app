@@ -3,6 +3,7 @@
 //! Medir custa: o uso só sai daqui enquanto a API disser que alguém está olhando.
 
 use crate::{
+    clock::Watchmaker,
     database::Script,
     device::{self, Enrollment, Registration},
     protocol::{device_request, Transport},
@@ -23,6 +24,9 @@ const WATCHED: Duration = Duration::from_secs(2);
 const FAST: Duration = Duration::from_secs(1);
 /// Rede fora: não insiste na mesma cadência de quem está respondendo.
 const RETRY: Duration = Duration::from_secs(30);
+/// Sem falar com a API por tanto tempo, a culpa pode ser da data errada.
+const LOST: Duration = Duration::from_secs(10 * 60);
+const ASK_TIME_EVERY: Duration = Duration::from_secs(60 * 60);
 const DETAILS_EVERY: Duration = Duration::from_secs(10 * 60);
 const MAX_PROGRAMS: usize = 60;
 
@@ -184,6 +188,27 @@ pub trait Machine {
     fn usage(&mut self) -> Usage;
     /// `Err` leva a frase que a pessoa vai ler.
     fn end_program(&mut self, key: &str) -> Result<(), String>;
+    /// A hora deste computador, em milissegundos.
+    fn time(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64)
+    }
+    /// Anda com o relógio: negativo atrasa.
+    fn move_clock(&mut self, milliseconds: i64) -> Result<(), String>;
+    /// Pede a hora ao servidor de hora do Windows. Para quando nem a API responde: com a data
+    /// muito errada, a conexão segura é recusada.
+    fn ask_time(&mut self);
+}
+
+/// O relógio foi acertado, ou não deu.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClockFix {
+    /// Quanto estava adiantado. Negativo: atrasado.
+    ahead_seconds: i64,
+    ok: bool,
+    message: String,
 }
 
 #[derive(Serialize)]
@@ -209,6 +234,8 @@ struct Sync<'a> {
     build: Option<u64>,
     #[serde(rename = "updateError", skip_serializing_if = "Option::is_none")]
     update_error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock: Option<&'a ClockFix>,
     results: &'a [Outcome],
 }
 
@@ -222,6 +249,9 @@ struct Answer {
     station: Option<Orders>,
     #[serde(default)]
     update: Option<Offer>,
+    /// A hora da API, em milissegundos.
+    #[serde(default)]
+    now: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -262,6 +292,10 @@ pub struct Maintenance<M> {
     computer_id: String,
     watcher: Option<Watcher<Box<dyn Station>>>,
     updates: Option<Updates>,
+    watchmaker: Watchmaker,
+    clock: Option<ClockFix>,
+    /// Desde quando a API não responde.
+    silent_since: Option<Instant>,
 }
 
 impl<M: Machine> Maintenance<M> {
@@ -277,6 +311,9 @@ impl<M: Machine> Maintenance<M> {
             computer_id: String::new(),
             watcher: None,
             updates: None,
+            watchmaker: Watchmaker::default(),
+            clock: None,
+            silent_since: None,
         }
     }
 
@@ -313,6 +350,15 @@ impl<M: Machine> Maintenance<M> {
             Some(false) => IDLE,
             None => RETRY,
         };
+        if wait == RETRY && self.watcher.is_some() {
+            let since = *self.silent_since.get_or_insert(now);
+            if now.duration_since(since) >= LOST {
+                self.machine.ask_time();
+                self.silent_since = Some(now + ASK_TIME_EVERY);
+            }
+        } else {
+            self.silent_since = None;
+        }
         self.next = Some(now + wait);
     }
 
@@ -333,9 +379,20 @@ impl<M: Machine> Maintenance<M> {
             station: self.watcher.as_mut().and_then(|w| w.look(now)),
             build: self.updates.as_ref().and_then(Updates::build),
             update_error: self.updates.as_ref().and_then(Updates::error),
+            clock: self.clock.as_ref(),
             results: &self.results,
         };
+        let posto = body.station.is_some();
+        let (local, asked) = (self.machine.time(), Instant::now());
         let answer = self.ask(transport, registration, &body)?;
+        let took = asked.elapsed();
+        self.clock = None;
+        if let Some(server) = answer.now.filter(|_| posto) {
+            // A hora daqui na volta: a de antes do pedido, mais o que ele levou.
+            let local = local + took.as_millis() as i64;
+            let server = server + took.as_millis() as i64 / 2;
+            self.set_clock(local, server, took, now);
+        }
         if let Some((watcher, orders)) = self.watcher.as_mut().zip(answer.station) {
             watcher.delivered(orders);
         }
@@ -413,6 +470,19 @@ impl<M: Machine> Maintenance<M> {
         Some(self.watched)
     }
 
+    fn set_clock(&mut self, local: i64, server: i64, took: Duration, now: Instant) {
+        let Some(ahead) = self.watchmaker.error(local, server, took, now) else {
+            return;
+        };
+        let done = self.machine.move_clock(-ahead);
+        self.watchmaker.tried(done.is_ok(), now);
+        self.clock = Some(ClockFix {
+            ahead_seconds: ahead / 1_000,
+            ok: done.is_ok(),
+            message: done.err().unwrap_or_default(),
+        });
+    }
+
     fn ask(
         &self,
         transport: &impl Transport,
@@ -432,7 +502,9 @@ impl<M: Machine> Maintenance<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pay::{Antivirus, Firewall, Listener};
     use crate::protocol::{Reply, Request};
+    use crate::station::{Part, Service, State};
     use serde_json::{json, Value};
     use std::cell::RefCell;
 
@@ -517,6 +589,9 @@ mod tests {
         measured: usize,
         described: usize,
         ended: Vec<String>,
+        time: Option<i64>,
+        moved: Vec<i64>,
+        asked_time: usize,
     }
 
     impl Machine for Fake {
@@ -536,6 +611,17 @@ mod tests {
                 app_version: "1".into(),
                 disks: vec![],
             }
+        }
+        fn time(&self) -> i64 {
+            self.time.unwrap_or(1_000_000)
+        }
+        fn move_clock(&mut self, milliseconds: i64) -> Result<(), String> {
+            self.time = Some(self.time() + milliseconds);
+            self.moved.push(milliseconds);
+            Ok(())
+        }
+        fn ask_time(&mut self) {
+            self.asked_time += 1;
         }
         fn usage(&mut self) -> Usage {
             self.measured += 1;
@@ -629,6 +715,89 @@ mod tests {
         assert_eq!(api.sent().len(), 8);
         m.tick(&api, start + DETAILS_EVERY + IDLE);
         assert_eq!(m.machine.described, 2);
+    }
+
+    /// Um posto em que nada importa, a não ser que é um posto.
+    struct Posto(PathBuf);
+    impl Station for Posto {
+        fn root(&self) -> Option<PathBuf> {
+            Some(self.0.clone())
+        }
+        fn service(&mut self, _: &Part) -> Service {
+            Service {
+                state: State::Missing,
+                automatic: false,
+            }
+        }
+        fn start(&mut self, _: &Part) -> Result<(), String> {
+            Ok(())
+        }
+        fn kill(&mut self, _: &Part) -> Result<(), String> {
+            Ok(())
+        }
+        fn updating(&mut self) -> bool {
+            false
+        }
+        fn database(&mut self) -> Option<(PathBuf, u16)> {
+            None
+        }
+        fn listener(&mut self, _: u16) -> Option<Listener> {
+            None
+        }
+        fn end_process(&mut self, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn firewall(&mut self) -> Firewall {
+            Firewall::default()
+        }
+        fn open_port(&mut self, _: u16) -> Result<(), String> {
+            Ok(())
+        }
+        fn antivirus(&mut self) -> Antivirus {
+            Antivirus::default()
+        }
+        fn trust_services(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn acerta_a_hora_do_posto_e_conta_quanto_estava_errada() {
+        // Dois minutos atrasado.
+        let answer = json!({ "watched": false, "commands": [], "now": 1_120_000 });
+        let api = Api::new(&[answer.clone()]);
+        let mut m = maintenance("hora").watching(Box::new(Posto(std::env::temp_dir())));
+        let start = Instant::now();
+        for turn in 0..4 {
+            m.tick(&api, start + IDLE * turn);
+        }
+        assert_eq!(m.machine.moved.len(), 1, "acertou uma vez, e ficou certo");
+        assert!((m.machine.moved[0] - 120_000).abs() < 1_000);
+        let clock = &api.sent()[2]["clock"];
+        assert_eq!(
+            (clock["aheadSeconds"].as_i64(), clock["ok"].as_bool()),
+            (Some(-120), Some(true))
+        );
+        assert!(api.sent()[3].get("clock").is_none(), "conta uma vez só");
+
+        // Computador que não é de posto não tem o relógio mexido.
+        let api = Api::new(&[answer]);
+        let mut other = maintenance("hora-outro");
+        for turn in 0..4 {
+            other.tick(&api, start + IDLE * turn);
+        }
+        assert!(other.machine.moved.is_empty());
+    }
+
+    #[test]
+    fn sem_a_api_por_muito_tempo_pede_a_hora_ao_windows() {
+        let api = Api::new(&[Value::Null]);
+        let mut m = maintenance("data").watching(Box::new(Posto(std::env::temp_dir())));
+        let start = Instant::now();
+        for turn in 0..=20 {
+            m.tick(&api, start + RETRY * turn);
+        }
+        assert_eq!(m.machine.asked_time, 1);
     }
 
     #[test]
