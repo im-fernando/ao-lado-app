@@ -1,0 +1,334 @@
+//! O Windows por baixo de `ao_lado::tune`: o que liga junto com ele, e o antivírus dele.
+
+use ao_lado::{
+    files::is_windows_path,
+    system_command::output,
+    tune::{
+        approval, is_approved, is_ours, person, program_of, starter_id, windows_heaps, Heap,
+        Shield, Starter, Tuner,
+    },
+};
+use hbb_common::base64::{prelude::BASE64_STANDARD, Engine as _};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use winreg::{
+    enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, REG_BINARY},
+    RegKey, RegValue,
+};
+
+const ROOT: &str = r"C:\Quality";
+const LIMIT: Duration = Duration::from_secs(40);
+const PROFILES: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+const RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+const RUN_32: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+/// Onde o Gerenciador de Tarefas anota o que está desligado. O item continua no lugar dele.
+const APPROVED: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
+const MENU: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
+const SHIELD: &str = r"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';'on='+[int]((Get-MpComputerStatus).RealTimeProtectionEnabled -eq $true);'free='+[int]((Get-MpPreference).ExclusionPath -contains 'C:\Quality');$a=Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct|?{$_.displayName -notmatch 'Defender'}|select -First 1;if($a){'other='+$a.displayName};exit 0";
+
+pub struct WindowsTuner;
+
+/// Um dos lugares de onde o Windows liga programas.
+struct Source {
+    base: RegKey,
+    /// `None`: a pasta Inicializar do menu.
+    run: Option<&'static str>,
+    folder: PathBuf,
+    approved: &'static str,
+    place: String,
+    user: Option<String>,
+}
+
+fn powershell(script: &str) -> Option<String> {
+    let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+    output("powershell.exe", &args, LIMIT)
+}
+
+/// A pasta de cada pessoa, pelo número dela no Windows.
+fn profiles() -> Vec<(String, PathBuf)> {
+    let list = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(PROFILES);
+    let Ok(list) = list else {
+        return vec![];
+    };
+    list.enum_keys()
+        .flatten()
+        .filter(|sid| sid.starts_with("S-1-5-21-"))
+        .filter_map(|sid| {
+            let folder: String = list
+                .open_subkey(&sid)
+                .and_then(|key| key.get_value("ProfileImagePath"))
+                .ok()?;
+            Some((sid, PathBuf::from(expand(&folder))))
+        })
+        .filter(|(_, folder)| is_windows_path(&folder.to_string_lossy()))
+        .collect()
+}
+
+/// Só os que são do computador: o `%LOCALAPPDATA%` daqui é o do serviço, e não o da pessoa.
+fn expand(text: &str) -> String {
+    let names = [
+        "SystemDrive",
+        "SystemRoot",
+        "windir",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ];
+    names.iter().fold(text.to_owned(), |text, name| {
+        let mark = format!("%{name}%").to_lowercase();
+        let Some(at) = text.to_lowercase().find(&mark) else {
+            return text;
+        };
+        match (std::env::var(name), text.get(at..at + mark.len())) {
+            (Ok(value), Some(found)) => text.replacen(found, &value, 1),
+            _ => text,
+        }
+    })
+}
+
+fn windows() -> PathBuf {
+    std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+}
+
+fn sources() -> Vec<Source> {
+    let machine = || RegKey::predef(HKEY_LOCAL_MACHINE);
+    let data = std::env::var_os("ProgramData")
+        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
+    let source = |base, run, folder, approved, place: String, user| Source {
+        base,
+        run,
+        folder,
+        approved,
+        place,
+        user,
+    };
+    let nowhere = PathBuf::new;
+    let mut all = vec![
+        source(machine(), Some(RUN), nowhere(), "Run", "run".into(), None),
+        source(
+            machine(),
+            Some(RUN_32),
+            nowhere(),
+            "Run32",
+            "run32".into(),
+            None,
+        ),
+        source(
+            machine(),
+            None,
+            data.join(MENU),
+            "StartupFolder",
+            "menu".into(),
+            None,
+        ),
+    ];
+    for (sid, folder) in profiles() {
+        // Quem não entrou no Windows não tem o registro aberto, e nada dele está ligado.
+        let Ok(base) = RegKey::predef(HKEY_USERS).open_subkey(&sid) else {
+            continue;
+        };
+        let Ok(again) = RegKey::predef(HKEY_USERS).open_subkey(&sid) else {
+            continue;
+        };
+        let who = Some(person(&folder));
+        let menu = folder.join(r"AppData\Roaming").join(MENU);
+        all.push(source(
+            base,
+            Some(RUN),
+            nowhere(),
+            "Run",
+            format!("{sid} run"),
+            who.clone(),
+        ));
+        all.push(source(
+            again,
+            None,
+            menu,
+            "StartupFolder",
+            format!("{sid} menu"),
+            who,
+        ));
+    }
+    all
+}
+
+/// O nome com que o Windows guarda, e o comando.
+fn entries(source: &Source) -> Vec<(String, String)> {
+    match source.run {
+        Some(run) => source
+            .base
+            .open_subkey(run)
+            .map(|key| {
+                key.enum_values()
+                    .flatten()
+                    .filter(|(name, _)| !name.is_empty())
+                    .filter_map(|(name, _)| {
+                        let command: String = key.get_value(&name).ok()?;
+                        Some((name, expand(&command)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => std::fs::read_dir(&source.folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| !entry.file_name().eq_ignore_ascii_case("desktop.ini"))
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path().to_string_lossy().into_owned(),
+                )
+            })
+            .collect(),
+    }
+}
+
+fn note(source: &Source, name: &str) -> Option<Vec<u8>> {
+    source
+        .base
+        .open_subkey(format!(r"{APPROVED}\{}", source.approved))
+        .and_then(|key| key.get_raw_value(name))
+        .map(|value| value.bytes)
+        .ok()
+}
+
+/// De quem é cada programa, como ele mesmo se apresenta.
+fn makers(programs: &[String]) -> HashMap<String, (String, String)> {
+    // Endereço de rede fica de fora: o serviço se apresentaria ao outro computador.
+    let list: Vec<_> = programs
+        .iter()
+        .filter(|path| is_windows_path(path))
+        .map(String::as_str)
+        .collect();
+    if list.is_empty() {
+        return HashMap::new();
+    }
+    // Quem usa o computador escreve estes nomes, e o serviço manda em tudo: vão embaralhados, para
+    // nenhum virar comando.
+    let list = BASE64_STANDARD.encode(list.join("\n"));
+    let script = format!(
+        r"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';foreach($p in ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{list}')) -split [char]10)){{$v=(Get-Item -LiteralPath $p).VersionInfo;$p+'|'+$v.CompanyName+'|'+$v.FileDescription}};exit 0"
+    );
+    powershell(&script)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut pieces = line.splitn(3, '|');
+            let path = pieces.next()?.to_owned();
+            let company = pieces.next()?.trim().to_owned();
+            Some((path, (company, pieces.next()?.trim().to_owned())))
+        })
+        .collect()
+}
+
+/// `OneDrive.lnk` para `OneDrive`.
+fn label(name: &str) -> String {
+    let path = Path::new(name);
+    match path.extension() {
+        Some(kind) if kind.eq_ignore_ascii_case("lnk") || kind.eq_ignore_ascii_case("exe") => {
+            path.file_stem().map_or_else(
+                || name.to_owned(),
+                |stem| stem.to_string_lossy().into_owned(),
+            )
+        }
+        _ => name.to_owned(),
+    }
+}
+
+impl Tuner for WindowsTuner {
+    fn heaps(&mut self) -> Vec<Heap> {
+        let people: Vec<_> = profiles().into_iter().map(|(_, folder)| folder).collect();
+        windows_heaps(&people, &windows())
+    }
+
+    fn starters(&mut self) -> Vec<Starter> {
+        let mut all = vec![];
+        for source in sources() {
+            for (name, command) in entries(&source) {
+                let program = program_of(&command);
+                all.push(Starter {
+                    id: starter_id(&source.place, &name),
+                    ours: is_ours(&command),
+                    name: label(&name),
+                    program,
+                    company: String::new(),
+                    description: String::new(),
+                    user: source.user.clone(),
+                    on: is_approved(note(&source, &name).as_deref()),
+                });
+            }
+        }
+        let programs: Vec<_> = all.iter().map(|s| s.program.clone()).collect();
+        let makers = makers(&programs);
+        for starter in &mut all {
+            if let Some((company, description)) = makers.get(&starter.program) {
+                starter.company = company.clone();
+                starter.description = description.clone();
+            }
+        }
+        all
+    }
+
+    fn switch_starter(&mut self, id: &str, on: bool) -> Result<(), String> {
+        for source in sources() {
+            let found = entries(&source)
+                .into_iter()
+                .find(|(name, _)| starter_id(&source.place, name) == id);
+            let Some((name, command)) = found else {
+                continue;
+            };
+            if !on && is_ours(&command) {
+                return Err("Este é o próprio Ao Lado, e precisa ligar junto.".to_owned());
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let value = RegValue {
+                bytes: approval(on, (now + 11_644_473_600) * 10_000_000),
+                vtype: REG_BINARY,
+            };
+            return source
+                .base
+                .create_subkey(format!(r"{APPROVED}\{}", source.approved))
+                .and_then(|(key, _)| key.set_raw_value(&name, &value))
+                .map_err(|e| format!("O Windows não deixou mudar: {e}"));
+        }
+        Err("Este item não liga mais junto com o Windows. Atualize a lista.".to_owned())
+    }
+
+    fn shield(&mut self) -> Option<Shield> {
+        if !Path::new(ROOT).is_dir() {
+            return None;
+        }
+        let text = powershell(SHIELD).unwrap_or_default();
+        let find = |key: &str| {
+            text.lines()
+                .find_map(|line| line.trim().strip_prefix(key))
+                .map(str::to_owned)
+        };
+        Some(Shield {
+            on: find("on=").as_deref() == Some("1"),
+            free: find("free=").as_deref() == Some("1"),
+            other: find("other="),
+        })
+    }
+
+    fn free_station(&mut self, free: bool) -> Result<(), String> {
+        let act = if free { "Add" } else { "Remove" };
+        // A pasta, e também o que os programas dela abrem em outros lugares.
+        let script = format!(
+            r"$ErrorActionPreference='Stop';{act}-MpPreference -ExclusionPath '{ROOT}' -ExclusionProcess '{ROOT}\*'"
+        );
+        let refused = "O antivírus do Windows não aceitou. Pode estar desligado, ou ser outro que manda aqui.";
+        powershell(&script).ok_or(refused)?;
+        // Ele às vezes diz que sim e não muda: vale o que está anotado.
+        match self.shield() {
+            Some(shield) if shield.free == free => Ok(()),
+            _ => Err(refused.to_owned()),
+        }
+    }
+}

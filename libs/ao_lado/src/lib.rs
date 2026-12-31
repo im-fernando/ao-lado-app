@@ -15,5 +15,6 @@ pub mod protocol;
 pub mod station;
 pub mod system_command;
 pub mod ticket;
+pub mod tune;
 pub mod update;
 pub mod worker;

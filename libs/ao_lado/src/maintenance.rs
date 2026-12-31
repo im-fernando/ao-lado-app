@@ -10,6 +10,7 @@ use crate::{
     files,
     protocol::{device_request, Transport},
     station::{Orders, Report, Station, Watcher},
+    tune::{self, Tuner},
     update::{Installer, Offer, Updates},
 };
 use ring::digest;
@@ -297,6 +298,14 @@ struct Command {
     version: String,
     #[serde(default)]
     stamp: String,
+    /// O que limpar.
+    #[serde(default)]
+    keys: Vec<String>,
+    /// O item que liga junto com o Windows.
+    #[serde(default)]
+    starter: String,
+    #[serde(default)]
+    on: bool,
     /// O banco relê o arquivo depois de gravado.
     #[serde(default)]
     apply: bool,
@@ -313,6 +322,7 @@ pub struct Maintenance<M> {
     computer_id: String,
     watcher: Option<Watcher<Box<dyn Station>>>,
     updates: Option<Updates>,
+    tuner: Option<Box<dyn Tuner>>,
     brand: Option<Shelf>,
     watchmaker: Watchmaker,
     clock: Option<ClockFix>,
@@ -333,6 +343,7 @@ impl<M: Machine> Maintenance<M> {
             computer_id: String::new(),
             watcher: None,
             updates: None,
+            tuner: None,
             brand: None,
             watchmaker: Watchmaker::default(),
             clock: None,
@@ -349,6 +360,12 @@ impl<M: Machine> Maintenance<M> {
     /// Programa com janela para mostrar a marca da empresa.
     pub fn branded(mut self, path: PathBuf) -> Self {
         self.brand = Some(Shelf::new(path));
+        self
+    }
+
+    /// Sistema em que dá para limpar e escolher o que liga junto.
+    pub fn tuning(mut self, tuner: Box<dyn Tuner>) -> Self {
+        self.tuner = Some(tuner);
         self
     }
 
@@ -478,6 +495,9 @@ impl<M: Machine> Maintenance<M> {
                     None => Err("Este computador não tem webPosto.".to_owned()),
                 },
                 "list-files" | "read-file" | "write-file" => self.file(&command).map(Some),
+                "tune-look" | "tune-clean" | "tune-starter" | "tune-shield" => {
+                    self.tune(&command).map(Some)
+                }
                 _ => Err("O Ao Lado deste computador é antigo e não sabe fazer isto.".to_owned()),
             };
             let ok = done.is_ok();
@@ -509,6 +529,23 @@ impl<M: Machine> Maintenance<M> {
             updates.offered(&registration.api, &device, &offer, now);
         }
         Some(self.watched)
+    }
+
+    fn tune(&mut self, command: &Command) -> Result<String, String> {
+        let tuner = self.tuner.as_mut().ok_or("Isto só funciona no Windows.")?;
+        let answer = match command.kind.as_str() {
+            "tune-look" => serde_json::to_string(&tune::look(tuner.as_mut())),
+            "tune-clean" => serde_json::to_string(&tune::clean(tuner.as_mut(), &command.keys)),
+            "tune-starter" => {
+                tuner.switch_starter(&command.starter, command.on)?;
+                Ok("{}".to_owned())
+            }
+            _ => {
+                tuner.free_station(command.on)?;
+                Ok("{}".to_owned())
+            }
+        };
+        answer.map_err(|e| e.to_string())
     }
 
     fn file(&mut self, command: &Command) -> Result<String, String> {

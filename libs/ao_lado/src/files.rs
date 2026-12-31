@@ -81,7 +81,7 @@ enum Encoding {
 
 /// `C:\pasta\arquivo`. Endereço de rede fica de fora: o serviço se apresentaria ao outro
 /// computador. Dois-pontos no meio é um arquivo escondido dentro de outro.
-fn is_windows_path(path: &str) -> bool {
+pub fn is_windows_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()

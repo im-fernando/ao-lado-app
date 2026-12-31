@@ -19,6 +19,8 @@ mod ao_lado_machine;
 #[cfg(windows)]
 mod ao_lado_station;
 #[cfg(windows)]
+mod ao_lado_tune;
+#[cfg(windows)]
 mod ao_lado_update;
 mod client;
 mod lan;

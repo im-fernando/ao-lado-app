@@ -187,6 +187,7 @@ fn maintain() {
             let station = Box::new(crate::ao_lado_station::WebPosto::new());
             maintenance = maintenance
                 .watching(station)
+                .tuning(Box::new(crate::ao_lado_tune::WindowsTuner))
                 .updating(Box::new(crate::ao_lado_update::WindowsInstaller));
         }
         loop {
