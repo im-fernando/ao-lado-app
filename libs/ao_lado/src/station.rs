@@ -18,6 +18,8 @@ const MAX_READ: u64 = 512 * 1024;
 const MAX_LINE: usize = 4_000;
 const MAX_FINDINGS: usize = 40;
 const MAX_LIVE: usize = 300;
+/// O que já estava escrito quando alguém abre: umas mil linhas curtas.
+const RECENT: u64 = 128 * 1024;
 
 /// Parado por menos que isto pode ser alguém reiniciando, ou o Windows ainda ligando.
 const GRACE: Duration = Duration::from_secs(60);
@@ -241,6 +243,8 @@ pub struct Watcher<S> {
     catalog: Catalog,
     guard: bool,
     follow: Option<String>,
+    /// Acabou de abrir: manda também o que já estava escrito.
+    opened: bool,
     watched: HashMap<&'static str, Watched>,
     /// O que ainda não chegou à API.
     findings: Vec<Finding>,
@@ -254,6 +258,7 @@ impl<S: Station> Watcher<S> {
             catalog: Catalog::default(),
             guard: false,
             follow: None,
+            opened: false,
             watched: HashMap::new(),
             findings: vec![],
             actions: vec![],
@@ -273,6 +278,9 @@ impl<S: Station> Watcher<S> {
                 continue;
             }
             let watched = self.watched.entry(part.key).or_default();
+            if self.opened && self.follow.as_deref() == Some(part.key) {
+                lines.extend(watched.tail.recent().iter().map(|line| cover(line)));
+            }
             for line in watched.tail.read(&root, &part.log) {
                 watched.heard_at = Some(now);
                 if let Some(at) = stamp(&line) {
@@ -319,6 +327,7 @@ impl<S: Station> Watcher<S> {
                 gave_up: watched.attempts.len() >= ATTEMPTS && service.state != State::Running,
             });
         }
+        self.opened = false;
         // As mais novas: quem abre quer o que está acontecendo.
         lines.drain(..lines.len().saturating_sub(MAX_LIVE));
         Some(Report {
@@ -343,6 +352,7 @@ impl<S: Station> Watcher<S> {
             self.catalog = catalog;
         }
         self.guard = orders.guard;
+        self.opened = orders.follow.is_some() && orders.follow != self.follow;
         self.follow = orders.follow;
     }
 
@@ -645,13 +655,38 @@ impl Tail {
         if self.rest.len() > MAX_READ as usize {
             self.rest.clear();
         }
-        bytes
-            .split(|b| *b == b'\n')
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-            .filter(|line| !line.is_empty())
-            .map(|line| text(&line[..line.len().min(MAX_LINE)]))
-            .collect()
+        split(&bytes)
     }
+
+    /// As linhas de antes do ponto em que a leitura está.
+    fn recent(&self) -> Vec<String> {
+        let end = self.offset.saturating_sub(self.rest.len() as u64);
+        let start = end.saturating_sub(RECENT);
+        let Some(mut file) = self.path.as_ref().and_then(|p| File::open(p).ok()) else {
+            return vec![];
+        };
+        let mut bytes = vec![];
+        if file.seek(SeekFrom::Start(start)).is_err()
+            || file.take(end - start).read_to_end(&mut bytes).is_err()
+        {
+            return vec![];
+        }
+        // Começou no meio de uma linha: essa não serve.
+        let first = match bytes.iter().position(|b| *b == b'\n') {
+            Some(at) if start > 0 => at + 1,
+            _ => 0,
+        };
+        split(&bytes[first..])
+    }
+}
+
+fn split(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(|line| text(&line[..line.len().min(MAX_LINE)]))
+        .collect()
 }
 
 /// Os programas em Delphi escrevem no alfabeto do Windows; o Java, em UTF-8.
@@ -884,10 +919,15 @@ mod tests {
         assert_eq!(
             lines,
             [
+                "2026-12-30 10:00:00.000 antes do vigia: erro",
                 "2026-12-30 18:00:00.123 Cartao:###### cpf ###### valor 50,00 token: ***",
                 "2026-12-30 18:00:01.000 UPDATE nfce SET xml = '[nota]",
             ]
         );
+        // O histórico vai uma vez, na abertura.
+        w.delivered(orders(Some("pumps")));
+        write(&w, LOG, b"2026-12-30 18:00:02.000 nova\r\n");
+        assert_eq!(w.look(now).unwrap().lines, ["2026-12-30 18:00:02.000 nova"]);
     }
 
     fn after(w: &mut Watcher<Fake>, start: Instant, seconds: u64) -> Report {

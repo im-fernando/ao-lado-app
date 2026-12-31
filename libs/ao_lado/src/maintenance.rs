@@ -19,6 +19,8 @@ use std::{
 
 const IDLE: Duration = Duration::from_secs(10);
 const WATCHED: Duration = Duration::from_secs(2);
+/// Alguém está com o banco aberto, consulta atrás de consulta.
+const FAST: Duration = Duration::from_secs(1);
 /// Rede fora: não insiste na mesma cadência de quem está respondendo.
 const RETRY: Duration = Duration::from_secs(30);
 const DETAILS_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -213,6 +215,8 @@ struct Sync<'a> {
 #[derive(Deserialize)]
 struct Answer {
     watched: bool,
+    #[serde(default)]
+    fast: bool,
     commands: Vec<Command>,
     #[serde(default)]
     station: Option<Orders>,
@@ -235,6 +239,10 @@ struct Command {
     user: String,
     #[serde(default)]
     password: String,
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    rows: bool,
 }
 
 pub struct Maintenance<M> {
@@ -243,6 +251,7 @@ pub struct Maintenance<M> {
     next: Option<Instant>,
     details_at: Option<Instant>,
     watched: bool,
+    fast: bool,
     results: Vec<Outcome>,
     computer_id: String,
     watcher: Option<Watcher<Box<dyn Station>>>,
@@ -257,6 +266,7 @@ impl<M: Machine> Maintenance<M> {
             next: None,
             details_at: None,
             watched: false,
+            fast: false,
             results: vec![],
             computer_id: String::new(),
             watcher: None,
@@ -291,6 +301,7 @@ impl<M: Machine> Maintenance<M> {
             self.results.clear();
         }
         let wait = match self.sync(transport, &registration, now) {
+            Some(_) if self.fast => FAST,
             Some(true) => WATCHED,
             Some(false) if self.watcher.as_ref().is_some_and(Watcher::is_followed) => WATCHED,
             Some(false) => IDLE,
@@ -327,6 +338,7 @@ impl<M: Machine> Maintenance<M> {
         }
         self.results.clear();
         self.watched = answer.watched;
+        self.fast = answer.fast;
         for command in answer.commands {
             let done = match command.kind.as_str() {
                 "end-program" => self
@@ -343,6 +355,8 @@ impl<M: Machine> Maintenance<M> {
                             sql: &command.sql,
                             user: &command.user,
                             password: &command.password,
+                            database: &command.database,
+                            rows: command.rows,
                         })
                         .map(Some),
                     None => Err("Este computador não tem webPosto.".to_owned()),

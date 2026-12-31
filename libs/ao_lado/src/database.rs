@@ -7,10 +7,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// O do webPosto. É o que vale quando ninguém escolhe outro.
 const DATABASE: &str = "posto";
 const USERS: [&str; 2] = ["suporte", "postgres"];
 const LIMIT: Duration = Duration::from_secs(90);
-const MAX_OUTPUT: usize = 50_000;
+const MAX_TEXT: usize = 50_000;
+/// A API aceita 1 MB por conversa, e o texto cresce um pouco ao virar JSON.
+const MAX_ROWS: usize = 600_000;
+/// Entre colunas, entre linhas, e no lugar do nulo: sinais que não aparecem em texto de verdade.
+const COLUMN: char = '\u{1f}';
+const ROW: char = '\u{1e}';
+const NULL: char = '\u{1c}';
 /// Posto vendendo: desiste em 5 s em vez de pôr o PDV na fila atrás do script.
 const OPTIONS: &str = "-c lock_timeout=5s -c statement_timeout=60s -c client_min_messages=notice";
 
@@ -18,6 +25,16 @@ pub struct Script<'a> {
     pub sql: &'a str,
     pub user: &'a str,
     pub password: &'a str,
+    /// Vazio é o banco do webPosto.
+    pub database: &'a str,
+    /// Tabela para um programa ler, em vez de texto para gente.
+    pub rows: bool,
+}
+
+/// O psql lê `=` e `:` como endereço de conexão: daria para mandar a senha a outro servidor.
+fn is_name(database: &str) -> bool {
+    let ok = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ');
+    database.chars().count() <= 63 && !database.starts_with('-') && database.chars().all(ok)
 }
 
 /// `Ok` leva o que o banco respondeu; `Err`, a frase que a pessoa vai ler. Falhou, nada muda.
@@ -29,13 +46,18 @@ pub fn run(psql: &Path, port: u16, script: &Script) -> Result<String, String> {
     if script.sql.contains('\\') {
         return Err("O script não pode ter barra invertida.".to_owned());
     }
+    let database = match script.database {
+        "" => DATABASE,
+        name if is_name(name) => name,
+        _ => return Err("Nome de banco inválido.".to_owned()),
+    };
     let mut command = Command::new(psql);
     command
         .args(["-h", "127.0.0.1", "-p", &port.to_string()])
-        .args(["-U", script.user, "-d", DATABASE])
+        .args(["-U", script.user, "-d", database])
         // -X: sem arquivo de configuração. -w: nunca para esperando senha. -1: tudo ou nada.
-        .args(["-X", "-q", "-w", "-1", "-v", "ON_ERROR_STOP=1"])
-        .args(["-P", "pager=off", "-P", "null=(vazio)", "-f", "-"])
+        .args(["-X", "-w", "-1", "-v", "ON_ERROR_STOP=1"])
+        .args(["-P", "pager=off", "-f", "-"])
         // Pelo ambiente: na linha de comando qualquer programa do computador leria a senha.
         .env("PGPASSWORD", script.password)
         .env("PGCLIENTENCODING", "UTF8")
@@ -45,6 +67,14 @@ pub fn run(psql: &Path, port: u16, script: &Script) -> Result<String, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if script.rows {
+        // Sem -q: o "UPDATE 3" diz quantas linhas mudaram.
+        command
+            .args(["-A", "-F", &COLUMN.to_string(), "-R", &ROW.to_string()])
+            .args(["-P", "footer=off", "-P", &format!("null={NULL}")]);
+    } else {
+        command.args(["-q", "-P", "null=(vazio)"]);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -61,8 +91,9 @@ pub fn run(psql: &Path, port: u16, script: &Script) -> Result<String, String> {
             let _ = pipe.write_all(sql.as_bytes());
         })
     });
-    let out = child.stdout.take().map(read);
-    let err = child.stderr.take().map(read);
+    let limit = if script.rows { MAX_ROWS } else { MAX_TEXT };
+    let out = child.stdout.take().map(|pipe| read(pipe, limit));
+    let err = child.stderr.take().map(|pipe| read(pipe, MAX_TEXT));
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -83,6 +114,8 @@ pub fn run(psql: &Path, port: u16, script: &Script) -> Result<String, String> {
     }
     let (out, err) = (text(out), text(err));
     match status {
+        // Os avisos do banco sujariam a tabela, e quem a lê não os espera.
+        Some(status) if status.success() && script.rows => Ok(out),
         Some(status) if status.success() => {
             let notices = tidy(&err);
             Ok([notices.as_str(), out.trim_end()]
@@ -97,10 +130,10 @@ pub fn run(psql: &Path, port: u16, script: &Script) -> Result<String, String> {
     }
 }
 
-fn read(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+fn read(mut pipe: impl Read + Send + 'static, limit: usize) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
         let mut kept = Vec::new();
-        let _ = pipe.by_ref().take(MAX_OUTPUT as u64).read_to_end(&mut kept);
+        let _ = pipe.by_ref().take(limit as u64).read_to_end(&mut kept);
         // O resto sai do cano e se perde, para o psql conseguir terminar.
         let more = std::io::copy(&mut pipe, &mut std::io::sink()).unwrap_or(0);
         let mut text = String::from_utf8_lossy(&kept).into_owned();
@@ -208,8 +241,19 @@ mod tests {
             sql,
             user,
             password: "",
+            database: "",
+            rows: false,
         };
         let nowhere = Path::new("/nao/existe/psql");
+        for name in ["host=ladrao", "postgresql://x", "-c", "a;b"] {
+            let other = Script {
+                database: name,
+                ..script("select 1", "suporte")
+            };
+            assert!(run(nowhere, 1, &other)
+                .unwrap_err()
+                .contains("Nome de banco"));
+        }
         assert!(run(nowhere, 1, &script("\\! dir", "suporte"))
             .unwrap_err()
             .contains("barra"));
@@ -274,9 +318,31 @@ mod tests {
                     sql,
                     user: "suporte",
                     password,
+                    database: "",
+                    rows: false,
                 },
             )
         };
+        let table = |sql: &str| {
+            let script = Script {
+                sql,
+                user: "suporte",
+                password: "x",
+                database: "posto",
+                rows: true,
+            };
+            run(Path::new(&psql), port, &script)
+                .unwrap()
+                .trim_end()
+                .to_owned()
+        };
+        assert_eq!(
+            table("SELECT 1 AS a, NULL AS b, 'x\ny' AS c UNION ALL SELECT 2, '', 'ç'"),
+            "a\u{1f}b\u{1f}c\u{1e}1\u{1f}\u{1c}\u{1f}x\ny\u{1e}2\u{1f}\u{1f}ç"
+        );
+        assert_eq!(table("CREATE TABLE t2(id int)"), "CREATE TABLE");
+        assert_eq!(table("INSERT INTO t2 VALUES (1),(2)"), "INSERT 0 2");
+        assert_eq!(table("UPDATE t2 SET id = 3"), "UPDATE 2");
         assert!(go("SELECT 41 + 1 AS conta, NULL AS nada;", "x")
             .unwrap()
             .contains("(vazio)"));
