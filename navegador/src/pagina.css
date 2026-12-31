@@ -217,7 +217,7 @@ body.full #sheet-of-panels { place-items: start center; padding-top: 56px; }
 .choices label:has(:checked) { border-color: var(--p-here); background: var(--p-here-soft); }
 .choices label:has(:focus-visible) { outline: 2px solid var(--p-here); }
 .choices input { width: 20px; height: 20px; margin: 0; accent-color: var(--p-here); outline: none; }
-.monitors { position: relative; width: 100%; margin: 0 auto; }
+.monitors { margin-bottom: 12px; position: relative; width: 100%; margin: 0 auto; }
 .monitors button { position: absolute; min-height: 0; padding: 0; border: 2px solid var(--p-surface); background: var(--p-sunken); font-size: 1.25rem; font-weight: 700; }
 .monitors button[aria-pressed='true'] { background: var(--there); color: var(--on-there); }
 .chat { display: grid; gap: 6px; max-height: 40vh; margin: 0 0 12px; padding: 0; overflow-y: auto; list-style: none; }

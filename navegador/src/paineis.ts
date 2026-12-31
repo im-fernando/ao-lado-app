@@ -84,7 +84,8 @@ type Box = { x: number; y: number; width: number; height: number };
 /** Os monitores de lá, na posição em que estão na mesa. */
 export function monitorMap(
   monitors: Box[],
-  current: number,
+  /** Sem nenhum: todos juntos. */
+  current: number | undefined,
   onTap: (index: number) => void,
 ): HTMLElement {
   const map = make('div', 'monitors');
@@ -99,7 +100,7 @@ export function monitorMap(
     button.type = 'button';
     button.textContent = String(i + 1);
     button.ariaLabel = `Monitor ${i + 1}`;
-    button.ariaPressed = String(i === current);
+    button.ariaPressed = String(current === undefined || i === current);
     Object.assign(button.style, {
       left: `${((m.x - left) / width) * 100}%`,
       top: `${((m.y - top) / height) * 100}%`,

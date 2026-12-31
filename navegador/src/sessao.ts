@@ -3,6 +3,7 @@ import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { connect, type Link, type Server, VERSION } from './conexao';
 import {
   type BackNotification,
+  CaptureDisplaysSchema,
   ChatMessageSchema,
   type Clipboard,
   ClipboardFormat,
@@ -23,7 +24,7 @@ import {
 import { MARKS_CHANNEL, MARKS_SUPPORT } from './marcas';
 import { hidingWays } from './privacidade';
 import { copiedText } from './texto';
-import { Screen } from './video';
+import { type Area, around, Screen } from './video';
 
 export type Entry = { engineId: string; ticket: string; person: string };
 export type End = { reason: string; /** Caiu sozinho: vale tentar de novo sem perguntar. */ dropped: boolean };
@@ -50,6 +51,8 @@ export class Session {
   private watchdog = 0;
   displays: DisplayInfo[] = [];
   current = 0;
+  /** Todos os monitores na mesma imagem. */
+  together = false;
   platform = '';
   /** O app de lá sabe mostrar marcas. */
   showsMarks = false;
@@ -114,10 +117,12 @@ export class Session {
         // Ligaram, tiraram ou mudaram um monitor.
         if (union.value.displays.length === 0) return;
         this.displays = union.value.displays;
-        if (this.current >= this.displays.length) this.watch(0);
+        if (this.together) this.watchAll();
+        else if (this.current >= this.displays.length) this.watch(0);
         return this.events.onDisplays();
       case 'videoFrame':
-        if (union.value.display === this.current) this.screen.show(union.value);
+        // Ao trocar, ainda chega um resto do monitor de antes.
+        if (this.together || union.value.display === this.current) this.screen.show(union.value);
         return;
       case 'cursorData':
         return this.events.onCursor(union.value);
@@ -150,7 +155,12 @@ export class Session {
     if (union.case === 'switchDisplay') {
       const { display, x, y, width, height } = union.value;
       const known = this.displays[display];
-      if (known && width > 0) Object.assign(known, { x, y, width, height });
+      if (known && width > 0) {
+        const { x: left, y: top, width: wide, height: high } = known;
+        Object.assign(known, { x, y, width, height });
+        const moved = left !== x || top !== y || wide !== width || high !== height;
+        if (this.together && moved) this.watchAll();
+      }
       this.events.onDisplays();
     }
   }
@@ -186,13 +196,30 @@ export class Session {
     this.link?.send({ case: 'misc', value: { union } });
   }
 
-  get display(): DisplayInfo | undefined {
-    return this.displays[this.current];
+  /** A parte da mesa de lá que está na tela daqui: um monitor, ou a volta de todos. */
+  get display(): Area | undefined {
+    return this.together ? around(this.displays) : this.displays[this.current];
+  }
+
+  /** Todos juntos, cada um no lugar que tem na mesa. Com um só, não há o que juntar. */
+  watchAll() {
+    if (this.displays.length < 2) return this.watch(0);
+    this.together = true;
+    this.screen.arrange(this.displays);
+    this.misc({
+      case: 'captureDisplays',
+      value: create(CaptureDisplaysSchema, { set: this.displays.map((_, i) => i) }),
+    });
+    // O que já vinha não recomeça sozinho, e tela parada não manda quadro novo.
+    this.refresh();
+    this.events.onDisplays();
   }
 
   watch(display: number) {
     this.current = display;
-    this.screen.restart();
+    const wasTogether = this.together;
+    this.together = false;
+    this.screen.arrange();
     this.link?.send({
       case: 'misc',
       value: { union: { case: 'switchDisplay', value: { display } } },
@@ -201,6 +228,8 @@ export class Session {
       case: 'misc',
       value: { union: { case: 'captureDisplays', value: { set: [display] } } },
     });
+    // Este já vinha junto com os outros: sem pedir, só viria o que mudasse.
+    if (wasTogether) this.refresh();
     this.events.onDisplays();
   }
 

@@ -80,6 +80,7 @@ const chosen = {
   clipboard: true,
   viewOnly: false,
   lockOnExit: false,
+  together: false,
 };
 
 const privacy = new Privacy({
@@ -340,11 +341,28 @@ const displays = (s: Session) =>
         ? 'Mostre a tela de lá para trocar de monitor'
         : 'Na mesma posição em que estão na mesa',
     ),
-    monitorMap(s.displays, s.current, (i) => {
+    monitorMap(s.displays, s.together ? undefined : s.current, (i) => {
       if (privacy.locksDisplay) return;
+      chosen.together = false;
       s.watch(i);
       bar.close();
     }),
+    privacy.locksDisplay
+      ? undefined
+      : choices(
+          'monitores',
+          s.together,
+          [
+            [false, 'Um de cada vez'],
+            [true, 'Todos juntos', 'Lado a lado, como estão na mesa'],
+          ],
+          (together) => {
+            chosen.together = together;
+            if (together) s.watchAll();
+            else s.watch(s.current);
+            bar.close();
+          },
+        ),
   );
 
 const size = (s: Session) =>
@@ -407,6 +425,9 @@ const more = (s: Session) =>
     }),
   );
 
+/** Todos juntos não é monitor nenhum: o jeito que só serve no 1 avisa. */
+const onScreen = (s: Session) => (s.together ? -1 : s.current);
+
 /** O primeiro jeito serve; os outros aparecem para quando ele não funciona naquele computador. */
 function hiding(s: Session): HTMLElement[] {
   const rows: HTMLElement[] = [];
@@ -430,7 +451,7 @@ function hiding(s: Session): HTMLElement[] {
       'Esconder a tela de lá',
       'eyeOff',
       privacy.hidden,
-      (on) => (on ? privacy.hide(first, s.current) : privacy.show()),
+      (on) => (on ? privacy.hide(first, onScreen(s)) : privacy.show()),
       privacy.isWaiting ? 'Um instante…' : 'Quem está lá não vê o que você faz',
       privacy.isWaiting || (off && !privacy.hidden),
     ),
@@ -441,7 +462,7 @@ function hiding(s: Session): HTMLElement[] {
       actionRow(
         `Esconder de outro jeito${others.length > 1 ? ` (${i + 1})` : ''}`,
         'eyeOff',
-        off ? undefined : () => privacy.hide(way, s.current),
+        off ? undefined : () => privacy.hide(way, onScreen(s)),
         'Se o de cima não funcionar neste computador',
       ),
     );
@@ -493,6 +514,7 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
         });
       }
       if (chosen.lockOnExit) opened.locksOnExit = true;
+      if (chosen.together) opened.watchAll();
       cover();
       canvas.focus();
       // As permissões chegam logo depois da entrada, uma por mensagem.
