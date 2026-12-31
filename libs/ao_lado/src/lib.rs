@@ -10,4 +10,5 @@ pub mod marks;
 pub mod protocol;
 pub mod station;
 pub mod ticket;
+pub mod update;
 pub mod worker;

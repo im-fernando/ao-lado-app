@@ -18,6 +18,8 @@ mod ao_lado;
 mod ao_lado_machine;
 #[cfg(windows)]
 mod ao_lado_station;
+#[cfg(windows)]
+mod ao_lado_update;
 mod client;
 mod lan;
 #[cfg(not(any(target_os = "ios")))]

@@ -7,6 +7,7 @@ use crate::{
     device::{self, Enrollment, Registration},
     protocol::{device_request, Transport},
     station::{Orders, Report, Station, Watcher},
+    update::{Installer, Offer, Updates},
 };
 use ring::digest;
 use serde::{Deserialize, Serialize};
@@ -201,6 +202,11 @@ struct Sync<'a> {
     usage: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     station: Option<Report>,
+    /// O número desta versão. Quem não manda não sabe se atualizar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<u64>,
+    #[serde(rename = "updateError", skip_serializing_if = "Option::is_none")]
+    update_error: Option<&'a str>,
     results: &'a [Outcome],
 }
 
@@ -210,6 +216,8 @@ struct Answer {
     commands: Vec<Command>,
     #[serde(default)]
     station: Option<Orders>,
+    #[serde(default)]
+    update: Option<Offer>,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +246,7 @@ pub struct Maintenance<M> {
     results: Vec<Outcome>,
     computer_id: String,
     watcher: Option<Watcher<Box<dyn Station>>>,
+    updates: Option<Updates>,
 }
 
 impl<M: Machine> Maintenance<M> {
@@ -251,12 +260,19 @@ impl<M: Machine> Maintenance<M> {
             results: vec![],
             computer_id: String::new(),
             watcher: None,
+            updates: None,
         }
     }
 
     /// Posto com webPosto: o vigia dá uma volta junto com cada conversa com a API.
     pub fn watching(mut self, station: Box<dyn Station>) -> Self {
         self.watcher = Some(Watcher::new(station));
+        self
+    }
+
+    /// Programa que sabe se trocar por uma versão mais nova.
+    pub fn updating(mut self, installer: Box<dyn Installer>) -> Self {
+        self.updates = Some(Updates::new(installer));
         self
     }
 
@@ -298,6 +314,8 @@ impl<M: Machine> Maintenance<M> {
             details: due.then(|| self.machine.details()),
             usage: self.watched.then(|| self.machine.usage()),
             station: self.watcher.as_mut().and_then(|w| w.look(now)),
+            build: self.updates.as_ref().and_then(Updates::build),
+            update_error: self.updates.as_ref().and_then(Updates::error),
             results: &self.results,
         };
         let answer = self.ask(transport, registration, &body)?;
@@ -353,6 +371,11 @@ impl<M: Machine> Maintenance<M> {
             if self.ask(transport, registration, &body).is_some() {
                 self.results.clear();
             }
+        }
+        // Por último: dando certo, este processo é encerrado.
+        if let Some((updates, offer)) = self.updates.as_mut().zip(answer.update) {
+            let device = format!("Device {}", registration.device_token);
+            updates.offered(&registration.api, &device, &offer, now);
         }
         Some(self.watched)
     }

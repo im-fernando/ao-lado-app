@@ -165,7 +165,9 @@ fn maintain() {
         #[cfg(windows)]
         {
             let station = Box::new(crate::ao_lado_station::WebPosto::new());
-            maintenance = maintenance.watching(station);
+            maintenance = maintenance
+                .watching(station)
+                .updating(Box::new(crate::ao_lado_update::WindowsInstaller));
         }
         loop {
             maintenance.tick(&http, std::time::Instant::now());
