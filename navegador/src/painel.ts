@@ -44,6 +44,10 @@ export class FilePanel {
     /** Outro passe, para esta conexão. */
     private readonly ask: () => void,
     private readonly onClose?: () => void,
+    /** Mudou o que se diz com o painel fechado. */
+    private readonly onProgress?: () => void,
+    /** Terminou com o painel fechado. */
+    private readonly onNews?: (text: string) => void,
   ) {
     this.up = action('Voltar uma pasta', 'up', () => {
       const folder = this.folders?.folder;
@@ -114,6 +118,7 @@ export class FilePanel {
       },
       onEnd: (reason) => {
         if (this.folders !== opened) return;
+        this.keep();
         this.folders = undefined;
         this.list.replaceChildren();
         this.say(reason, () => {
@@ -122,12 +127,16 @@ export class FilePanel {
         });
       },
     });
-    this.past = this.folders?.transfers.list ?? this.past;
+    this.keep();
     this.folders = opened;
     void opened.open(server, entry);
   }
   /** O que já tinha ido ou vindo antes de a conexão cair continua na lista. */
   private past: Transfer[] = [];
+  private keep() {
+    const now = this.folders?.transfers.list ?? [];
+    this.past = [...now, ...this.past.filter((t) => !now.includes(t))];
+  }
 
   refused(message: string) {
     this.say(message, () => {
@@ -139,15 +148,23 @@ export class FilePanel {
   close() {
     // Com algo indo ou vindo, só esconde: abrir de novo mostra em que pé está.
     if (this.busy) this.root.hidden = true;
-    else this.end();
+    else {
+      // A conexão fecha, mas o que já foi e veio continua na lista até a pessoa tirar.
+      this.folders?.close();
+      this.keep();
+      this.folders = undefined;
+      this.list.replaceChildren();
+      this.root.hidden = true;
+    }
     this.onClose?.();
   }
 
-  /** O acesso acabou, ou a pessoa fechou o painel. */
+  /** O acesso acabou. */
   end() {
     this.folders?.close();
     this.folders = undefined;
     this.past = [];
+    this.progress = '';
     this.waiting = undefined;
     this.root.hidden = true;
     this.list.replaceChildren();
@@ -283,9 +300,24 @@ export class FilePanel {
     const finished = now.some((t) => t.state === 'done' && t.direction === 'send' && !this.seen.has(t));
     for (const t of now) if (t.state === 'done') this.seen.add(t);
     if (finished) folders?.reload();
+    this.tell(now);
     this.transfers.replaceChildren(
-      ...[...now, ...this.past].map((transfer) => this.transferRow(transfer)),
+      ...[...now, ...this.past.filter((t) => !now.includes(t))].map((transfer) => this.transferRow(transfer)),
     );
+  }
+  /** O botão da barra mostra isto: fechar o painel não esconde em que pé está. */
+  progress = '';
+  private readonly told = new WeakSet<Transfer>();
+  private tell(now: Transfer[]) {
+    const progress = summary(now);
+    const changed = progress !== this.progress;
+    this.progress = progress;
+    if (changed) this.onProgress?.();
+    for (const t of now) {
+      if ((t.state !== 'done' && t.state !== 'failed') || this.told.has(t)) continue;
+      this.told.add(t);
+      if (!this.isOpen) this.onNews?.(describe(t));
+    }
   }
   /** As que já fizeram a pasta ser lida de novo. */
   private readonly seen = new WeakSet<Transfer>();
@@ -332,6 +364,17 @@ export class FilePanel {
     );
     return row;
   }
+}
+
+/** Vazio quando não há nada indo nem vindo. */
+export function summary(list: Transfer[]): string {
+  if (list.some((t) => t.state === 'asking')) return 'esperando você';
+  const going = list.filter((t) => t.state === 'moving' || t.state === 'waiting');
+  const total = going.reduce((sum, t) => sum + t.total, 0);
+  if (going.length === 0) return '';
+  const moved = going.reduce((sum, t) => sum + t.moved, 0);
+  // Cem por cento é só quando o lado de lá diz que terminou, e aí some daqui.
+  return `${total > 0 ? Math.min(99, Math.floor((moved / total) * 100)) : 0}%`;
 }
 
 export function describe(t: Transfer): string {

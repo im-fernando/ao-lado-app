@@ -126,6 +126,8 @@ const files = new FilePanel(
         paint();
         canvas.focus();
       },
+  () => paint(),
+  (text) => warn(text),
 );
 const bar = new Bar(
   { bar: find('bar'), tab: find('tab'), sheet: find('sheet-of-panels') },
@@ -240,7 +242,7 @@ function actions(): Action[] {
   if (send || take) {
     list.push({
       id: 'files',
-      label: 'Arquivos',
+      label: files.progress ? `Arquivos: ${files.progress}` : 'Arquivos',
       icon: 'folder',
       active: files.isOpen,
       onTap: () => {

@@ -271,6 +271,13 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
     }
 }
 
+/// "ao-lado-install (1).exe" e "ao-lado-install-novo.exe" também instalam: baixar de novo ou trocar o
+/// nome não pode fazer o programa só abrir, sem instalar.
+fn is_installer(exe: &str) -> bool {
+    let name = exe.rsplit(['/', '\\']).next().unwrap_or(exe);
+    name.to_lowercase().contains("install")
+}
+
 fn main() -> Result<(), String> {
     let mut args = Vec::new();
     let mut arg_exe = Default::default();
@@ -283,7 +290,7 @@ fn main() -> Result<(), String> {
         }
         i += 1;
     }
-    let click_setup = args.is_empty() && arg_exe.to_lowercase().ends_with("install.exe");
+    let click_setup = args.is_empty() && is_installer(&arg_exe);
     #[cfg(windows)]
     let quick_support = args.is_empty() && win::is_quick_support_exe(&arg_exe);
     #[cfg(not(windows))]
@@ -400,5 +407,22 @@ mod meta_tests {
         assert_eq!(resolve_within(base, "C:\\Windows\\System32\\x.dll"), None);
         assert_eq!(resolve_within(base, "."), None);
         assert_eq!(resolve_within(base, ""), None);
+    }
+}
+
+#[cfg(test)]
+mod installer_name {
+    use super::is_installer;
+
+    #[test]
+    fn renamed_installer_still_installs() {
+        for name in [
+            r"C:\Users\x\ao-lado-install.exe",
+            "ao-lado-install (1).exe",
+            "Ao-Lado-INSTALL-novo.exe",
+        ] {
+            assert!(is_installer(name), "{name}");
+        }
+        assert!(!is_installer(r"C:\install\aolado.exe"));
     }
 }
