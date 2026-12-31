@@ -219,6 +219,9 @@ pub struct Report {
     /// As linhas novas, só enquanto alguém acompanha.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<String>,
+    /// Onde as maquininhas encontram o Pay deste computador.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pay_port: Option<u16>,
 }
 
 /// O que a API manda de volta.
@@ -345,12 +348,14 @@ impl<S: Station> Watcher<S> {
         drop_code(&mut lines);
         // As mais novas: quem abre quer o que está acontecendo.
         lines.drain(..lines.len().saturating_sub(MAX_LIVE));
+        let pay = parts.iter().any(|p| p.key == "pay");
         Some(Report {
             catalog_version: self.catalog.version,
             parts,
             findings: self.findings.clone(),
             actions: self.actions.clone(),
             lines,
+            pay_port: pay.then(|| pay_port(&root)).flatten(),
         })
     }
 
@@ -754,6 +759,29 @@ fn text(bytes: &[u8]) -> String {
     }
 }
 
+const PAY_CONFIG: &str = r"Conf\webPostoPayServer.properties";
+const PAY_PORT: u16 = 8080;
+
+/// Só a porta sai deste arquivo: ele também guarda a senha do banco.
+fn pay_port(root: &Path) -> Option<u16> {
+    let config = std::fs::read(join(root, PAY_CONFIG)).ok()?;
+    Some(server_port(&String::from_utf8_lossy(&config)))
+}
+
+/// `server.port=8080`, com `=`, `:` ou espaço no meio. Vale a última; sem nenhuma, a de fábrica.
+fn server_port(config: &str) -> u16 {
+    config
+        .lines()
+        .filter_map(|line| {
+            let value = line.trim().strip_prefix("server.port")?;
+            let value =
+                value.trim_start_matches(|c: char| c.is_whitespace() || c == '=' || c == ':');
+            value.trim().parse().ok().filter(|port| *port != 0)
+        })
+        .next_back()
+        .unwrap_or(PAY_PORT)
+}
+
 fn join(root: &Path, name: &str) -> PathBuf {
     name.split('\\')
         .fold(root.to_owned(), |path, piece| path.join(piece))
@@ -1144,6 +1172,26 @@ mod tests {
         }
         w.station.root = PathBuf::from("/nao/existe");
         assert!(w.look(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn a_porta_do_pay_sai_da_configuracao_e_mais_nada() {
+        assert_eq!(server_port("#server.port=1\r\nserver.port=8090\r\n"), 8090);
+        assert_eq!(server_port("server.port : 9000"), 9000);
+        assert_eq!(server_port("server.port.x=1\nserver.port=abc\n"), 8080);
+        assert_eq!(server_port(""), 8080);
+
+        let mut w = watcher("porta");
+        assert_eq!(w.look(Instant::now()).unwrap().pay_port, None);
+        w.station.states.insert("pay", State::Running);
+        // O serviço existe e a configuração não abriu: não inventa.
+        assert_eq!(w.look(Instant::now()).unwrap().pay_port, None);
+        let file = join(&w.station.root, PAY_CONFIG);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "senha=segredo\nserver.port=8090\n").unwrap();
+        let report = serde_json::to_string(&w.look(Instant::now()).unwrap()).unwrap();
+        assert!(report.contains(r#""payPort":8090"#));
+        assert!(!report.contains("segredo"));
     }
 
     #[test]
