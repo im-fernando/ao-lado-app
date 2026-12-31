@@ -1,5 +1,6 @@
 // O encaixe da janela de quem recebe no RustDesk.
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -28,6 +29,64 @@ final Future<CompanyBrand?> _brand = () async {
     return null;
   }
 }();
+
+/// A faixa da marca no lugar da barra de título, quando há um atendimento só.
+///
+/// Fica por fora de `child`, que o RustDesk tranca quando quem mexe no mouse é quem entrou: lá dentro,
+/// quem ajuda não conseguia nem tirar a janela da frente.
+class GuestWindow extends StatefulWidget {
+  const GuestWindow({super.key, required this.child});
+  final Widget child;
+
+  @override
+  State<GuestWindow> createState() => _GuestWindowState();
+}
+
+class _GuestWindowState extends State<GuestWindow> {
+  CompanyBrand? _company;
+
+  @override
+  void initState() {
+    super.initState();
+    _brand.then((brand) {
+      if (mounted && brand != null) setState(() => _company = brand);
+    });
+  }
+
+  /// O X de quem está sentado aqui encerra o acesso. O de quem entrou só tira a janela da frente:
+  /// quem ajuda não quer cair no meio.
+  Future<void> _shut(int id) async {
+    final clicked = DateTime.now().millisecondsSinceEpoch;
+    await bind.cmCheckClickTime(connId: id);
+    Timer(const Duration(milliseconds: 120), () async {
+      final fromHere = clicked - await bind.cmGetClickTime() > 120;
+      if (fromHere) {
+        closeByOperator();
+      } else {
+        await windowManager.minimize();
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      Consumer<ServerModel>(builder: (context, model, _) {
+        final brand = _company;
+        final alone = _isAlone(brand, model);
+        return Column(children: [
+          if (brand != null && alone)
+            BrandBand(brand,
+                onDrag: windowManager.startDragging,
+                onMinimize: windowManager.minimize,
+                onClose: () => _shut(model.clients.first.id)),
+          // A mesma chave: a faixa que chega não recomeça a janela.
+          Expanded(key: const ValueKey('guest'), child: widget.child),
+        ]);
+      });
+}
+
+bool _isAlone(CompanyBrand? brand, ServerModel model) =>
+    brand != null && model.clients.length == 1;
 
 class GuestPage extends StatefulWidget {
   const GuestPage({super.key, required this.client});
@@ -224,13 +283,11 @@ class _GuestPageState extends State<GuestPage>
   Widget build(BuildContext context) {
     super.build(context);
     return Consumer<ServerModel>(builder: (context, model, _) {
-      final alone = _company != null && model.clients.length <= 1;
+      final alone = _isAlone(_company, model);
       _placeTabs(alone);
       return Obx(() => GuestCard(
             brand: _company,
-            onDrag: alone ? windowManager.startDragging : null,
-            onMinimize: alone ? windowManager.minimize : null,
-            onShut: alone ? closeByOperator : null,
+            hasBand: !alone,
             name: _client.name,
             code: _client.peerId,
             kind: _kind,

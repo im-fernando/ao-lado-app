@@ -228,7 +228,8 @@ class ConnectionManagerState extends State<ConnectionManager>
                   ],
                 );
               },
-              pageViewBuilder: (pageView) => LayoutBuilder(
+              pageViewBuilder: (pageView) => GuestWindow(
+                  child: LayoutBuilder(
                 builder: (context, constrains) {
                   var borderWidth = 0.0;
                   if (constrains.maxWidth >
@@ -277,7 +278,7 @@ class ConnectionManagerState extends State<ConnectionManager>
                     child: row,
                   );
                 },
-              ),
+              )),
             ),
           );
   }

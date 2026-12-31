@@ -50,9 +50,7 @@ class GuestCard extends StatefulWidget {
     this.actions = const [],
     this.waitsPassword = false,
     this.brand,
-    this.onDrag,
-    this.onMinimize,
-    this.onShut,
+    this.hasBand = true,
     required this.onAccept,
     required this.onRefuse,
     required this.onRemove,
@@ -70,8 +68,8 @@ class GuestCard extends StatefulWidget {
   /// Sem marca cadastrada, a janela é a do Ao Lado.
   final CompanyBrand? brand;
 
-  /// Só quando a faixa da marca faz as vezes da barra de título.
-  final VoidCallback? onDrag, onMinimize, onShut;
+  /// Falso quando a janela já tem a faixa da marca como barra de título.
+  final bool hasBand;
   final VoidCallback onAccept, onRefuse, onRemove, onClose;
 
   @override
@@ -135,11 +133,7 @@ class _GuestCardState extends State<GuestCard> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (brand != null)
-            BrandBand(brand,
-                onDrag: widget.onDrag,
-                onMinimize: widget.onMinimize,
-                onClose: widget.onShut),
+          if (brand != null && widget.hasBand) BrandBand(brand),
           Expanded(
             child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),

@@ -20,14 +20,14 @@ GuestCard guest(GuestStage stage,
         {bool waitsPassword = false,
         List<String>? log,
         CompanyBrand? brand,
-        VoidCallback? onShut,
+        bool hasBand = true,
         String code = '309371631',
         String name = 'Marina Duarte'}) =>
     GuestCard(
       name: name,
       code: code,
       brand: brand,
-      onShut: onShut,
+      hasBand: hasBand,
       kind: GuestKind.screen,
       stage: stage,
       waitsPassword: waitsPassword,
@@ -158,17 +158,37 @@ void main() {
       size(t, 360, 600);
       final brand = CompanyBrand.fromJson(
           {'version': 'v', 'name': 'JS System', 'color': '#0024a8'})!;
-      var closed = 0;
-      await t.pumpWidget(app(guest(GuestStage.inside,
-          brand: brand, code: 'navegador', onShut: () => closed++)));
+      await t.pumpWidget(
+          app(guest(GuestStage.inside, brand: brand, code: 'navegador')));
       expect(find.text('JS System'), findsOneWidget);
       expect(find.text('Da JS System, pelo navegador'), findsOneWidget);
-      await t.tap(find.byTooltip('Fechar'));
-      expect(closed, 1);
+      // Com a faixa na janela, a ficha não repete.
+      await t.pumpWidget(app(guest(GuestStage.inside,
+          brand: brand, code: 'navegador', hasBand: false)));
+      expect(find.byType(BrandBand), findsNothing);
+      expect(find.text('Da JS System, pelo navegador'), findsOneWidget);
       // Sem marca cadastrada, nada de "navegador" como se fosse código.
       await t.pumpWidget(app(guest(GuestStage.inside, code: 'navegador')));
       expect(find.text('Pelo navegador'), findsOneWidget);
       expect(find.byType(BrandBand), findsNothing);
+    });
+
+    testWidgets('a faixa responde mesmo com a ficha trancada', (t) async {
+      size(t, 360, 600);
+      final brand =
+          CompanyBrand.fromJson({'name': 'JS System', 'color': '#0024a8'})!;
+      final done = <String>[];
+      await t.pumpWidget(app(Column(children: [
+        BrandBand(brand,
+            onMinimize: () => done.add('minimizou'),
+            onClose: () => done.add('fechou')),
+        Expanded(
+            child: AbsorbPointer(
+                child: guest(GuestStage.inside, brand: brand, hasBand: false))),
+      ])));
+      await t.tap(find.byTooltip('Minimizar'));
+      await t.tap(find.byTooltip('Fechar'));
+      expect(done, ['minimizou', 'fechou']);
     });
 
     test('marca estragada é o mesmo que não ter, e a cor sempre se lê', () {
