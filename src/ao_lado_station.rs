@@ -89,6 +89,21 @@ impl WebPosto {
             .any(|p| p.name().eq_ignore_ascii_case(program))
     }
 
+    /// O processo aberto a partir deste arquivo. Sem saber a pasta, vale o nome.
+    fn running(&self, path: &Path) -> Option<Pid> {
+        let same = |a: &Path, b: &Path| {
+            a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy())
+        };
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        self.system
+            .processes()
+            .iter()
+            .filter(|(_, p)| p.name().eq_ignore_ascii_case(&name))
+            .find(|(_, p)| p.exe().as_os_str().is_empty() || same(p.exe(), path))
+            .map(|(pid, _)| *pid)
+    }
+
     fn look(&mut self) {
         // Só os nomes: medir cada processo pesa em computador fraco.
         self.system
@@ -131,6 +146,16 @@ fn program(command: &str) -> Option<String> {
     let command = command.to_lowercase().replace('/', "\\");
     let end = command.find(".exe")? + ".exe".len();
     command[..end].rsplit(['\\', '"']).next().map(str::to_owned)
+}
+
+/// O arquivo do programa de um serviço.
+fn service_program(name: &str) -> Option<PathBuf> {
+    let command: String = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(format!("{SERVICES}\\{name}"))
+        .and_then(|key| key.get_value("ImagePath"))
+        .ok()?;
+    let end = command.to_lowercase().find(".exe")? + ".exe".len();
+    Some(PathBuf::from(command.get(..end)?.trim_start_matches('"')))
 }
 
 /// `"C:\PG\bin\pg_ctl.exe" runservice -N "x" -D "C:\PG\data" -w`: o psql ao lado, e a pasta de dados.
@@ -229,6 +254,12 @@ impl Station for WebPosto {
 
     fn kill(&mut self, part: &Part) -> Result<(), String> {
         let name = self.name(part).ok_or("O serviço não está instalado.")?;
+        // Antes de pedir: a biblioteca só diz o processo de quem está rodando. Preso em "parando", ele
+        // vinha vazio, e nada era encerrado.
+        let mut main = status(&name)
+            .and_then(|s| s.process_id)
+            .filter(|pid| *pid != 0)
+            .map(Pid::from_u32);
         // Pede por bem: o Pay só fecha o Java, e solta a porta dele, quando para direito.
         if state(&name) == State::Running {
             let _ = open(&name, ServiceAccess::STOP).and_then(|s| s.stop());
@@ -236,29 +267,42 @@ impl Station for WebPosto {
                 return Ok(());
             }
         }
-        let main = status(&name)
-            .and_then(|s| s.process_id)
-            .filter(|pid| *pid != 0)
-            .map(Pid::from_u32);
+        self.look();
+        if main.is_none() {
+            main = service_program(&name).and_then(|path| self.running(&path));
+        }
+        let mut targets = vec![];
         if let Some(main) = main {
-            self.look();
             let children = self
                 .system
                 .processes()
                 .iter()
                 .filter(|(_, p)| p.parent() == Some(main))
                 .map(|(pid, _)| *pid);
-            let targets: Vec<_> = std::iter::once(main).chain(children).collect();
-            for pid in targets {
-                if let Some(process) = self.system.process(pid) {
-                    process.kill();
-                }
+            targets.push(main);
+            targets.extend(children);
+        }
+        for pid in &targets {
+            if let Some(process) = self.system.process(*pid) {
+                process.kill();
             }
         }
         match wait(&name, Duration::from_secs(15), |s| s == State::Stopped) {
-            State::Stopped | State::Running => Ok(()),
-            _ => Err("O Windows não deixou encerrar o processo.".to_owned()),
+            // Rodando: a recuperação do próprio Windows já ligou de novo.
+            State::Stopped | State::Running => return Ok(()),
+            _ => {}
         }
+        self.look();
+        Err(if targets.is_empty() {
+            "O serviço está preso, e não achei o processo dele.".to_owned()
+        } else if targets
+            .iter()
+            .any(|pid| self.system.process(*pid).is_some())
+        {
+            "O processo está preso dentro do Windows. Só reiniciando o computador.".to_owned()
+        } else {
+            "O processo foi encerrado, mas o Windows ainda mostra o serviço parando.".to_owned()
+        })
     }
 
     fn updating(&mut self) -> bool {
