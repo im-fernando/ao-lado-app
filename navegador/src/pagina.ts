@@ -3,7 +3,8 @@ import { Drawing, savePicture } from './desenho';
 import { control } from './entrada';
 import { ControlKey, ImageQuality, PermissionInfo_Permission } from './gerado/message_pb';
 import { icon } from './icones';
-import { reasonInPortuguese } from './motivo';
+import { Waiting } from './espera';
+import { isAway, reasonInPortuguese } from './motivo';
 import {
   actionRow,
   type ChatLine,
@@ -134,12 +135,33 @@ const bar = new Bar(
   },
 );
 
+const waiting = new Waiting({
+  onTry: () => askFor('screen'),
+  onTick: (seconds) => {
+    const time = seconds < 60 ? `${seconds} s` : elapsed(seconds * 1_000);
+    find('waiting').textContent =
+      `Tentando entrar há ${time}. Você entra sozinho quando ele voltar: pode deixar esta aba aberta.`;
+    if (seconds === 0) document.title = `Esperando ${computer} · Ao Lado`;
+    tellTitle(`Esperando ${computer}`);
+  },
+  onGiveUp: () => {
+    tellTitle(computer);
+    cover('Parei de tentar depois de 15 minutos. O computador deve estar desligado.', true);
+  },
+});
+/** Quem foi fazer outra coisa vê pelo nome da aba que a tela abriu. */
+const tellTitle = (title: string) =>
+  window.parent.postMessage({ type: 'title', title }, location.origin);
+
 function cover(text?: string, choicesShown = false) {
   find('cover').hidden = text === undefined;
   find('frame').hidden = text !== undefined;
   find('state').textContent = text ?? '';
+  find('waiting').hidden = !waiting.on;
+  find('again').textContent = waiting.on ? 'Tentar agora' : 'Entrar de novo';
+  const appeared = choicesShown && find('choices').hidden;
   find('choices').hidden = !choicesShown;
-  if (choicesShown) find('again').focus();
+  if (appeared) find('again').focus();
   paint();
 }
 
@@ -451,6 +473,10 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
   leaveSession();
   const opened = new Session(canvas, {
     onReady: () => {
+      if (waiting.on) {
+        waiting.stop();
+        tellTitle(`Abriu: ${computer}`);
+      }
       retries = 0;
       since ||= Date.now();
       opened.viewOnly = chosen.viewOnly;
@@ -517,6 +543,12 @@ function ended({ reason, dropped }: End) {
     setTimeout(() => askFor('screen'), wait);
     return;
   }
+  if (isAway(reason)) {
+    waiting.missed();
+    if (waiting.on) cover(`${computer} está reiniciando ou desligado`, true);
+    return;
+  }
+  waiting.stop();
   // Quem foi tirado de lá sai também dos arquivos.
   files.end();
   privacy.forget();
@@ -531,7 +563,10 @@ window.addEventListener('message', (event: MessageEvent<FromSite>) => {
   if (event.data.type === 'enter') enter(event.data);
   else if (event.data.type !== 'refused') return;
   else if (event.data.purpose === 'files') files.refused(event.data.message);
-  else cover(event.data.message, true);
+  else {
+    waiting.stop();
+    cover(event.data.message, true);
+  }
 });
 
 let warned = false;
@@ -543,12 +578,14 @@ function leave() {
     paint();
     return;
   }
+  waiting.stop();
   leaveSession();
   files.end();
   window.parent.postMessage({ type: 'leave' }, location.origin);
 }
 find('back').onclick = leave;
 find('again').onclick = () => {
+  if (waiting.on) return waiting.tryNow();
   retries = 0;
   cover('Entrando…');
   askFor('screen');

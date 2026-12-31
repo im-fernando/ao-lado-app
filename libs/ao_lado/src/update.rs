@@ -10,6 +10,7 @@ use ring::{
 };
 use serde::Deserialize;
 use std::{
+    fmt::Write as _,
     io::{Read, Write},
     path::Path,
     time::{Duration, Instant},
@@ -86,16 +87,17 @@ fn copy(offer: &Offer, from: &mut impl Read, to: &Path) -> Result<(), String> {
         file.write_all(&buffer[..read]).map_err(told)?;
     }
     file.sync_all().map_err(told)?;
-    let hash: String = hash
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if size != offer.size || hash != offer.sha256 {
+    if size != offer.size || hex(hash.finish().as_ref()) != offer.sha256 {
         return Err("A atualização chegou corrompida.".to_owned());
     }
     Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 /// O sistema por baixo.
@@ -176,7 +178,7 @@ mod tests {
         let mut offer = Offer {
             build,
             size: content.len() as u64,
-            sha256: hash.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
+            sha256: hex(hash.as_ref()),
             signature: String::new(),
         };
         offer.signature = STANDARD.encode(pair.sign(signed_text(&offer).as_bytes()).as_ref());
@@ -212,6 +214,18 @@ mod tests {
             assert!(check(&change, 11, &public).is_err(), "{change:?}");
         }
         assert_eq!(STANDARD.decode(PUBLIC_KEY).unwrap().len(), 32);
+    }
+
+    /// Feita pelo `scripts/publicar-versao.mjs`, com a chave de verdade: prova que os dois lados
+    /// montam o mesmo texto. É a versão 1, que nenhum programa aceita por ser velha.
+    #[test]
+    fn confere_o_que_o_publicador_assina() {
+        let (pair, _) = keys();
+        let published = Offer {
+            signature: "lLvgLNnGyrhatizRAqUv7cDcr2WA+takbPhbv4cZS06MOEI17fEnje2qT2IYDIaSYHjBq9QI7Z1yM3i75WEqDg==".into(),
+            ..offer(&pair, 1, b"programa")
+        };
+        assert_eq!(check(&published, 0, PUBLIC_KEY), Ok(()));
     }
 
     #[test]

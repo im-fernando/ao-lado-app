@@ -100,6 +100,7 @@ h1 svg { width: 18px; height: 18px; }
 #label svg { width: 16px; height: 16px; }
 #cover { display: grid; justify-items: center; gap: 16px; padding: 24px; text-align: center; }
 #cover p { max-width: 44ch; margin: 0; font-size: 1.125rem; }
+#cover #waiting { font-size: 0.9375rem; opacity: 0.8; }
 #cover #choices { display: flex; gap: 12px; }
 #cover #again { background: var(--there); color: var(--on-there); }
 

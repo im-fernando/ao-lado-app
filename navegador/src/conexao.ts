@@ -10,6 +10,7 @@ import {
   PunchHoleResponse_Failure,
   RendezvousMessageSchema,
 } from './gerado/rendezvous_pb';
+import { AWAY } from './motivo';
 
 export type Server = { rendezvous: string; relay: string; key: string };
 
@@ -25,7 +26,7 @@ const encode = (union: Rendezvous) =>
 
 const FAILURE: Record<number, string> = {
   [PunchHoleResponse_Failure.ID_NOT_EXIST]: 'Este computador não está conectado ao servidor.',
-  [PunchHoleResponse_Failure.OFFLINE]: 'O computador está desligado ou sem internet.',
+  [PunchHoleResponse_Failure.OFFLINE]: AWAY,
   [PunchHoleResponse_Failure.LICENSE_MISMATCH]: 'O servidor recusou a chave.',
 };
 
