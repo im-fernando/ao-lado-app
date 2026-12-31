@@ -1,6 +1,10 @@
 //! O Windows por baixo de `ao_lado::station`: os serviços do webPosto, como o sistema os vê.
 
-use ao_lado::station::{Part, Service, State, Station};
+use ao_lado::{
+    pay::{listening_pid, Antivirus, Firewall, Listener, Owner},
+    station::{Part, Service, State, Station},
+    system_command::output,
+};
 use hbb_common::sysinfo::{Pid, ProcessRefreshKind, System};
 use std::{
     collections::HashMap,
@@ -20,6 +24,20 @@ const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
 /// Serviço instalado agora aparece em até isto.
 const LIST_EVERY: Duration = Duration::from_secs(5 * 60);
 const ALREADY_RUNNING: i32 = 1056;
+const FIREWALL: &str = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy";
+/// A pasta do registro de cada tipo de rede, e o nome dele nas regras. A privada é a `Standard`.
+const NETWORKS: [(&str, &str); 3] = [
+    ("DomainProfile", "Domain"),
+    ("StandardProfile", "Private"),
+    ("PublicProfile", "Public"),
+];
+const RULE: &str = "name=Ao Lado: Pay do webPosto";
+/// Todas as faixas de rede de dentro: a maquininha pode estar em outra que não a do servidor.
+const INSIDE: &str = "remoteip=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+const SERVICES_FOLDER: &str = r"C:\Quality\Services";
+const LIMIT: Duration = Duration::from_secs(20);
+/// Só acontecimento dos últimos 30 dias na pasta do webPosto, e que outro antivírus existe.
+const ANTIVIRUS: &str = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';$d=Get-MpThreatDetection|?{$_.InitialDetectionTime -gt (Get-Date).AddDays(-30) -and ($_.Resources -join ' ') -match '\\Quality\\'}|sort InitialDetectionTime|select -Last 1;if($d){$r=($d.Resources|?{$_ -match '\\Quality\\'}|select -First 1);'removed='+($r -replace '^.*\\','')+'|'+$d.InitialDetectionTime.ToString('dd/MM')};$a=Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct|?{$_.displayName -notmatch 'Defender'}|select -First 1;if($a){'other='+$a.displayName}"#;
 /// `ServiceStartType::AutoStart`, no registro do Windows.
 const AUTOMATIC: u32 = 2;
 
@@ -44,7 +62,24 @@ impl WebPosto {
             self.names = installed().unwrap_or_default();
             self.listed_at = Some(Instant::now());
         }
-        part.programs.iter().find_map(|p| self.names.get(*p)).cloned()
+        part.programs
+            .iter()
+            .find_map(|p| self.names.get(*p))
+            .cloned()
+    }
+
+    /// O programa que atende pelo Pay: o Java que o serviço abriu.
+    fn pay_program(&mut self) -> Option<String> {
+        let name = self.name(ao_lado::station::part("pay")?)?;
+        let main = Pid::from_u32(status(&name)?.process_id.filter(|pid| *pid != 0)?);
+        self.system.refresh_processes();
+        let processes = self.system.processes();
+        let child = processes
+            .values()
+            .find(|p| p.parent() == Some(main) && p.name().to_lowercase().starts_with("java"));
+        let program = child.or_else(|| processes.get(&main))?.exe();
+        // Vazio quando o Windows não deixa ver o caminho.
+        Some(program.to_string_lossy().into_owned()).filter(|path| !path.is_empty())
     }
 
     fn is_open(&self, program: &str) -> bool {
@@ -61,9 +96,21 @@ impl WebPosto {
     }
 }
 
+fn powershell(script: &str) -> Option<String> {
+    let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+    output("powershell.exe", &args, LIMIT)
+}
+
+fn netsh(args: &[&str]) -> bool {
+    let all = [&["advfirewall", "firewall"], args].concat();
+    output("netsh.exe", &all, LIMIT).is_some()
+}
+
 /// O registro diz que programa cada serviço abre.
 fn installed() -> Option<HashMap<String, String>> {
-    let services = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(SERVICES).ok()?;
+    let services = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(SERVICES)
+        .ok()?;
     let mut names = HashMap::new();
     for name in services.enum_keys().flatten() {
         let Ok(service) = services.open_subkey(&name) else {
@@ -230,7 +277,149 @@ impl Station for WebPosto {
             .ok()?;
         let (psql, data) = postgres(&command)?;
         let config = data.and_then(|d| std::fs::read(d.join("postgresql.conf")).ok());
-        let port = config.map_or(5432, |c| ao_lado::database::port(&String::from_utf8_lossy(&c)));
+        let port = config.map_or(5432, |c| {
+            ao_lado::database::port(&String::from_utf8_lossy(&c))
+        });
         psql.is_file().then_some((psql, port))
+    }
+
+    fn listener(&mut self, port: u16) -> Option<Listener> {
+        let pid = listening_pid(&output("netstat.exe", &["-ano", "-p", "TCP"], LIMIT)?, port)?;
+        let service = ao_lado::station::part("pay")
+            .and_then(|part| self.name(part))
+            .and_then(|name| status(&name)?.process_id);
+        // Precisa da linha de comando, que o olhar rápido não traz.
+        self.system.refresh_processes();
+        let Some(process) = self.system.process(Pid::from_u32(pid)) else {
+            // O 4 é o próprio Windows, quase sempre pelo servidor de páginas dele.
+            let program = if pid == 4 {
+                "o próprio Windows (IIS)".to_owned()
+            } else {
+                format!("o processo {pid}")
+            };
+            return Some(Listener {
+                pid,
+                program,
+                owner: Owner::Other,
+            });
+        };
+        // O serviço abre o Java, às vezes por um intermediário.
+        let mut above = Some(Pid::from_u32(pid));
+        let mut ours = false;
+        for _ in 0..4 {
+            let Some(at) = above else { break };
+            ours |= service.is_some_and(|service| service != 0 && at.as_u32() == service);
+            above = self.system.process(at).and_then(|p| p.parent());
+        }
+        let java = process.name().to_lowercase().starts_with("java");
+        let command = process.cmd().join(" ").to_lowercase();
+        let owner = if ours {
+            Owner::Pay
+        } else if java && command.contains("webpostopay") {
+            Owner::Leftover
+        } else {
+            Owner::Other
+        };
+        let program = if pid == 4 {
+            "o próprio Windows (IIS)".to_owned()
+        } else {
+            process.name().to_owned()
+        };
+        Some(Listener {
+            pid,
+            program,
+            owner,
+        })
+    }
+
+    fn end_process(&mut self, pid: u32) -> Result<(), String> {
+        self.look();
+        let process = self.system.process(Pid::from_u32(pid));
+        match process.map(|p| p.kill()) {
+            Some(false) => Err("O Windows não deixou encerrar o Pay antigo.".to_owned()),
+            _ => Ok(()),
+        }
+    }
+
+    fn firewall(&mut self) -> Firewall {
+        let Ok(policy) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(FIREWALL) else {
+            return Firewall::default();
+        };
+        let on = |folder: &str| {
+            policy
+                .open_subkey(folder)
+                .and_then(|key| key.get_value::<u32, _>("EnableFirewall"))
+                .map_or(true, |on| on != 0)
+        };
+        let rules = policy.open_subkey("FirewallRules").map(|key| {
+            key.enum_values()
+                .flatten()
+                .map(|(_, value)| value.to_string().trim_matches('"').to_owned())
+                .collect()
+        });
+        Firewall {
+            on: NETWORKS
+                .iter()
+                .filter(|(folder, _)| on(folder))
+                .map(|(_, name)| *name)
+                .collect(),
+            rules: rules.unwrap_or_default(),
+            pay: self.pay_program(),
+        }
+    }
+
+    fn open_port(&mut self, port: u16) -> Result<(), String> {
+        if let Some(program) = self.pay_program() {
+            netsh(&[
+                "delete",
+                "rule",
+                "name=all",
+                "dir=in",
+                &format!("program={program}"),
+            ]);
+        }
+        netsh(&["delete", "rule", RULE]);
+        let port = format!("localport={port}");
+        let rule = [
+            "add",
+            "rule",
+            RULE,
+            "dir=in",
+            "action=allow",
+            "protocol=TCP",
+            &port,
+            INSIDE,
+            "profile=any",
+        ];
+        if netsh(&rule) {
+            Ok(())
+        } else {
+            Err("O Windows não deixou criar a regra no firewall.".to_owned())
+        }
+    }
+
+    fn antivirus(&mut self) -> Antivirus {
+        let text = powershell(ANTIVIRUS).unwrap_or_default();
+        let find = |key: &str| {
+            text.lines()
+                .find_map(|line| line.trim().strip_prefix(key))
+                .map(str::to_owned)
+        };
+        Antivirus {
+            removed: find("removed=").and_then(|found| {
+                let (file, when) = found.split_once('|')?;
+                Some((file.to_owned(), when.to_owned()))
+            }),
+            other: find("other="),
+        }
+    }
+
+    fn trust_services(&mut self) -> Result<(), String> {
+        let script = format!(
+            "$ErrorActionPreference='Stop';Add-MpPreference -ExclusionPath '{SERVICES_FOLDER}'"
+        );
+        powershell(&script)
+            .map(|_| ())
+            .ok_or_else(|| "O antivírus do Windows não aceitou. Pode estar desligado, ou ser outro que manda aqui.".to_owned())
     }
 }

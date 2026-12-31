@@ -3,7 +3,11 @@
 //! Os registros têm nota e dado de cliente. São lidos aqui, e só sai o que o catálogo reconhece.
 //! Quem acompanha ao vivo recebe a linha com os números longos cobertos.
 
-use crate::database::{self, Script};
+use crate::{
+    database::{self, Script},
+    pay::{self, Antivirus, Firewall, Listener},
+    pdv_config::{self, PdvConfig},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -127,6 +131,19 @@ pub trait Station {
     fn updating(&mut self) -> bool;
     /// O `psql` deste posto e a porta do banco.
     fn database(&mut self) -> Option<(PathBuf, u16)>;
+    /// Quem atende nesta porta.
+    fn listener(&mut self, port: u16) -> Option<Listener>;
+    fn end_process(&mut self, pid: u32) -> Result<(), String>;
+    fn firewall(&mut self) -> Firewall;
+    /// Só para a rede de dentro. Tira também o bloqueio que o Windows cria para o programa do Pay
+    /// quando alguém cancela a pergunta dele.
+    fn open_port(&mut self, port: u16) -> Result<(), String>;
+    fn antivirus(&mut self) -> Antivirus;
+    /// Diminui uma proteção: só quando a pessoa pede e confirma.
+    fn trust_services(&mut self) -> Result<(), String>;
+    fn breath(&self) -> Duration {
+        pay::BREATH
+    }
 }
 
 impl Station for Box<dyn Station> {
@@ -147,6 +164,27 @@ impl Station for Box<dyn Station> {
     }
     fn database(&mut self) -> Option<(PathBuf, u16)> {
         (**self).database()
+    }
+    fn listener(&mut self, port: u16) -> Option<Listener> {
+        (**self).listener(port)
+    }
+    fn end_process(&mut self, pid: u32) -> Result<(), String> {
+        (**self).end_process(pid)
+    }
+    fn firewall(&mut self) -> Firewall {
+        (**self).firewall()
+    }
+    fn open_port(&mut self, port: u16) -> Result<(), String> {
+        (**self).open_port(port)
+    }
+    fn antivirus(&mut self) -> Antivirus {
+        (**self).antivirus()
+    }
+    fn trust_services(&mut self) -> Result<(), String> {
+        (**self).trust_services()
+    }
+    fn breath(&self) -> Duration {
+        (**self).breath()
     }
 }
 
@@ -222,6 +260,8 @@ pub struct Report {
     /// Onde as maquininhas encontram o Pay deste computador.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pay_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdv: Option<PdvConfig>,
 }
 
 /// O que a API manda de volta.
@@ -356,6 +396,7 @@ impl<S: Station> Watcher<S> {
             actions: self.actions.clone(),
             lines,
             pay_port: pay.then(|| pay_port(&root)).flatten(),
+            pdv: pdv_config::read(&join(&root, PDV_CONFIG)),
         })
     }
 
@@ -382,6 +423,32 @@ impl<S: Station> Watcher<S> {
             .database()
             .ok_or("Não achei o PostgreSQL neste computador.")?;
         database::run(&psql, port, script)
+    }
+
+    /// Um passo de "o Pay não conecta". Devolve a frase, certo ou não.
+    pub fn check_pay(&mut self, step: &str, fix: bool) -> Result<String, String> {
+        let root = self
+            .station
+            .root()
+            .ok_or("Este computador não tem webPosto.")?;
+        let port = pay_port(&root).unwrap_or(PAY_PORT);
+        if fix {
+            // O vigia não pode ligar por conta própria enquanto se conserta.
+            if let Some(watched) = self.watched.get_mut("pay") {
+                watched.attempts.clear();
+                watched.bad_since = None;
+            }
+        }
+        pay::check(&mut self.station, port, step, fix)
+    }
+
+    /// O IP do servidor mudou: acerta para onde este PDV auxiliar aponta.
+    pub fn point_to_server(&mut self, server: &str) -> Result<String, String> {
+        let root = self
+            .station
+            .root()
+            .ok_or("Este computador não tem webPosto.")?;
+        pdv_config::point_to(&join(&root, PDV_CONFIG), server)
     }
 
     /// Alguém pediu, e por isso não espera nem conta tentativa.
@@ -761,6 +828,7 @@ fn text(bytes: &[u8]) -> String {
 
 const PAY_CONFIG: &str = r"Conf\webPostoPayServer.properties";
 const PAY_PORT: u16 = 8080;
+const PDV_CONFIG: &str = r"Conf\PDV.ini";
 
 /// Só a porta sai deste arquivo: ele também guarda a senha do banco.
 fn pay_port(root: &Path) -> Option<u16> {
@@ -812,6 +880,9 @@ mod tests {
         /// O que acontece depois de mandar ligar.
         after: State,
         calls: Vec<String>,
+        /// Quem segura a porta, da última olhada para a primeira.
+        listeners: Vec<Listener>,
+        port_open: bool,
     }
     impl Station for Fake {
         fn root(&self) -> Option<PathBuf> {
@@ -839,6 +910,39 @@ mod tests {
         fn database(&mut self) -> Option<(PathBuf, u16)> {
             None
         }
+        fn listener(&mut self, _: u16) -> Option<Listener> {
+            self.listeners.pop()
+        }
+        fn end_process(&mut self, pid: u32) -> Result<(), String> {
+            self.calls.push(format!("end {pid}"));
+            Ok(())
+        }
+        fn firewall(&mut self) -> Firewall {
+            let rule = "v2|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=8080|Name=x|";
+            Firewall {
+                pay: None,
+                on: vec!["Private"],
+                rules: self
+                    .port_open
+                    .then(|| rule.to_owned())
+                    .into_iter()
+                    .collect(),
+            }
+        }
+        fn open_port(&mut self, port: u16) -> Result<(), String> {
+            self.calls.push(format!("open {port}"));
+            self.port_open = true;
+            Ok(())
+        }
+        fn antivirus(&mut self) -> Antivirus {
+            Antivirus::default()
+        }
+        fn trust_services(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn breath(&self) -> Duration {
+            Duration::ZERO
+        }
     }
 
     const LOG: &str = "LOG/webPostoLeituraAutomacao/webPostoLeituraAutomacao.log";
@@ -861,6 +965,8 @@ mod tests {
             updating: false,
             after: State::Running,
             calls: vec![],
+            listeners: vec![],
+            port_open: false,
         });
         watcher.delivered(orders(None));
         watcher
@@ -1192,6 +1298,41 @@ mod tests {
         let report = serde_json::to_string(&w.look(Instant::now()).unwrap()).unwrap();
         assert!(report.contains(r#""payPort":8090"#));
         assert!(!report.contains("segredo"));
+    }
+
+    #[test]
+    fn o_pay_que_nao_conecta_um_passo_por_vez() {
+        use crate::pay::Owner;
+        let held = |owner| Listener {
+            pid: 77,
+            program: "tomcat.exe".into(),
+            owner,
+        };
+        let mut w = watcher("pay");
+        assert!(w.check_pay("service", false).is_err());
+        w.station.states.insert("pay", State::Stopped);
+        assert_eq!(w.check_pay("service", false).unwrap_err(), "Está parado");
+        assert!(w.check_pay("service", true).is_ok());
+        assert_eq!(w.station.calls, ["start pay"]);
+
+        // Outro programa na porta: diz quem é, e não fecha nada.
+        w.station.calls.clear();
+        w.station.listeners = vec![held(Owner::Other)];
+        assert!(w
+            .check_pay("port", true)
+            .unwrap_err()
+            .contains("tomcat.exe"));
+        assert!(w.station.calls.is_empty());
+        // O Pay antigo que ficou preso: esse se encerra, e o novo assume.
+        w.station.listeners = vec![held(Owner::Pay), held(Owner::Leftover)];
+        assert!(w.check_pay("port", true).is_ok());
+        assert_eq!(w.station.calls, ["end 77", "kill pay", "start pay"]);
+
+        assert!(w.check_pay("firewall", false).is_err());
+        assert!(w.check_pay("firewall", true).unwrap().contains("8080"));
+        assert!(w.check_pay("firewall", false).is_ok());
+        assert_eq!(w.check_pay("antivirus", false).unwrap(), "Nada barrado");
+        assert!(w.check_pay("do-futuro", false).is_err());
     }
 
     #[test]

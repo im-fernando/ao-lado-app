@@ -243,6 +243,12 @@ struct Command {
     database: String,
     #[serde(default)]
     rows: bool,
+    #[serde(default)]
+    step: String,
+    #[serde(default)]
+    fix: bool,
+    #[serde(default)]
+    server: String,
 }
 
 pub struct Maintenance<M> {
@@ -340,7 +346,20 @@ impl<M: Machine> Maintenance<M> {
         self.watched = answer.watched;
         self.fast = answer.fast;
         for command in answer.commands {
+            // O que se diz quando dá certo.
+            let mut good = String::new();
             let done = match command.kind.as_str() {
+                "check-pay" | "point-to-server" => match &mut self.watcher {
+                    Some(watcher) if command.kind == "check-pay" => {
+                        watcher.check_pay(&command.step, command.fix)
+                    }
+                    Some(watcher) => watcher.point_to_server(&command.server),
+                    None => Err("Este computador não tem webPosto.".to_owned()),
+                }
+                .map(|text| {
+                    good = text;
+                    None
+                }),
                 "end-program" => self
                     .machine
                     .end_program(&command.program_key)
@@ -365,7 +384,7 @@ impl<M: Machine> Maintenance<M> {
             };
             let ok = done.is_ok();
             let (output, message) = match done {
-                Ok(output) => (output, String::new()),
+                Ok(output) => (output, good),
                 Err(message) => (None, message),
             };
             self.results.push(Outcome {
