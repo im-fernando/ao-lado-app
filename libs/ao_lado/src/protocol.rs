@@ -210,6 +210,11 @@ pub fn heartbeat(transport: &impl Transport, registration: &Registration, open: 
     }
 }
 
+/// O sistema está desligando. Uma tentativa só: não há tempo para outra.
+pub fn leaving(transport: &impl Transport, registration: &Registration) {
+    let _ = transport.send(&device_request(registration, "leaving", String::new()));
+}
+
 /// `false` = tente de novo depois. Recusa definitiva conta como entregue: repetir não muda nada.
 pub fn report(
     transport: &impl Transport,

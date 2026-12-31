@@ -1,0 +1,1040 @@
+//! O vigia do webPosto: o que roda, o que os registros dizem, e quando ligar de novo.
+//!
+//! Os registros têm nota e dado de cliente. São lidos aqui, e só sai o que o catálogo reconhece.
+//! Quem acompanha ao vivo recebe a linha com os números longos cobertos.
+
+use crate::database::{self, Script};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+/// Computador de posto costuma ser fraco: numa volta, no máximo isto por registro.
+const MAX_READ: u64 = 512 * 1024;
+const MAX_LINE: usize = 4_000;
+const MAX_FINDINGS: usize = 40;
+const MAX_LIVE: usize = 300;
+/// O que já estava escrito quando alguém abre: umas mil linhas curtas.
+const RECENT: u64 = 128 * 1024;
+
+/// Parado por menos que isto pode ser alguém reiniciando, ou o Windows ainda ligando.
+const GRACE: Duration = Duration::from_secs(60);
+/// "Iniciando" por mais que isto não termina mais.
+const STUCK: Duration = Duration::from_secs(90);
+const ATTEMPTS: usize = 3;
+const WINDOW: Duration = Duration::from_secs(30 * 60);
+
+pub enum Log {
+    File(&'static str),
+    /// Pastas de ano, mês e dia, e um arquivo por hora.
+    ByDay(&'static str),
+    None,
+}
+
+pub struct Part {
+    pub key: &'static str,
+    /// Um deles é o programa do serviço.
+    pub programs: &'static [&'static str],
+    pub log: Log,
+    /// O PDV é aberto por gente, e o banco não se mata: estes o vigia só olha.
+    pub guarded: bool,
+    /// Rodando e calado por mais que isto é programa travado. Medido em posto funcionando, com
+    /// folga: a leitura das bombas escreve toda hora, e o fiscal passa a madrugada em silêncio.
+    pub silence: Option<Duration>,
+}
+
+pub const PARTS: [Part; 6] = [
+    Part {
+        key: "pumps",
+        programs: &["webpostoleituraautomacao.exe"],
+        log: Log::File(r"LOG\webPostoLeituraAutomacao\webPostoLeituraAutomacao.log"),
+        guarded: true,
+        silence: Some(Duration::from_secs(5 * 60)),
+    },
+    Part {
+        key: "cloud",
+        programs: &["integrawebservice.exe"],
+        log: Log::ByDay(r"LOG\Integra"),
+        guarded: true,
+        silence: Some(Duration::from_secs(10 * 60)),
+    },
+    Part {
+        key: "fiscal",
+        programs: &["webpostofiscalserver.exe"],
+        log: Log::File(r"LOG\webPostoFiscalServer\webPostoFiscalServer.log"),
+        guarded: true,
+        silence: None,
+    },
+    Part {
+        key: "pay",
+        programs: &["webpostopaysw.exe"],
+        log: Log::File(r"LOG\webPostoPayServer\spring.log"),
+        guarded: true,
+        silence: None,
+    },
+    Part {
+        key: "pdv",
+        programs: &["qualitypdv_paf.exe"],
+        log: Log::File(r"LOG\QualityPDV_PAF\QualityPDV_PAF.log"),
+        guarded: false,
+        silence: None,
+    },
+    Part {
+        key: "database",
+        programs: &["pg_ctl.exe", "postgres.exe"],
+        log: Log::None,
+        guarded: false,
+        silence: None,
+    },
+];
+
+pub fn part(key: &str) -> Option<&'static Part> {
+    PARTS.iter().find(|p| p.key == key)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum State {
+    Running,
+    Starting,
+    Stopping,
+    Stopped,
+    /// Este posto não tem.
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Service {
+    pub state: State,
+    /// Liga com o Windows. Os outros ficam parados porque alguém quis.
+    pub automatic: bool,
+}
+
+/// O Windows por baixo.
+pub trait Station {
+    /// A pasta do webPosto, se este computador tem um.
+    fn root(&self) -> Option<PathBuf>;
+    fn service(&mut self, part: &Part) -> Service;
+    fn start(&mut self, part: &Part) -> Result<(), String>;
+    /// Mata o processo do serviço e os que ele abriu.
+    fn kill(&mut self, part: &Part) -> Result<(), String>;
+    /// O atualizador da Quality para os serviços de propósito: ligar no meio estraga a atualização.
+    fn updating(&mut self) -> bool;
+    /// O `psql` deste posto e a porta do banco.
+    fn database(&mut self) -> Option<(PathBuf, u16)>;
+}
+
+impl Station for Box<dyn Station> {
+    fn root(&self) -> Option<PathBuf> {
+        (**self).root()
+    }
+    fn service(&mut self, part: &Part) -> Service {
+        (**self).service(part)
+    }
+    fn start(&mut self, part: &Part) -> Result<(), String> {
+        (**self).start(part)
+    }
+    fn kill(&mut self, part: &Part) -> Result<(), String> {
+        (**self).kill(part)
+    }
+    fn updating(&mut self) -> bool {
+        (**self).updating()
+    }
+    fn database(&mut self) -> Option<(PathBuf, u16)> {
+        (**self).database()
+    }
+}
+
+/// O que procurar. Vem da API: erro novo não pede programa novo no posto.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Catalog {
+    pub version: u32,
+    pub rules: Vec<Rule>,
+    pub ignore: Vec<String>,
+    pub suspect: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Rule {
+    pub id: String,
+    #[serde(default)]
+    pub parts: Vec<String>,
+    /// Todos na mesma linha, em minúsculas e sem acento.
+    pub all: Vec<String>,
+    #[serde(default)]
+    pub none: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Finding {
+    pub part: &'static str,
+    /// `unknown`: parece erro, e ninguém ensinou ainda.
+    pub rule: String,
+    /// De que tabela, ou o texto do desconhecido.
+    pub subject: String,
+    pub count: u32,
+    /// No relógio do posto, como o registro escreve.
+    pub first_at: String,
+    pub last_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartReport {
+    pub key: &'static str,
+    pub state: State,
+    pub version: Option<String>,
+    pub last_line_at: Option<String>,
+    /// Rodando, mas calado além do normal.
+    pub silent: bool,
+    /// Tentou ligar várias vezes e desistiu por ora.
+    pub gave_up: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Action {
+    pub part: &'static str,
+    /// `started` ou `unstuck`.
+    pub what: &'static str,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    pub catalog_version: u32,
+    pub parts: Vec<PartReport>,
+    pub findings: Vec<Finding>,
+    pub actions: Vec<Action>,
+    /// As linhas novas, só enquanto alguém acompanha.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+}
+
+/// O que a API manda de volta.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Orders {
+    pub catalog: Option<Catalog>,
+    #[serde(default)]
+    pub guard: bool,
+    pub follow: Option<String>,
+}
+
+#[derive(Default)]
+struct Watched {
+    tail: Tail,
+    version: Option<String>,
+    last_line_at: Option<String>,
+    heard_at: Option<Instant>,
+    bad_since: Option<(State, Instant)>,
+    attempts: Vec<Instant>,
+}
+
+pub struct Watcher<S> {
+    station: S,
+    catalog: Catalog,
+    guard: bool,
+    follow: Option<String>,
+    /// Acabou de abrir: manda também o que já estava escrito.
+    opened: bool,
+    watched: HashMap<&'static str, Watched>,
+    /// O que ainda não chegou à API.
+    findings: Vec<Finding>,
+    actions: Vec<Action>,
+}
+
+impl<S: Station> Watcher<S> {
+    pub fn new(station: S) -> Self {
+        Self {
+            station,
+            catalog: Catalog::default(),
+            guard: false,
+            follow: None,
+            opened: false,
+            watched: HashMap::new(),
+            findings: vec![],
+            actions: vec![],
+        }
+    }
+
+    /// Uma volta. `None` em computador que não é de posto.
+    pub fn look(&mut self, now: Instant) -> Option<Report> {
+        let root = self.station.root()?;
+        let updating = self.station.updating();
+        let mut parts = vec![];
+        let mut lines = vec![];
+        for part in &PARTS {
+            let service = self.station.service(part);
+            if service.state == State::Missing {
+                self.watched.remove(part.key);
+                continue;
+            }
+            let watched = self.watched.entry(part.key).or_default();
+            if self.opened && self.follow.as_deref() == Some(part.key) {
+                lines.extend(watched.tail.recent().iter().map(|line| cover(line)));
+            }
+            for line in watched.tail.read(&root, &part.log) {
+                watched.heard_at = Some(now);
+                if let Some(at) = stamp(&line) {
+                    watched.last_line_at = Some(at.to_owned());
+                }
+                let folded = fold(&line);
+                if let Some(at) = folded.find("versao servico:") {
+                    let version = folded[at + "versao servico:".len()..].trim();
+                    watched.version = Some(version.chars().take(20).collect());
+                }
+                let at = watched.last_line_at.clone().unwrap_or_default();
+                note(
+                    &mut self.findings,
+                    &self.catalog,
+                    part.key,
+                    &line,
+                    &folded,
+                    &at,
+                );
+                if self.follow.as_deref() == Some(part.key) {
+                    lines.push(cover(&line));
+                }
+            }
+            if service.state != State::Running {
+                watched.heard_at = None;
+            }
+            let heard = *watched.heard_at.get_or_insert(now);
+            if self.guard && part.guarded && service.automatic && !updating {
+                if let Some(action) = guard(&mut self.station, part, service.state, watched, now) {
+                    self.actions.push(action);
+                }
+            } else {
+                watched.bad_since = None;
+            }
+            parts.push(PartReport {
+                key: part.key,
+                state: service.state,
+                version: watched.version.clone(),
+                last_line_at: watched.last_line_at.clone(),
+                silent: service.state == State::Running
+                    && part
+                        .silence
+                        .is_some_and(|max| now.duration_since(heard) > max),
+                gave_up: watched.attempts.len() >= ATTEMPTS && service.state != State::Running,
+            });
+        }
+        self.opened = false;
+        // As mais novas: quem abre quer o que está acontecendo.
+        lines.drain(..lines.len().saturating_sub(MAX_LIVE));
+        Some(Report {
+            catalog_version: self.catalog.version,
+            parts,
+            findings: self.findings.clone(),
+            actions: self.actions.clone(),
+            lines,
+        })
+    }
+
+    /// Alguém acompanha as linhas agora.
+    pub fn is_followed(&self) -> bool {
+        self.follow.is_some()
+    }
+
+    /// A API recebeu a volta anterior e respondeu.
+    pub fn delivered(&mut self, orders: Orders) {
+        self.findings.clear();
+        self.actions.clear();
+        if let Some(catalog) = orders.catalog {
+            self.catalog = catalog;
+        }
+        self.guard = orders.guard;
+        self.opened = orders.follow.is_some() && orders.follow != self.follow;
+        self.follow = orders.follow;
+    }
+
+    pub fn run_sql(&mut self, script: &Script) -> Result<String, String> {
+        let (psql, port) = self
+            .station
+            .database()
+            .ok_or("Não achei o PostgreSQL neste computador.")?;
+        database::run(&psql, port, script)
+    }
+
+    /// Alguém pediu, e por isso não espera nem conta tentativa.
+    pub fn restart(&mut self, key: &str) -> Result<(), String> {
+        let part = part(key)
+            .filter(|p| p.guarded)
+            .ok_or("Esta parte não se reinicia daqui.")?;
+        match self.station.service(part).state {
+            State::Missing => return Err("Este computador não tem este serviço.".to_owned()),
+            State::Stopped => {}
+            _ => self.station.kill(part)?,
+        }
+        if let Some(watched) = self.watched.get_mut(part.key) {
+            watched.attempts.clear();
+            watched.bad_since = None;
+        }
+        self.station.start(part)
+    }
+}
+
+fn guard(
+    station: &mut impl Station,
+    part: &'static Part,
+    state: State,
+    watched: &mut Watched,
+    now: Instant,
+) -> Option<Action> {
+    if state == State::Running {
+        watched.bad_since = None;
+        return None;
+    }
+    let since = match watched.bad_since {
+        Some((before, at)) if before == state => at,
+        _ => {
+            watched.bad_since = Some((state, now));
+            return None;
+        }
+    };
+    let stuck = state != State::Stopped;
+    if now.duration_since(since) < if stuck { STUCK } else { GRACE } {
+        return None;
+    }
+    watched
+        .attempts
+        .retain(|at| now.duration_since(*at) < WINDOW);
+    if watched.attempts.len() >= ATTEMPTS {
+        return None;
+    }
+    watched.attempts.push(now);
+    watched.bad_since = None;
+    let done = if stuck {
+        station.kill(part).and_then(|()| station.start(part))
+    } else {
+        station.start(part)
+    };
+    Some(Action {
+        part: part.key,
+        what: if stuck { "unstuck" } else { "started" },
+        ok: done.is_ok(),
+        message: done.err().unwrap_or_default(),
+    })
+}
+
+fn note(
+    findings: &mut Vec<Finding>,
+    catalog: &Catalog,
+    part: &'static str,
+    line: &str,
+    folded: &str,
+    at: &str,
+) {
+    let has = |words: &[String]| words.iter().any(|w| folded.contains(w.as_str()));
+    let rule = catalog.rules.iter().find(|r| {
+        (r.parts.is_empty() || r.parts.iter().any(|p| p == part))
+            && !r.all.is_empty()
+            && r.all.iter().all(|w| folded.contains(w.as_str()))
+            && !has(&r.none)
+    });
+    // A regra vem antes do ruído: o banco avisa de coisa grave em linha que parece rotina.
+    let already = ["already exist"].iter().any(|w| folded.contains(w));
+    let (rule, subject) = match rule {
+        Some(rule) if !already => (rule.id.clone(), quoted(line)),
+        _ if already || has(&catalog.ignore) || stamp(line).is_none() || !has(&catalog.suspect) => {
+            return
+        }
+        _ => ("unknown".to_owned(), shape(line)),
+    };
+    if let Some(found) = findings
+        .iter_mut()
+        .find(|f| f.part == part && f.rule == rule && f.subject == subject)
+    {
+        // O mesmo erro sai em duas ou três linhas no mesmo segundo.
+        if found.last_at != at {
+            found.count += 1;
+            found.last_at = at.to_owned();
+        }
+    } else if findings.len() < MAX_FINDINGS {
+        findings.push(Finding {
+            part,
+            rule,
+            subject,
+            count: 1,
+            first_at: at.to_owned(),
+            last_at: at.to_owned(),
+        });
+    }
+}
+
+/// `2026-12-30 18:00:30`, no começo da linha.
+fn stamp(line: &str) -> Option<&str> {
+    let text = line.get(..19)?;
+    let ok = text.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        10 => b == b' ' || b == b'T',
+        13 | 16 => b == b':',
+        _ => b.is_ascii_digit(),
+    });
+    ok.then_some(text)
+}
+
+/// Minúsculas, sem acento: o mesmo programa escreve dos dois jeitos.
+fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' => 'a',
+            'é' | 'ê' => 'e',
+            'í' => 'i',
+            'ó' | 'ô' | 'õ' => 'o',
+            'ú' | 'ü' => 'u',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect()
+}
+
+/// O nome de tabela ou coluna que o banco põe entre aspas. Nada mais: pode ser dado de cliente.
+fn quoted(line: &str) -> String {
+    let name = line.split('"').nth(1).unwrap_or("");
+    let safe = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    if name.len() <= 80 && name.contains('_') && name.chars().all(safe) {
+        name.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// O desconhecido, sem o que muda de uma vez para outra: números e o que está entre aspas simples.
+fn shape(line: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for c in line
+        .get(19..)
+        .unwrap_or("")
+        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ':' | '-' | ' '))
+        .chars()
+    {
+        if c == '\'' {
+            inside = !inside;
+            out.push('\'');
+        } else if inside {
+        } else if c.is_ascii_digit() {
+            if !out.ends_with('#') {
+                out.push('#');
+            }
+        } else {
+            out.push(c);
+        }
+        if out.len() > 160 {
+            break;
+        }
+    }
+    secrets(&out).trim().to_owned()
+}
+
+/// Para acompanhar ao vivo: CPF, cartão, chave de nota e senha ficam cobertos.
+fn cover(line: &str) -> String {
+    let (when, rest) = match stamp(line) {
+        Some(when) => (when, &line[19..]),
+        None => ("", line),
+    };
+    let rest = match rest.find("<?xml").or_else(|| rest.find("<NFe")) {
+        Some(at) => format!("{}[nota]", &rest[..at]),
+        None => rest.chars().take(600).collect(),
+    };
+    let mut out = String::with_capacity(rest.len());
+    let mut digits = String::new();
+    let flush = |digits: &mut String, out: &mut String| {
+        let n = digits.bytes().filter(u8::is_ascii_digit).count();
+        if n >= 6 {
+            out.push_str("######");
+        } else {
+            out.push_str(digits);
+        }
+        digits.clear();
+    };
+    for c in rest.chars() {
+        // CPF e CNPJ vêm com ponto, traço e barra no meio.
+        if c.is_ascii_digit() || (!digits.is_empty() && matches!(c, '.' | '-' | '/')) {
+            digits.push(c);
+        } else {
+            flush(&mut digits, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut digits, &mut out);
+    format!("{when}{}", secrets(&out))
+}
+
+fn secrets(text: &str) -> String {
+    let mut out = text.to_owned();
+    for word in [
+        "senha",
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "authorization",
+        "bearer",
+    ] {
+        let mut from = 0;
+        while let Some(found) = out
+            .get(from..)
+            .and_then(|t| t.to_ascii_lowercase().find(word))
+        {
+            let start = from + found + word.len();
+            let value = out[start..]
+                .find(|c: char| !matches!(c, '"' | '\'' | '=' | ':' | ' '))
+                .map(|i| start + i);
+            let Some(value) = value.filter(|v| *v > start) else {
+                from = start;
+                continue;
+            };
+            let end = out[value..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '}')
+                })
+                .map_or(out.len(), |i| value + i);
+            out.replace_range(value..end, "***");
+            from = value + 3;
+        }
+    }
+    out
+}
+
+/// Lê só o que foi escrito desde a última vez.
+#[derive(Default)]
+struct Tail {
+    path: Option<PathBuf>,
+    offset: u64,
+    /// Linha que ainda não terminou de ser escrita.
+    rest: Vec<u8>,
+}
+
+impl Tail {
+    fn read(&mut self, root: &Path, log: &Log) -> Vec<String> {
+        let path = match log {
+            Log::None => return vec![],
+            Log::File(name) => Some(join(root, name)),
+            Log::ByDay(name) => newest(&join(root, name), 3),
+        };
+        let Some(path) = path else { return vec![] };
+        let Ok(mut file) = File::open(&path) else {
+            return vec![];
+        };
+        let size = file.metadata().map_or(0, |m| m.len());
+        if self.path.as_ref() != Some(&path) {
+            // O primeiro começa do fim: o passado já foi contado, ou é de antes do vigia.
+            self.offset = if self.path.is_none() { size } else { 0 };
+            self.path = Some(path);
+            self.rest.clear();
+        } else if size < self.offset {
+            // Encheu e recomeçou.
+            self.offset = 0;
+            self.rest.clear();
+        }
+        if size.saturating_sub(self.offset) > MAX_READ {
+            self.offset = size - MAX_READ;
+            self.rest.clear();
+        }
+        let mut bytes = std::mem::take(&mut self.rest);
+        let wanted = size.saturating_sub(self.offset);
+        if wanted == 0 || file.seek(SeekFrom::Start(self.offset)).is_err() {
+            self.rest = bytes;
+            return vec![];
+        }
+        let read = file.take(wanted).read_to_end(&mut bytes).unwrap_or(0);
+        self.offset += read as u64;
+        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        self.rest = bytes.split_off(end);
+        if self.rest.len() > MAX_READ as usize {
+            self.rest.clear();
+        }
+        split(&bytes)
+    }
+
+    /// As linhas de antes do ponto em que a leitura está.
+    fn recent(&self) -> Vec<String> {
+        let end = self.offset.saturating_sub(self.rest.len() as u64);
+        let start = end.saturating_sub(RECENT);
+        let Some(mut file) = self.path.as_ref().and_then(|p| File::open(p).ok()) else {
+            return vec![];
+        };
+        let mut bytes = vec![];
+        if file.seek(SeekFrom::Start(start)).is_err()
+            || file.take(end - start).read_to_end(&mut bytes).is_err()
+        {
+            return vec![];
+        }
+        // Começou no meio de uma linha: essa não serve.
+        let first = match bytes.iter().position(|b| *b == b'\n') {
+            Some(at) if start > 0 => at + 1,
+            _ => 0,
+        };
+        split(&bytes[first..])
+    }
+}
+
+fn split(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(|line| text(&line[..line.len().min(MAX_LINE)]))
+        .collect()
+}
+
+/// Os programas em Delphi escrevem no alfabeto do Windows; o Java, em UTF-8.
+fn text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => bytes.iter().map(|b| *b as char).collect(),
+    }
+}
+
+fn join(root: &Path, name: &str) -> PathBuf {
+    name.split('\\')
+        .fold(root.to_owned(), |path, piece| path.join(piece))
+}
+
+fn newest(folder: &Path, depth: usize) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(folder).ok()?.flatten();
+    if depth == 0 {
+        return entries
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .max()
+            .map(|(_, path)| path);
+    }
+    let folders = entries.filter(|e| e.path().is_dir()).map(|e| e.path());
+    newest(&folders.max()?, depth - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    struct Fake {
+        root: PathBuf,
+        states: HashMap<&'static str, State>,
+        automatic: bool,
+        updating: bool,
+        /// O que acontece depois de mandar ligar.
+        after: State,
+        calls: Vec<String>,
+    }
+    impl Station for Fake {
+        fn root(&self) -> Option<PathBuf> {
+            self.root.exists().then(|| self.root.clone())
+        }
+        fn service(&mut self, part: &Part) -> Service {
+            Service {
+                state: *self.states.get(part.key).unwrap_or(&State::Missing),
+                automatic: self.automatic,
+            }
+        }
+        fn start(&mut self, part: &Part) -> Result<(), String> {
+            self.calls.push(format!("start {}", part.key));
+            self.states.insert(part.key, self.after);
+            Ok(())
+        }
+        fn kill(&mut self, part: &Part) -> Result<(), String> {
+            self.calls.push(format!("kill {}", part.key));
+            self.states.insert(part.key, State::Stopped);
+            Ok(())
+        }
+        fn updating(&mut self) -> bool {
+            self.updating
+        }
+        fn database(&mut self) -> Option<(PathBuf, u16)> {
+            None
+        }
+    }
+
+    const LOG: &str = "LOG/webPostoLeituraAutomacao/webPostoLeituraAutomacao.log";
+
+    fn watcher(name: &str) -> Watcher<Fake> {
+        let root = std::env::temp_dir().join(format!("ao-lado-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for file in [LOG, "LOG/QualityPDV_PAF/QualityPDV_PAF.log"] {
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            std::fs::write(
+                root.join(file),
+                "2026-12-30 10:00:00.000 antes do vigia: erro\r\n",
+            )
+            .unwrap();
+        }
+        let mut watcher = Watcher::new(Fake {
+            root,
+            states: HashMap::from([("pumps", State::Running), ("pdv", State::Running)]),
+            automatic: true,
+            updating: false,
+            after: State::Running,
+            calls: vec![],
+        });
+        watcher.delivered(orders(None));
+        watcher
+    }
+
+    fn orders(follow: Option<&str>) -> Orders {
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        Orders {
+            catalog: Some(Catalog {
+                version: 7,
+                rules: vec![Rule {
+                    id: "missing-in-database".into(),
+                    parts: vec![],
+                    all: words(&["libpq", "does not exist"]),
+                    none: words(&["prepared statement"]),
+                }],
+                ignore: words(&["remove conexao", "falha de comunicacao com o bico"]),
+                suspect: words(&["erro", "falha", "exception"]),
+            }),
+            guard: true,
+            follow: follow.map(str::to_owned),
+        }
+    }
+
+    fn write(w: &Watcher<Fake>, file: &str, bytes: &[u8]) {
+        let path = w.station.root.join(file);
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    const MISSING: &str = "ServicoGerouException - EPgNativeException: [FireDAC][Phys][PG][libpq] ERROR: relation \"cartao_nao_cadastrado_seq\" does not exist";
+
+    #[test]
+    fn acha_a_tabela_que_falta_e_conta_uma_vez_por_acontecimento() {
+        let mut w = watcher("tabela");
+        let now = Instant::now();
+        assert!(
+            w.look(now).unwrap().findings.is_empty(),
+            "o passado não conta"
+        );
+        for at in ["17:50:55", "17:50:55", "18:00:30"] {
+            write(
+                &w,
+                LOG,
+                format!("2026-12-30 {at}.237 {MISSING}\r\n").as_bytes(),
+            );
+        }
+        let report = w.look(now).unwrap();
+        assert_eq!(report.findings.len(), 1);
+        let found = &report.findings[0];
+        assert_eq!((found.part, found.count), ("pumps", 2));
+        assert_eq!(found.subject, "cartao_nao_cadastrado_seq");
+        assert_eq!(found.last_at, "2026-12-30 18:00:30");
+        // A API não respondeu: vai de novo. Respondeu: não repete.
+        assert_eq!(w.look(now).unwrap().findings.len(), 1);
+        w.delivered(orders(None));
+        assert!(w.look(now).unwrap().findings.is_empty());
+    }
+
+    #[test]
+    fn rotina_nao_vira_alerta_e_o_desconhecido_vai_sem_dado_de_cliente() {
+        let mut w = watcher("ruido");
+        let now = Instant::now();
+        w.look(now);
+        write(
+            &w,
+            LOG,
+            "2026-12-30 18:00:00.000 ERRO->conexao_banco - Remove conexao\r\n".as_bytes(),
+        );
+        // Em Windows-1252, como o Delphi escreve.
+        write(
+            &w,
+            LOG,
+            b"2026-12-30 18:00:00.000 Enviar Falha de Comunica\xe7\xe3o com o Bico!\r\n",
+        );
+        write(&w, LOG, b"2026-12-30 18:00:00.000 Script nao executado [libpq] ERROR: column \"a_b\" already exists\r\n");
+        assert!(w.look(now).unwrap().findings.is_empty());
+        write(
+            &w,
+            LOG,
+            b"2026-12-30 18:00:01.000 Falha nova do cliente 'MARIA' cpf 12345678900 senha=abc\r\n",
+        );
+        let report = w.look(now).unwrap();
+        assert_eq!(report.findings[0].rule, "unknown");
+        assert_eq!(
+            report.findings[0].subject,
+            "Falha nova do cliente '' cpf # senha=***"
+        );
+    }
+
+    #[test]
+    fn linha_pela_metade_espera_e_registro_que_recomeca_e_lido_do_inicio() {
+        let mut w = watcher("metade");
+        let now = Instant::now();
+        w.look(now);
+        write(&w, LOG, b"2026-12-30 18:00:00.000 Falha no");
+        assert!(w.look(now).unwrap().findings.is_empty());
+        write(&w, LOG, b" motor\r\n");
+        assert_eq!(w.look(now).unwrap().findings[0].subject, "Falha no motor");
+        w.delivered(orders(None));
+        std::fs::write(
+            w.station.root.join(LOG),
+            "2026-12-30 19:00:00.000 Falha dois\r\n",
+        )
+        .unwrap();
+        assert_eq!(w.look(now).unwrap().findings[0].subject, "Falha dois");
+    }
+
+    #[test]
+    fn o_integra_troca_de_arquivo_a_cada_hora() {
+        let mut w = watcher("integra");
+        w.station.states.insert("cloud", State::Running);
+        let day = w.station.root.join("LOG/Integra/2026/12/30");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("LogIntegraWeb2026123017.txt"), "velho\n").unwrap();
+        let now = Instant::now();
+        w.look(now);
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(
+            day.join("LogIntegraWeb2026123018.txt"),
+            "2026-12-30 18:00:00.000 Falha de envio\n",
+        )
+        .unwrap();
+        assert_eq!(w.look(now).unwrap().findings[0].part, "cloud");
+    }
+
+    #[test]
+    fn ao_vivo_so_manda_a_parte_pedida_e_cobre_os_numeros() {
+        let mut w = watcher("vivo");
+        let now = Instant::now();
+        w.look(now);
+        w.delivered(orders(Some("pumps")));
+        write(&w, LOG, b"2026-12-30 18:00:00.123 Cartao:98765432 cpf 123.456.789-00 valor 50,00 token: xyz\r\n");
+        write(&w, LOG, b"2026-12-30 18:00:01.000 UPDATE nfce SET xml = '<?xml version=1><CPF>12345678900</CPF>\r\n");
+        write(
+            &w,
+            "LOG/QualityPDV_PAF/QualityPDV_PAF.log",
+            b"2026-12-30 18:00:00.000 outra parte\r\n",
+        );
+        let lines = w.look(now).unwrap().lines;
+        assert_eq!(
+            lines,
+            [
+                "2026-12-30 10:00:00.000 antes do vigia: erro",
+                "2026-12-30 18:00:00.123 Cartao:###### cpf ###### valor 50,00 token: ***",
+                "2026-12-30 18:00:01.000 UPDATE nfce SET xml = '[nota]",
+            ]
+        );
+        // O histórico vai uma vez, na abertura.
+        w.delivered(orders(Some("pumps")));
+        write(&w, LOG, b"2026-12-30 18:00:02.000 nova\r\n");
+        assert_eq!(w.look(now).unwrap().lines, ["2026-12-30 18:00:02.000 nova"]);
+    }
+
+    fn after(w: &mut Watcher<Fake>, start: Instant, seconds: u64) -> Report {
+        w.look(start + Duration::from_secs(seconds)).unwrap()
+    }
+
+    #[test]
+    fn parado_liga_depois_da_folga() {
+        let mut w = watcher("parado");
+        let start = Instant::now();
+        w.station.states.insert("pumps", State::Stopped);
+        after(&mut w, start, 0);
+        after(&mut w, start, 50);
+        assert!(w.station.calls.is_empty());
+        let report = after(&mut w, start, 61);
+        assert_eq!(w.station.calls, ["start pumps"]);
+        assert_eq!(
+            (report.actions[0].what, report.actions[0].ok),
+            ("started", true)
+        );
+    }
+
+    #[test]
+    fn preso_em_iniciando_mata_e_liga() {
+        let mut w = watcher("preso");
+        let start = Instant::now();
+        w.station.states.insert("pumps", State::Starting);
+        after(&mut w, start, 0);
+        after(&mut w, start, 80);
+        assert!(w.station.calls.is_empty());
+        after(&mut w, start, 91);
+        assert_eq!(w.station.calls, ["kill pumps", "start pumps"]);
+    }
+
+    #[test]
+    fn desiste_depois_de_tres_e_avisa() {
+        let mut w = watcher("desiste");
+        w.station.after = State::Stopped;
+        w.station.states.insert("pumps", State::Stopped);
+        let start = Instant::now();
+        let mut last = None;
+        for i in 0..60 {
+            last = Some(after(&mut w, start, i * 10));
+        }
+        assert_eq!(w.station.calls.len(), 3);
+        assert!(last.unwrap().parts[0].gave_up);
+        // Quem pede não espera a vez.
+        w.restart("pumps").unwrap();
+        assert_eq!(w.station.calls.len(), 4);
+    }
+
+    #[test]
+    fn nao_liga_no_meio_da_atualizacao_nem_o_que_foi_desligado_de_proposito() {
+        for (updating, automatic, guard) in [
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            let mut w = watcher("respeita");
+            w.station.updating = updating;
+            w.station.automatic = automatic;
+            w.guard = guard;
+            w.station.states.insert("pumps", State::Stopped);
+            let start = Instant::now();
+            for i in 0..30 {
+                after(&mut w, start, i * 10);
+            }
+            assert!(w.station.calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn rodando_e_calado_aparece_como_travado() {
+        let mut w = watcher("calado");
+        let start = Instant::now();
+        assert!(!after(&mut w, start, 0).parts[0].silent);
+        let report = after(&mut w, start, 301);
+        assert!(report.parts[0].silent);
+        assert!(!report.parts[1].silent, "o PDV passa a madrugada calado");
+        assert!(w.station.calls.is_empty(), "calado só avisa");
+        write(&w, LOG, b"2026-12-30 18:00:00.000 lerStatus\r\n");
+        assert!(!after(&mut w, start, 310).parts[0].silent);
+    }
+
+    #[test]
+    fn o_pdv_e_o_banco_ninguem_reinicia_e_computador_comum_nao_tem_vigia() {
+        let mut w = watcher("fora");
+        for key in ["pdv", "database", "qualquer.exe"] {
+            assert!(w.restart(key).is_err());
+        }
+        w.station.root = PathBuf::from("/nao/existe");
+        assert!(w.look(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn mostra_a_versao_do_servico() {
+        let mut w = watcher("versao");
+        let now = Instant::now();
+        w.look(now);
+        write(
+            &w,
+            LOG,
+            b"2026-12-30 18:00:32.037 Versao Servico:26.06.5.1\r\n",
+        );
+        assert_eq!(
+            w.look(now).unwrap().parts[0].version.as_deref(),
+            Some("26.06.5.1")
+        );
+    }
+}

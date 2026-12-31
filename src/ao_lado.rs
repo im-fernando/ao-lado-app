@@ -72,10 +72,14 @@ impl Http {
     /// Cliente próprio: o do RustDesk sabe aceitar certificado inválido e desviar por TCP, e por
     /// aqui passam o token do aparelho e a chave que confere os passes.
     fn new() -> Result<Self, String> {
+        Self::with_timeout(Duration::from_secs(10))
+    }
+
+    fn with_timeout(limit: Duration) -> Result<Self, String> {
         reqwest::blocking::Client::builder()
             .use_rustls_tls()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
+            .timeout(limit)
             .build()
             .map(Self)
             .map_err(|e| e.to_string())
@@ -137,6 +141,21 @@ pub fn start() {
     });
 }
 
+/// O Windows avisou que vai desligar ou reiniciar: o site mostra isso na hora, em vez de parecer
+/// disponível até faltarem três batidas.
+#[cfg(windows)]
+pub fn say_goodbye() {
+    use ao_lado::device::Enrollment;
+    let path = device::default_path();
+    let Enrollment::Registered(registration) = device::load(&path) else {
+        return;
+    };
+    // O desligamento espera por nós: pouco tempo, e sem insistir.
+    if let Ok(http) = Http::with_timeout(Duration::from_secs(3)) {
+        protocol::leaving(&http, &registration);
+    }
+}
+
 /// Numa linha própria: medir e encerrar demoram, e a batida não pode atrasar por isso.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn maintain() {
@@ -162,6 +181,13 @@ fn maintain() {
                 .join("/"),
         };
         let mut maintenance = Maintenance::new(device::default_path(), ThisComputer::new(about));
+        #[cfg(windows)]
+        {
+            let station = Box::new(crate::ao_lado_station::WebPosto::new());
+            maintenance = maintenance
+                .watching(station)
+                .updating(Box::new(crate::ao_lado_update::WindowsInstaller));
+        }
         loop {
             maintenance.tick(&http, std::time::Instant::now());
             std::thread::sleep(Duration::from_secs(1));

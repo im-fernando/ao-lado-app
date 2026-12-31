@@ -3,8 +3,11 @@
 //! Medir custa: o uso só sai daqui enquanto a API disser que alguém está olhando.
 
 use crate::{
+    database::Script,
     device::{self, Enrollment, Registration},
     protocol::{device_request, Transport},
+    station::{Orders, Report, Station, Watcher},
+    update::{Installer, Offer, Updates},
 };
 use ring::digest;
 use serde::{Deserialize, Serialize};
@@ -16,6 +19,8 @@ use std::{
 
 const IDLE: Duration = Duration::from_secs(10);
 const WATCHED: Duration = Duration::from_secs(2);
+/// Alguém está com o banco aberto, consulta atrás de consulta.
+const FAST: Duration = Duration::from_secs(1);
 /// Rede fora: não insiste na mesma cadência de quem está respondendo.
 const RETRY: Duration = Duration::from_secs(30);
 const DETAILS_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -187,6 +192,8 @@ struct Outcome {
     command_id: String,
     ok: bool,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
 }
 
 #[derive(Serialize, Default)]
@@ -195,13 +202,26 @@ struct Sync<'a> {
     details: Option<Details>,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<Usage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    station: Option<Report>,
+    /// O número desta versão. Quem não manda não sabe se atualizar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<u64>,
+    #[serde(rename = "updateError", skip_serializing_if = "Option::is_none")]
+    update_error: Option<&'a str>,
     results: &'a [Outcome],
 }
 
 #[derive(Deserialize)]
 struct Answer {
     watched: bool,
+    #[serde(default)]
+    fast: bool,
     commands: Vec<Command>,
+    #[serde(default)]
+    station: Option<Orders>,
+    #[serde(default)]
+    update: Option<Offer>,
 }
 
 #[derive(Deserialize)]
@@ -211,6 +231,18 @@ struct Command {
     kind: String,
     #[serde(default)]
     program_key: String,
+    #[serde(default)]
+    part: String,
+    #[serde(default)]
+    sql: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    rows: bool,
 }
 
 pub struct Maintenance<M> {
@@ -219,8 +251,11 @@ pub struct Maintenance<M> {
     next: Option<Instant>,
     details_at: Option<Instant>,
     watched: bool,
+    fast: bool,
     results: Vec<Outcome>,
     computer_id: String,
+    watcher: Option<Watcher<Box<dyn Station>>>,
+    updates: Option<Updates>,
 }
 
 impl<M: Machine> Maintenance<M> {
@@ -231,9 +266,24 @@ impl<M: Machine> Maintenance<M> {
             next: None,
             details_at: None,
             watched: false,
+            fast: false,
             results: vec![],
             computer_id: String::new(),
+            watcher: None,
+            updates: None,
         }
+    }
+
+    /// Posto com webPosto: o vigia dá uma volta junto com cada conversa com a API.
+    pub fn watching(mut self, station: Box<dyn Station>) -> Self {
+        self.watcher = Some(Watcher::new(station));
+        self
+    }
+
+    /// Programa que sabe se trocar por uma versão mais nova.
+    pub fn updating(mut self, installer: Box<dyn Installer>) -> Self {
+        self.updates = Some(Updates::new(installer));
+        self
     }
 
     /// Chame a cada segundo, numa linha só para isto: medir e esperar a rede demoram.
@@ -251,7 +301,9 @@ impl<M: Machine> Maintenance<M> {
             self.results.clear();
         }
         let wait = match self.sync(transport, &registration, now) {
+            Some(_) if self.fast => FAST,
             Some(true) => WATCHED,
+            Some(false) if self.watcher.as_ref().is_some_and(Watcher::is_followed) => WATCHED,
             Some(false) => IDLE,
             None => RETRY,
         };
@@ -272,23 +324,55 @@ impl<M: Machine> Maintenance<M> {
         let body = Sync {
             details: due.then(|| self.machine.details()),
             usage: self.watched.then(|| self.machine.usage()),
+            station: self.watcher.as_mut().and_then(|w| w.look(now)),
+            build: self.updates.as_ref().and_then(Updates::build),
+            update_error: self.updates.as_ref().and_then(Updates::error),
             results: &self.results,
         };
         let answer = self.ask(transport, registration, &body)?;
+        if let Some((watcher, orders)) = self.watcher.as_mut().zip(answer.station) {
+            watcher.delivered(orders);
+        }
         if due {
             self.details_at = Some(now);
         }
         self.results.clear();
         self.watched = answer.watched;
+        self.fast = answer.fast;
         for command in answer.commands {
             let done = match command.kind.as_str() {
-                "end-program" => self.machine.end_program(&command.program_key),
+                "end-program" => self
+                    .machine
+                    .end_program(&command.program_key)
+                    .map(|()| None),
+                "restart-service" => match &mut self.watcher {
+                    Some(watcher) => watcher.restart(&command.part).map(|()| None),
+                    None => Err("Este computador não tem webPosto.".to_owned()),
+                },
+                "run-sql" => match &mut self.watcher {
+                    Some(watcher) => watcher
+                        .run_sql(&Script {
+                            sql: &command.sql,
+                            user: &command.user,
+                            password: &command.password,
+                            database: &command.database,
+                            rows: command.rows,
+                        })
+                        .map(Some),
+                    None => Err("Este computador não tem webPosto.".to_owned()),
+                },
                 _ => Err("O Ao Lado deste computador é antigo e não sabe fazer isto.".to_owned()),
+            };
+            let ok = done.is_ok();
+            let (output, message) = match done {
+                Ok(output) => (output, String::new()),
+                Err(message) => (None, message),
             };
             self.results.push(Outcome {
                 command_id: command.id,
-                ok: done.is_ok(),
-                message: done.err().unwrap_or_default(),
+                ok,
+                message,
+                output,
             });
         }
         if !self.results.is_empty() {
@@ -301,6 +385,11 @@ impl<M: Machine> Maintenance<M> {
             if self.ask(transport, registration, &body).is_some() {
                 self.results.clear();
             }
+        }
+        // Por último: dando certo, este processo é encerrado.
+        if let Some((updates, offer)) = self.updates.as_mut().zip(answer.update) {
+            let device = format!("Device {}", registration.device_token);
+            updates.offered(&registration.api, &device, &offer, now);
         }
         Some(self.watched)
     }

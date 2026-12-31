@@ -665,7 +665,15 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         log::info!("Got service control event: {:?}", control_event);
         match control_event {
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-            ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
+            ServiceControl::Preshutdown => {
+                // O Windows quer resposta já, e o aviso passa pela rede.
+                std::thread::spawn(|| {
+                    crate::ao_lado::say_goodbye();
+                    send_close(crate::POSTFIX_SERVICE).ok();
+                });
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Stop | ServiceControl::Shutdown => {
                 send_close(crate::POSTFIX_SERVICE).ok();
                 ServiceControlHandlerResult::NoError
             }
@@ -682,7 +690,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         // The new state
         current_state: ServiceState::Running,
         // Accept stop events when running
-        controls_accepted: ServiceControlAccept::STOP,
+        // Antes de a rede cair: é quando dá para avisar que o computador vai desligar.
+        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN,
         // Used to report an error when starting or stopping only, otherwise must be zero
         exit_code: ServiceExitCode::Win32(0),
         // Only used for pending states, otherwise must be zero

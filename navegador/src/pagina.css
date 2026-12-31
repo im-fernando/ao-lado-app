@@ -100,6 +100,7 @@ h1 svg { width: 18px; height: 18px; }
 #label svg { width: 16px; height: 16px; }
 #cover { display: grid; justify-items: center; gap: 16px; padding: 24px; text-align: center; }
 #cover p { max-width: 44ch; margin: 0; font-size: 1.125rem; }
+#cover #waiting { font-size: 0.9375rem; opacity: 0.8; }
 #cover #choices { display: flex; gap: 12px; }
 #cover #again { background: var(--there); color: var(--on-there); }
 
@@ -179,7 +180,7 @@ body.full #tab.resting { width: 160px; height: 8px; }
 #tab button { display: inline-flex; align-items: center; gap: 6px; min-height: 38px; padding: 0 9px; background: none; font-weight: 400; }
 #tab button:hover, #tab button[aria-pressed='true'] { background: rgb(58 42 6 / 0.16); }
 
-/* Os painéis seguem o claro ou escuro de quem usa, como no app. */
+/* Os painéis seguem o tema escolhido no site; sem escolha, o do computador. */
 #sheet-of-panels { position: fixed; inset: 0; z-index: 2; display: grid; place-items: end center; padding: 12px 12px 84px; }
 body.full #sheet-of-panels { place-items: start center; padding-top: 56px; }
 .panel {
@@ -200,6 +201,8 @@ body.full #sheet-of-panels { place-items: start center; padding-top: 56px; }
   box-shadow: 0 18px 48px rgb(0 0 0 / 0.45);
   color: var(--p-ink);
 }
+:root[data-theme='light'] .panel { color-scheme: light; }
+:root[data-theme='dark'] .panel { color-scheme: dark; }
 .panel h2 { margin: 0 0 12px; font-size: 1.125rem; font-weight: 600; }
 .panel h3 { margin: 16px 0 6px; font-size: 0.9375rem; font-weight: 600; }
 .panel .note { margin: 0 0 12px; color: var(--p-muted); font-size: 13px; }
