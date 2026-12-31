@@ -62,8 +62,95 @@ pub struct Shield {
     pub other: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Ssd,
+    Hdd,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Health {
+    /// O Windows não conta. Não é o mesmo que estar bom.
+    Unknown,
+    Good,
+    /// Ainda funciona, e já dá sinal.
+    Worn,
+    Failing,
+}
+
+/// Um disco de verdade, e não a letra dele.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Drive {
+    pub name: String,
+    pub kind: Kind,
+    pub health: Health,
+    pub bytes: u64,
+    /// Quanto tempo já passou ligado, na vida toda.
+    pub hours: Option<u64>,
+    /// Do SSD: quanto da vida útil já foi, de 0 a 100.
+    pub wear: Option<u64>,
+    /// Quantas vezes o Windows não conseguiu ler ou gravar nele, no último mês.
+    pub errors: u64,
+    /// O do Windows, e quase sempre o do banco.
+    pub system: bool,
+}
+
+/// Uma linha do que o Windows conta: `nome|tipo|saúde|ligação|rotação|tamanho|horas|desgaste|vai
+/// falhar|blocos ruins|outros erros|do sistema`. O que ele não sabe vem vazio.
+pub fn drive_from(line: &str) -> Option<Drive> {
+    let pieces: Vec<_> = line.split('|').map(str::trim).collect();
+    let [name, media, health, bus, spin, bytes, hours, wear, predicts, bad, slow, system] =
+        pieces[..]
+    else {
+        return None;
+    };
+    // Pen drive e HD de levar para casa não são o computador.
+    if bus == "USB" {
+        return None;
+    }
+    let number = |text: &str| text.parse::<u64>().ok();
+    let kind = match (media, bus, number(spin)) {
+        ("SSD", ..) | (_, "NVMe", _) => Kind::Ssd,
+        ("HDD", ..) => Kind::Hdd,
+        // O Windows usa o maior número possível para "não sei".
+        (_, _, Some(speed)) if speed > 0 && speed < 100_000 => Kind::Hdd,
+        _ => Kind::Unknown,
+    };
+    let (bad, slow) = (number(bad).unwrap_or(0), number(slow).unwrap_or(0));
+    let wear = number(wear).filter(|_| kind != Kind::Hdd);
+    let told = match health {
+        "Healthy" => Health::Good,
+        "Warning" => Health::Worn,
+        "Unhealthy" => Health::Failing,
+        _ => Health::Unknown,
+    };
+    // O próprio Windows costuma dizer que está tudo bem até o fim: os sinais valem mais.
+    let signs = if predicts == "1" || bad >= 10 {
+        Health::Failing
+    } else if bad > 0 || slow >= 5 || wear.map_or(false, |w| w >= 90) {
+        Health::Worn
+    } else {
+        Health::Unknown
+    };
+    Some(Drive {
+        name: name.to_owned(),
+        kind,
+        health: told.max(signs),
+        bytes: number(bytes).unwrap_or(0),
+        // Zero é disco que não conta.
+        hours: number(hours).filter(|h| *h > 0),
+        wear,
+        errors: bad + slow,
+        system: system == "1",
+    })
+}
+
 #[derive(Debug, Serialize)]
 pub struct Look {
+    pub drives: Vec<Drive>,
     pub heaps: Vec<Tally>,
     pub starters: Vec<Starter>,
     /// Sem webPosto não há o que liberar.
@@ -80,6 +167,7 @@ pub struct Cleaned {
 
 /// O sistema por baixo.
 pub trait Tuner {
+    fn drives(&mut self) -> Vec<Drive>;
     fn heaps(&mut self) -> Vec<Heap>;
     fn starters(&mut self) -> Vec<Starter>;
     fn switch_starter(&mut self, id: &str, on: bool) -> Result<(), String>;
@@ -91,6 +179,7 @@ pub trait Tuner {
 pub fn look(tuner: &mut dyn Tuner) -> Look {
     let start = Instant::now();
     Look {
+        drives: tuner.drives(),
         heaps: tuner
             .heaps()
             .iter()
@@ -328,6 +417,9 @@ mod tests {
 
     struct Fake(PathBuf);
     impl Tuner for Fake {
+        fn drives(&mut self) -> Vec<Drive> {
+            vec![]
+        }
         fn heaps(&mut self) -> Vec<Heap> {
             vec![
                 Heap {
@@ -447,6 +539,36 @@ mod tests {
         let done = clean(&mut Fake(root.clone()), &all);
         assert_eq!(done, cleaned(0, 0));
         assert!(root.join("importante/nota.xml").exists());
+    }
+
+    #[test]
+    fn diz_o_tipo_e_a_saude_do_disco() {
+        let of = |line: &str| {
+            let d = drive_from(line).unwrap();
+            (d.kind, d.health)
+        };
+        let good = drive_from("KINGSTON|SSD|Healthy|SATA|0|240057409536|9120|12|0|0|0|1").unwrap();
+        assert_eq!((good.kind, good.health), (Kind::Ssd, Health::Good));
+        assert_eq!(
+            (good.hours, good.wear, good.system),
+            (Some(9120), Some(12), true)
+        );
+        // "Healthy" com bloco ruim não está bom.
+        let hd = "SEAGATE|HDD|Healthy|SATA|7200|500107862016|41000||0";
+        assert_eq!(of(&format!("{hd}|0|0|1")), (Kind::Hdd, Health::Good));
+        assert_eq!(of(&format!("{hd}|2|0|1")), (Kind::Hdd, Health::Worn));
+        assert_eq!(of(&format!("{hd}|40|3|1")), (Kind::Hdd, Health::Failing));
+        assert_eq!(of("X|SSD|Healthy|SATA|0|1||95|0|0|0|1").1, Health::Worn);
+        assert_eq!(of("X|SSD|Warning|SATA|0|1||5|1|0|0|1").1, Health::Failing);
+        // Windows antigo, ou controladora que esconde o disco.
+        assert_eq!(
+            of("X|||RAID|4294967295|1||||||"),
+            (Kind::Unknown, Health::Unknown)
+        );
+        assert_eq!(of("X|Unspecified|Healthy|SATA|5400|1||||||").0, Kind::Hdd);
+        assert_eq!(of("X|Unspecified|Healthy|NVMe||1||||||").0, Kind::Ssd);
+        assert!(drive_from("PEN|Unspecified|Healthy|USB||1||||||").is_none());
+        assert!(drive_from("lixo").is_none());
     }
 
     #[test]

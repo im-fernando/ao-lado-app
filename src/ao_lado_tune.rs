@@ -4,8 +4,8 @@ use ao_lado::{
     files::is_windows_path,
     system_command::output,
     tune::{
-        approval, is_approved, is_ours, person, program_of, starter_id, windows_heaps, Heap,
-        Shield, Starter, Tuner,
+        approval, drive_from, is_approved, is_ours, person, program_of, starter_id, windows_heaps,
+        Drive, Heap, Shield, Starter, Tuner,
     },
 };
 use hbb_common::base64::{prelude::BASE64_STANDARD, Engine as _};
@@ -28,6 +28,9 @@ const RUN_32: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run
 const APPROVED: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
 const MENU: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
 const SHIELD: &str = r"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';'on='+[int]((Get-MpComputerStatus).RealTimeProtectionEnabled -eq $true);'free='+[int]((Get-MpPreference).ExclusionPath -contains 'C:\Quality');$a=Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct|?{$_.displayName -notmatch 'Defender'}|select -First 1;if($a){'other='+$a.displayName};exit 0";
+
+/// O que `drive_from` lê. Os erros 7 são blocos ruins; 11, 51, 129 e 153, disco que não respondeu.
+const DRIVES: &str = r"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';$sys=(Get-Partition -DriveLetter $env:SystemDrive[0]).DiskNumber;$ev=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='disk','storahci','stornvme';Id=7,11,51,129,153;StartTime=(Get-Date).AddDays(-30)} -MaxEvents 500);$pre=@(Get-CimInstance -Namespace root/wmi -ClassName MSStorageDriver_FailurePredictStatus);foreach($d in Get-PhysicalDisk){$n=$d.DeviceId;$r=$d|Get-StorageReliabilityCounter;$m=@($ev|?{($_.Properties[0].Value -replace '.*Harddisk(\d+).*','$1') -eq $n});$b=@($m|?{$_.Id -eq 7}).Count;$pnp=(Get-CimInstance Win32_DiskDrive -Filter ('Index='+$n)).PNPDeviceID;$f=[int][bool]($pre|?{$pnp -and $_.InstanceName -like ($pnp+'*') -and $_.PredictFailure});($d.FriendlyName -replace '\|',' '),$d.MediaType,$d.HealthStatus,$d.BusType,$d.SpindleSpeed,$d.Size,$r.PowerOnHours,$r.Wear,$f,$b,($m.Count-$b),[int]($n -eq $sys) -join '|'};exit 0";
 
 pub struct WindowsTuner;
 
@@ -240,6 +243,14 @@ fn label(name: &str) -> String {
 }
 
 impl Tuner for WindowsTuner {
+    fn drives(&mut self) -> Vec<Drive> {
+        powershell(DRIVES)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(drive_from)
+            .collect()
+    }
+
     fn heaps(&mut self) -> Vec<Heap> {
         let people: Vec<_> = profiles().into_iter().map(|(_, folder)| folder).collect();
         windows_heaps(&people, &windows())
