@@ -7,7 +7,7 @@ use crate::{
     clock::Watchmaker,
     database::Script,
     device::{self, Enrollment, Registration},
-    files,
+    files, printer,
     protocol::{device_request, Transport},
     station::{Orders, Report, Station, Watcher},
     tune::{self, Tuner},
@@ -309,7 +309,16 @@ struct Command {
     /// O banco relê o arquivo depois de gravado.
     #[serde(default)]
     apply: bool,
+    #[serde(default)]
+    printer: printer::Order,
+    /// O número que sai no papel de teste, e a hora de lá.
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    when: String,
 }
+
+const ONLY_WINDOWS: &str = "Isto só funciona no Windows.";
 
 pub struct Maintenance<M> {
     path: PathBuf,
@@ -323,6 +332,7 @@ pub struct Maintenance<M> {
     watcher: Option<Watcher<Box<dyn Station>>>,
     updates: Option<Updates>,
     tuner: Option<Box<dyn Tuner>>,
+    printers: Option<printer::Desk>,
     brand: Option<Shelf>,
     watchmaker: Watchmaker,
     clock: Option<ClockFix>,
@@ -344,6 +354,7 @@ impl<M: Machine> Maintenance<M> {
             watcher: None,
             updates: None,
             tuner: None,
+            printers: None,
             brand: None,
             watchmaker: Watchmaker::default(),
             clock: None,
@@ -364,6 +375,13 @@ impl<M: Machine> Maintenance<M> {
     }
 
     /// Sistema em que dá para limpar e escolher o que liga junto.
+    pub fn printing(mut self, printers: Box<dyn printer::Printers>) -> Self {
+        // A entrada de antes de cada conserto fica junto do registro deste computador.
+        let memory = self.path.with_file_name("impressoras.json");
+        self.printers = Some(printer::Desk::new(printers, memory));
+        self
+    }
+
     pub fn tuning(mut self, tuner: Box<dyn Tuner>) -> Self {
         self.tuner = Some(tuner);
         self
@@ -498,6 +516,22 @@ impl<M: Machine> Maintenance<M> {
                 "tune-look" | "tune-clean" | "tune-starter" | "tune-shield" => {
                     self.tune(&command).map(Some)
                 }
+                "printer-look" => match &mut self.printers {
+                    Some(desk) => desk
+                        .look()
+                        .and_then(|look| serde_json::to_string(&look).map_err(|e| e.to_string()))
+                        .map(Some),
+                    None => Err(ONLY_WINDOWS.to_owned()),
+                },
+                "printer-fix" | "printer-test" => match &mut self.printers {
+                    Some(desk) if command.kind == "printer-fix" => desk.fix(&command.printer),
+                    Some(desk) => desk.test(&command.printer.target, &command.code, &command.when),
+                    None => Err(ONLY_WINDOWS.to_owned()),
+                }
+                .map(|text| {
+                    good = text;
+                    None
+                }),
                 _ => Err("O Ao Lado deste computador é antigo e não sabe fazer isto.".to_owned()),
             };
             let ok = done.is_ok();
@@ -532,7 +566,7 @@ impl<M: Machine> Maintenance<M> {
     }
 
     fn tune(&mut self, command: &Command) -> Result<String, String> {
-        let tuner = self.tuner.as_mut().ok_or("Isto só funciona no Windows.")?;
+        let tuner = self.tuner.as_mut().ok_or(ONLY_WINDOWS)?;
         let answer = match command.kind.as_str() {
             "tune-look" => serde_json::to_string(&tune::look(tuner.as_mut())),
             "tune-clean" => serde_json::to_string(&tune::clean(tuner.as_mut(), &command.keys)),

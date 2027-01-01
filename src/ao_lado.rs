@@ -188,6 +188,7 @@ fn maintain() {
             maintenance = maintenance
                 .watching(station)
                 .tuning(Box::new(crate::ao_lado_tune::WindowsTuner))
+                .printing(Box::new(crate::ao_lado_printer::WindowsPrinters))
                 .updating(Box::new(crate::ao_lado_update::WindowsInstaller));
         }
         loop {
