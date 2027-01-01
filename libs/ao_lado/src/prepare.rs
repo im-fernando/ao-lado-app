@@ -18,6 +18,8 @@ const PUMPS: &str = "webpostoleituraautomacao";
 pub struct Order {
     pub hub: Option<Place>,
     pub server: Option<Place>,
+    /// Alguém combinou com a pista. Sem isto, onde já há webPosto não se bate no concentrador.
+    pub sure: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
@@ -156,6 +158,7 @@ pub fn look(
         .any(|s| s.running && s.program.to_lowercase().starts_with(PUMPS));
     let hub = match &order.hub {
         Some(_) if reading => Some(Knock::Busy),
+        Some(_) if facts.folder && !order.sure => None,
         Some(place) => Some(knock(surveyor, place)?),
         None => None,
     };
@@ -260,6 +263,7 @@ mod tests {
         let order = Order {
             hub: place("192.168.1.50", 857),
             server: place("192.168.1.10", 5432),
+            ..Order::default()
         };
         let seen = look(&mut pc, &order, vec![], None).unwrap();
         assert_eq!(seen.hub, Some(Knock::Answers));
@@ -275,7 +279,7 @@ mod tests {
         };
         let order = Order {
             hub: place("192.168.1.50", 857),
-            server: None,
+            ..Order::default()
         };
         let mut pc = fake(vec![reading(true)]);
         let seen = look(&mut pc, &order, vec![], None).unwrap();
@@ -284,6 +288,22 @@ mod tests {
         let mut pc = fake(vec![reading(false)]);
         let seen = look(&mut pc, &order, vec![], None).unwrap();
         assert_eq!(seen.hub, Some(Knock::Answers));
+    }
+
+    #[test]
+    fn onde_ja_ha_webposto_so_bate_com_alguem_de_acordo() {
+        for sure in [false, true] {
+            let mut pc = fake(vec![]);
+            pc.facts.as_mut().unwrap().folder = true;
+            let order = Order {
+                hub: place("192.168.1.50", 857),
+                sure,
+                ..Order::default()
+            };
+            let seen = look(&mut pc, &order, vec![], None).unwrap();
+            assert_eq!(seen.hub, sure.then_some(Knock::Answers));
+            assert_eq!(pc.asked.borrow().len(), usize::from(sure));
+        }
     }
 
     #[test]
@@ -299,7 +319,7 @@ mod tests {
             let mut pc = fake(vec![]);
             let order = Order {
                 hub: place(host, 857),
-                server: None,
+                ..Order::default()
             };
             assert!(look(&mut pc, &order, vec![], None).is_err(), "{host}");
             assert!(pc.asked.borrow().is_empty());
