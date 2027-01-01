@@ -359,9 +359,8 @@ impl<S: Station> Watcher<S> {
                     watched.last_line_at = Some(at.to_owned());
                 }
                 let folded = fold(&line);
-                if let Some(at) = folded.find("versao servico:") {
-                    let version = folded[at + "versao servico:".len()..].trim();
-                    watched.version = Some(version.chars().take(20).collect());
+                if let Some(version) = told_version(part.key, &folded) {
+                    watched.version = Some(version);
                 }
                 let at = watched.last_line_at.clone().unwrap_or_default();
                 note(
@@ -425,7 +424,11 @@ impl<S: Station> Watcher<S> {
             lines,
             pay_port: pay.then(|| pay_port(&root)).flatten(),
             pdv: pdv_config::read(&join(&root, PDV_CONFIG)).map(|config| PdvConfig {
-                version: pdv.and_then(|file| self.version_of(&file)),
+                version: self
+                    .watched
+                    .get("pdv")
+                    .and_then(|watched| watched.version.clone())
+                    .or_else(|| self.version_of(&pdv?)),
                 ..config
             }),
         })
@@ -439,7 +442,10 @@ impl<S: Station> Watcher<S> {
                 return version.clone();
             }
         }
-        let version = self.station.file_version(file);
+        let version = self
+            .station
+            .file_version(file)
+            .and_then(|version| quality_version(&version));
         self.versions
             .insert(file.to_owned(), (changed, version.clone()));
         version
@@ -725,6 +731,36 @@ fn stamp(line: &str) -> Option<&str> {
 }
 
 /// Minúsculas, sem acento: o mesmo programa escreve dos dois jeitos.
+/// Onde cada programa escreve a própria versão. O PDV só a diz na nota que emite.
+fn told_version(part: &str, folded: &str) -> Option<String> {
+    let before = match part {
+        "pumps" => "versao servico:",
+        "fiscal" => "servicoverificaatualizacao - versao atual:",
+        "cloud" => "verificaratualizacao - versao:",
+        "pdv" => "<verproc>",
+        _ => return None,
+    };
+    let at = folded.find(before)? + before.len();
+    quality_version(&folded[at..])
+}
+
+/// "26.06.7.5": ano, mês e o resto. Outro formato é o que o programa traz sem ninguém ter
+/// preenchido ("1.0.0.0"), ou a versão de uma peça dele, e enganaria.
+fn quality_version(text: &str) -> Option<String> {
+    let text = text.trim_start();
+    let end = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let version = text[..end].trim_end_matches('.');
+    let pieces = version
+        .split('.')
+        .map(|piece| piece.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let fits = matches!(pieces[..], [year, month, _] | [year, month, _, _]
+        if (20..100).contains(&year) && (1..=12).contains(&month));
+    (fits && version.len() <= 20).then(|| version.to_owned())
+}
+
 fn fold(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)
@@ -1705,6 +1741,36 @@ mod tests {
         assert!(w.check_pay("firewall", false).is_ok());
         assert_eq!(w.check_pay("antivirus", false).unwrap(), "Nada barrado");
         assert!(w.check_pay("do-futuro", false).is_err());
+    }
+
+    #[test]
+    fn cada_programa_diz_a_versao_do_seu_jeito() {
+        let told = |part: &str, line: &str| told_version(part, &fold(line));
+        assert_eq!(
+            told("fiscal", "x ServicoVerificaAtualizacao - Versao Atual: 26.06.6.4 -> Versao para atualizacao: 26.06.7.5").as_deref(),
+            Some("26.06.6.4")
+        );
+        assert_eq!(
+            told("cloud", "x VerificarAtualizacao - Versao: 26.06.6.4").as_deref(),
+            Some("26.06.6.4")
+        );
+        assert_eq!(
+            told("pdv", "UPDATE nfce SET nfc_ds_xml = '<?xml?><procEmi>0</procEmi><verProc>26.06.7.5</verProc>").as_deref(),
+            Some("26.06.7.5")
+        );
+        assert_eq!(told("pdv", "Versao Layout: 4.00"), None);
+        // O que os arquivos dos programas trazem num posto de verdade, e que não é a versão.
+        for wrong in [
+            "1.0.0.0",
+            "19.5.1.0",
+            "2.12.0.0",
+            "",
+            "26",
+            "26.13.1",
+            "SVRS26.01.1",
+        ] {
+            assert_eq!(quality_version(wrong), None, "{wrong}");
+        }
     }
 
     #[test]
