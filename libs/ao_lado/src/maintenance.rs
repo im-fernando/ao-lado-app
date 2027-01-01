@@ -318,6 +318,7 @@ struct Command {
     when: String,
 }
 
+const PRINTERS_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const ONLY_WINDOWS: &str = "Isto só funciona no Windows.";
 
 pub struct Maintenance<M> {
@@ -333,6 +334,8 @@ pub struct Maintenance<M> {
     updates: Option<Updates>,
     tuner: Option<Box<dyn Tuner>>,
     printers: Option<printer::Desk>,
+    /// Quando se anotou a última configuração boa das impressoras.
+    printers_at: Option<Instant>,
     brand: Option<Shelf>,
     watchmaker: Watchmaker,
     clock: Option<ClockFix>,
@@ -355,6 +358,7 @@ impl<M: Machine> Maintenance<M> {
             updates: None,
             tuner: None,
             printers: None,
+            printers_at: None,
             brand: None,
             watchmaker: Watchmaker::default(),
             clock: None,
@@ -472,6 +476,14 @@ impl<M: Machine> Maintenance<M> {
             self.details_at = Some(now);
         }
         self.results.clear();
+        // Só depois de falar com a API: olhar leva segundos, e quem espera vem antes.
+        let stale = self
+            .printers_at
+            .map_or(true, |at| now.duration_since(at) >= PRINTERS_EVERY);
+        if let Some(desk) = self.printers.as_mut().filter(|_| stale && !answer.fast) {
+            self.printers_at = Some(now);
+            desk.remember();
+        }
         self.watched = answer.watched;
         self.fast = answer.fast;
         for command in answer.commands {

@@ -22,6 +22,32 @@ pub struct Seen {
     pub devices: Vec<Device>,
     /// Toda entrada que já teve impressora, com ela ligada ou não.
     pub ports: Vec<Port>,
+    /// A versão do Windows: compilação e revisão.
+    pub build: u32,
+    pub ubr: u32,
+    /// Os drivers de impressora já instalados.
+    pub drivers: Vec<String>,
+    /// As portas de rede, com o endereço de cada uma.
+    pub nets: Vec<Net>,
+    /// Quem está usando o computador. Com duas pessoas dentro, ninguém.
+    pub user: Option<User>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct Net {
+    pub port: String,
+    pub host: String,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct User {
+    pub sid: String,
+    /// `LegacyDefaultPrinterMode`: 1 é "não troque a padrão sozinho". Sem valor, -1.
+    pub legacy: i64,
+    /// A impressora padrão dela.
+    pub printer: String,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -33,6 +59,9 @@ pub struct Queue {
     pub version: String,
     pub offline: bool,
     pub state: u32,
+    /// O papel de agora, e os que o driver oferece.
+    pub paper: String,
+    pub papers: Vec<String>,
     pub jobs: Vec<RawJob>,
 }
 
@@ -51,6 +80,8 @@ pub struct Device {
     pub name: String,
     pub service: String,
     pub problem: u32,
+    /// O Windows pode desligar para economizar. Nem todo aparelho diz.
+    pub sleeps: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -98,6 +129,54 @@ pub struct Printer {
     /// O que a própria impressora reclama, quando conta.
     pub complaint: Option<&'static str>,
     pub jobs: Vec<Job>,
+    /// O nome da original, quando o Windows criou esta ao mudar o cabo de entrada.
+    pub copy_of: Option<String>,
+    /// Papel de escritório numa impressora que tem bobina: cupom comprido sai pela metade.
+    pub short_paper: Option<ShortPaper>,
+    pub net: Option<NetLook>,
+    /// Foi criada por nós, e dá para desfazer.
+    pub created: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ShortPaper {
+    pub now: String,
+    pub roll: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct NetLook {
+    pub host: String,
+    pub answers: bool,
+}
+
+/// Estava aqui e sumiu do Windows.
+#[derive(Debug, Serialize)]
+pub struct Missing {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    /// Onde pôr de volta. Sem isto, falta ligar a impressora, ou há mais de uma.
+    pub to: Option<String>,
+    pub has_driver: bool,
+}
+
+/// O aparelho que o Windows pode desligar sozinho.
+#[derive(Debug, Serialize)]
+pub struct Nap {
+    pub id: String,
+    pub name: String,
+    pub sleeps: bool,
+    /// Fomos nós que tiramos, e dá para voltar.
+    pub ours: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DefaultPrinter {
+    pub name: String,
+    /// O Windows troca a padrão sozinho.
+    pub wanders: bool,
+    pub ours: bool,
 }
 
 /// Um aparelho com defeito no Windows.
@@ -125,6 +204,11 @@ pub struct Look {
     pub broken: Vec<Broken>,
     /// O cabo conversor que o driver da Prolific recusa.
     pub prolific: bool,
+    pub missing: Vec<Missing>,
+    pub naps: Vec<Nap>,
+    pub default: Option<DefaultPrinter>,
+    /// Uma atualização do Windows que quebrou impressora térmica, sem a correção.
+    pub flawed_windows: bool,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -135,6 +219,8 @@ pub struct Order {
     pub target: String,
     pub port: String,
     pub job: u32,
+    pub host: String,
+    pub on: bool,
 }
 
 /// Uma coisa só, já conferida, que o Windows vai fazer.
@@ -142,12 +228,47 @@ pub struct Order {
 pub enum Act {
     StartSpooler,
     RestartSpooler,
-    Point { queue: String, port: String },
-    Resume { queue: String },
-    Online { queue: String },
-    Drop { queue: String, job: u32 },
-    Enable { device: String },
-    Restart { device: String },
+    Point {
+        queue: String,
+        port: String,
+    },
+    Resume {
+        queue: String,
+    },
+    Online {
+        queue: String,
+    },
+    Drop {
+        queue: String,
+        job: u32,
+    },
+    Enable {
+        device: String,
+    },
+    Restart {
+        device: String,
+    },
+    Create {
+        queue: String,
+        driver: String,
+        port: String,
+    },
+    Remove {
+        queue: String,
+    },
+    /// `value` -1 tira a anotação.
+    Legacy {
+        sid: String,
+        value: i64,
+    },
+    Power {
+        device: String,
+        sleeps: bool,
+    },
+    Address {
+        queue: String,
+        host: String,
+    },
 }
 
 pub trait Printers {
@@ -155,6 +276,10 @@ pub trait Printers {
     fn act(&mut self, act: &Act) -> Result<(), String>;
     /// Manda os bytes como estão, e devolve o número da impressão na fila.
     fn raw(&mut self, queue: &str, bytes: &[u8]) -> Result<u32, String>;
+    /// Há uma impressora atendendo neste endereço? Um só por vez, o que a pessoa informou.
+    fn answers(&self, host: &str) -> bool {
+        answers(host)
+    }
     /// Quanto esperar entre uma olhada e outra.
     fn breath(&self) -> Duration {
         Duration::from_secs(1)
@@ -292,7 +417,12 @@ fn aim(seen: &Seen, queue: &Queue, places: &[Place]) -> Aim {
     // Entrada que outra fila já usa é de outra impressora.
     let free: Vec<_> = places
         .iter()
-        .filter(|p| !paper().any(|q| q.port.eq_ignore_ascii_case(&p.port)))
+        .filter(|p| {
+            !paper().any(|q| {
+                q.port.eq_ignore_ascii_case(&p.port)
+                    && copy_of(seen, q).as_deref() != Some(&queue.name)
+            })
+        })
         .collect();
     if places.is_empty() {
         return Aim::Gone;
@@ -356,13 +486,38 @@ pub fn printer_id(name: &str) -> String {
     starter_id("printer", name)
 }
 
-/// A entrada de antes de cada conserto, pelo nome da impressora. Fica no computador do posto.
+/// O que havia antes de cada conserto, e a última configuração boa. Fica no computador do posto.
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct Memory(HashMap<String, Move>);
+#[serde(default)]
+struct Memory {
+    moves: HashMap<String, Move>,
+    good: HashMap<String, Good>,
+    created: Vec<String>,
+    /// `LegacyDefaultPrinterMode` de antes, pela pessoa.
+    legacy: HashMap<String, i64>,
+    /// Os aparelhos de que tiramos a economia de energia.
+    awake: Vec<String>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Move {
     from: String,
     to: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Good {
+    driver: String,
+    port: String,
+    paper: String,
+    at: u64,
+}
+
+/// Depois disto, foi alguém que tirou de propósito.
+const MISSED_FOR: u64 = 30 * 24 * 60 * 60;
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 impl Memory {
@@ -378,10 +533,29 @@ impl Memory {
     }
 
     fn before(&self, queue: &Queue) -> Option<String> {
-        self.0
+        self.moves
             .get(&queue.name)
             .filter(|last| last.to.eq_ignore_ascii_case(&queue.port))
             .map(|last| last.from.clone())
+    }
+
+    /// Anota as filas que estão certas agora, para saber refazer a que sumir.
+    fn learn(&mut self, seen: &Seen, now: u64) {
+        let places = places(seen);
+        for queue in seen.queues.iter().filter(|q| is_paper(q)) {
+            let fine = aim(seen, queue, &places) == Aim::Live && copy_of(seen, queue).is_none();
+            if fine && !queue.driver.is_empty() {
+                let good = Good {
+                    driver: queue.driver.clone(),
+                    port: queue.port.clone(),
+                    paper: queue.paper.clone(),
+                    at: now,
+                };
+                self.good.insert(queue.name.clone(), good);
+            }
+        }
+        self.good
+            .retain(|_, good| now.saturating_sub(good.at) < MISSED_FOR);
     }
 }
 
@@ -397,7 +571,31 @@ impl Desk {
 
     pub fn look(&mut self) -> Result<Look, String> {
         let seen = self.printers.seen().ok_or(SILENT)?;
-        Ok(report(&seen, &Memory::load(&self.memory)))
+        let mut memory = Memory::load(&self.memory);
+        let look = self.report(&seen, &memory);
+        memory.learn(&seen, now());
+        memory.save(&self.memory);
+        Ok(look)
+    }
+
+    /// Uma vez por dia, sem ninguém pedir: só olha e anota.
+    pub fn remember(&mut self) {
+        if let Some(seen) = self.printers.seen().filter(|s| s.spooler == "Running") {
+            let mut memory = Memory::load(&self.memory);
+            memory.learn(&seen, now());
+            memory.save(&self.memory);
+        }
+    }
+
+    fn report(&self, seen: &Seen, memory: &Memory) -> Look {
+        let mut look = report(seen, memory);
+        for printer in &mut look.printers {
+            printer.net = net_of(seen, &printer.port).map(|net| NetLook {
+                answers: self.printers.answers(&net.host),
+                host: net.host.clone(),
+            });
+        }
+        look
     }
 
     /// Confere de novo antes de mexer: entre a pessoa olhar e mandar, alguém pode ter mudado o cabo.
@@ -413,12 +611,21 @@ impl Desk {
                     .ok_or_else(|| "O serviço de impressão não voltou".to_owned());
             }
             "device" => return self.device(&seen, &order.target),
+            "create" => return self.create(&seen, &order.target),
+            "default" => return self.keep_default(&seen, order.on),
+            "power" => return self.power(&seen, &order.target, order.on),
             _ => {}
         }
         let queue = find(&seen, &order.target)?;
         let name = queue.name.clone();
         match order.action.as_str() {
             "port" => self.point(&seen, queue, &order.port),
+            "back" => match Memory::load(&self.memory).before(queue) {
+                Some(port) => self.point(&seen, queue, &port),
+                None => Err("Não há o que desfazer nesta impressora".to_owned()),
+            },
+            "address" => self.address(queue, &order.host),
+            "remove" => self.remove(&name),
             "resume" => {
                 self.printers.act(&Act::Resume {
                     queue: name.clone(),
@@ -499,13 +706,14 @@ impl Desk {
     fn point(&mut self, seen: &Seen, queue: &Queue, port: &str) -> Result<String, String> {
         let mut memory = Memory::load(&self.memory);
         let (name, from) = (queue.name.clone(), queue.port.clone());
-        if usb_port(&from).is_none() || usb_port(port).is_none() {
-            return Err("Daqui só se troca uma entrada USB por outra.".to_owned());
-        }
         if from.eq_ignore_ascii_case(port) {
             return Ok(format!("A {name} já manda para a {port}"));
         }
         let back = memory.before(queue).as_deref() == Some(port);
+        // Voltar atrás vale para rede também. De resto, só uma entrada USB por outra.
+        if !back && (usb_port(&from).is_none() || usb_port(port).is_none()) {
+            return Err("Daqui só se troca uma entrada USB por outra.".to_owned());
+        }
         let live = places(seen)
             .iter()
             .any(|p| p.port.eq_ignore_ascii_case(port));
@@ -526,9 +734,170 @@ impl Desk {
             from: from.clone(),
             to: port.to_owned(),
         };
-        memory.0.insert(name.clone(), last);
+        memory.moves.insert(name.clone(), last);
         memory.save(&self.memory);
         Ok(format!("Troquei a {name} da {from} para a {port}"))
+    }
+
+    /// Só a impressora que já esteve aqui, com o driver que já está no Windows.
+    fn create(&mut self, seen: &Seen, target: &str) -> Result<String, String> {
+        let mut memory = Memory::load(&self.memory);
+        let found = missing(seen, &memory)
+            .into_iter()
+            .find(|m| m.id == target)
+            .ok_or(CHANGED)?;
+        if !found.has_driver {
+            return Err("O driver dela não está mais no Windows. Instale de novo.".to_owned());
+        }
+        let port = found
+            .to
+            .ok_or("Não dá para saber em que entrada ela está. Ligue só ela e confira de novo.")?;
+        let name = found.name;
+        self.printers.act(&Act::Create {
+            queue: name.clone(),
+            driver: found.driver,
+            port: port.clone(),
+        })?;
+        self.until(|seen| {
+            queue_of(seen, &name).map_or(false, |q| q.port.eq_ignore_ascii_case(&port))
+        })
+        .ok_or("O Windows não aceitou criar a impressora")?;
+        memory.created.push(name.clone());
+        memory.save(&self.memory);
+        Ok(format!("Pus a {name} de volta, na {port}"))
+    }
+
+    fn remove(&mut self, name: &str) -> Result<String, String> {
+        let mut memory = Memory::load(&self.memory);
+        if !memory.created.iter().any(|made| made == name) {
+            return Err("Daqui só se tira a impressora que o Ao Lado criou.".to_owned());
+        }
+        self.printers.act(&Act::Remove {
+            queue: name.to_owned(),
+        })?;
+        self.until(|seen| queue_of(seen, name).is_none())
+            .ok_or("O Windows não tirou a impressora")?;
+        memory.created.retain(|made| made != name);
+        // Senão ela apareceria como sumida na hora.
+        memory.good.remove(name);
+        memory.save(&self.memory);
+        Ok(format!("Tirei a {name} que tinha criado"))
+    }
+
+    /// `keep`: a padrão fica a que a pessoa escolheu. Sem ele, volta ao que era.
+    fn keep_default(&mut self, seen: &Seen, keep: bool) -> Result<String, String> {
+        let user = seen.user.clone().filter(|u| is_person(&u.sid)).ok_or(
+            "Não dá para saber quem está usando o computador. Entre no Windows com uma pessoa só.",
+        )?;
+        let mut memory = Memory::load(&self.memory);
+        let value = if keep {
+            1
+        } else {
+            *memory
+                .legacy
+                .get(&user.sid)
+                .ok_or("Não há o que desfazer aqui")?
+        };
+        if user.legacy != value {
+            self.printers.act(&Act::Legacy {
+                sid: user.sid.clone(),
+                value,
+            })?;
+            self.until(|seen| seen.user.as_ref().map_or(false, |u| u.legacy == value))
+                .ok_or("O Windows não guardou a mudança")?;
+        }
+        if keep && user.legacy != 1 {
+            memory.legacy.insert(user.sid, user.legacy);
+        } else if !keep {
+            memory.legacy.remove(&user.sid);
+        }
+        memory.save(&self.memory);
+        Ok(if keep {
+            "O Windows não troca mais a impressora padrão sozinho"
+        } else {
+            "O Windows voltou a cuidar da impressora padrão"
+        }
+        .to_owned())
+    }
+
+    /// Só a impressora: o plano de energia do computador fica como está.
+    fn power(&mut self, seen: &Seen, target: &str, sleeps: bool) -> Result<String, String> {
+        let device = seen
+            .devices
+            .iter()
+            .find(|d| is_printer(d) && printer_id(&d.id) == target)
+            .ok_or(CHANGED)?;
+        let mut memory = Memory::load(&self.memory);
+        let ours = memory.awake.contains(&device.id);
+        let was = device
+            .sleeps
+            .ok_or("O Windows não deixa mudar a energia deste aparelho")?;
+        if sleeps && !ours {
+            return Err("Não há o que desfazer aqui".to_owned());
+        }
+        let id = device.id.clone();
+        if was != sleeps {
+            self.printers.act(&Act::Power {
+                device: id.clone(),
+                sleeps,
+            })?;
+            self.until(|seen| {
+                seen.devices
+                    .iter()
+                    .any(|d| d.id == id && d.sleeps == Some(sleeps))
+            })
+            .ok_or("O Windows não guardou a mudança")?;
+        }
+        memory.awake.retain(|known| *known != id);
+        if !sleeps && was {
+            memory.awake.push(id);
+        }
+        memory.save(&self.memory);
+        Ok(if sleeps {
+            "O Windows voltou a poder desligar a impressora para economizar"
+        } else {
+            "O Windows não desliga mais a impressora para economizar"
+        }
+        .to_owned())
+    }
+
+    /// O endereço que a pessoa leu na impressora. Só vale se alguém atender nele.
+    fn address(&mut self, queue: &Queue, host: &str) -> Result<String, String> {
+        let host = local_address(host).ok_or("Este endereço não é da rede do posto.")?;
+        let (name, from) = (queue.name.clone(), queue.port.clone());
+        if usb_port(&from).is_some() || from.to_lowercase().starts_with("com") {
+            return Err("Esta impressora não é de rede.".to_owned());
+        }
+        if !self.printers.answers(&host) {
+            return Err(format!(
+                "Nenhuma impressora atende em {host}. Confira o número no papel de teste dela."
+            ));
+        }
+        let mut memory = Memory::load(&self.memory);
+        self.printers.act(&Act::Address {
+            queue: name.clone(),
+            host: host.clone(),
+        })?;
+        let mut to = String::new();
+        let moved = |seen: &Seen| {
+            queue_of(seen, &name)
+                .and_then(|q| net_of(seen, &q.port))
+                .filter(|net| net.host == host)
+                .map(|net| net.port.clone())
+        };
+        for _ in 0..4 {
+            if let Some(port) = self.printers.seen().as_ref().and_then(moved) {
+                to = port;
+                break;
+            }
+            std::thread::sleep(self.printers.breath());
+        }
+        if to.is_empty() {
+            return Err("O Windows não aceitou o endereço novo".to_owned());
+        }
+        memory.moves.insert(name.clone(), Move { from, to });
+        memory.save(&self.memory);
+        Ok(format!("A {name} agora imprime em {host}"))
     }
 
     fn drop_job(&mut self, queue: &str, job: u32) -> Result<(), String> {
@@ -564,6 +933,122 @@ fn find<'a>(seen: &'a Seen, id: &str) -> Result<&'a Queue, String> {
         .iter()
         .find(|q| is_paper(q) && printer_id(&q.name) == id)
         .ok_or_else(|| CHANGED.to_owned())
+}
+
+/// `ELGIN i9 (Cópia 1)`: o que o Windows cria quando o cabo muda de entrada.
+fn copy_of(seen: &Seen, queue: &Queue) -> Option<String> {
+    let inside = queue.name.trim_end().strip_suffix(')')?;
+    let (base, mark) = inside.rsplit_once('(')?;
+    let mark = plain(&mark.replace(['ó', 'Ó'], "o"));
+    let number = ["copiar", "copia", "copy"]
+        .iter()
+        .find_map(|word| mark.strip_prefix(word))?;
+    let base = base.trim_end();
+    (number.bytes().all(|b| b.is_ascii_digit())
+        && seen
+            .queues
+            .iter()
+            .any(|q| q.name == base && q.driver == queue.driver))
+    .then(|| base.to_owned())
+}
+
+/// As que estavam certas há pouco e não aparecem mais.
+fn missing(seen: &Seen, memory: &Memory) -> Vec<Missing> {
+    if seen.spooler != "Running" {
+        return vec![];
+    }
+    let gone: Vec<_> = memory
+        .good
+        .iter()
+        .filter(|(name, _)| queue_of(seen, name).is_none())
+        .collect();
+    let places = places(seen);
+    let free: Vec<_> = places
+        .iter()
+        .filter(|p| {
+            !seen
+                .queues
+                .iter()
+                .any(|q| q.port.eq_ignore_ascii_case(&p.port))
+        })
+        .collect();
+    let mut found: Vec<_> = gone
+        .iter()
+        .map(|(name, good)| Missing {
+            id: printer_id(name),
+            name: (*name).clone(),
+            driver: good.driver.clone(),
+            // Uma sumida e uma entrada sem dona: só pode ser ela.
+            to: match free[..] {
+                [one] if gone.len() == 1 => Some(one.port.clone()),
+                _ => None,
+            },
+            has_driver: seen.drivers.iter().any(|driver| *driver == good.driver),
+        })
+        .collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
+fn net_of<'a>(seen: &'a Seen, port: &str) -> Option<&'a Net> {
+    seen.nets
+        .iter()
+        .find(|net| net.port.eq_ignore_ascii_case(port) && !net.host.is_empty())
+}
+
+/// Só endereço de rede de dentro: daqui não se bate em porta da internet.
+fn local_address(text: &str) -> Option<String> {
+    let address: std::net::Ipv4Addr = text.trim().parse().ok()?;
+    let [.., last] = address.octets();
+    (address.is_private() && last != 0 && last != 255).then(|| address.to_string())
+}
+
+/// 9100 é onde impressora de rede atende.
+fn answers(host: &str) -> bool {
+    let Some(address) = local_address(host).and_then(|h| h.parse().ok()) else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::new(address, 9100),
+        Duration::from_secs(2),
+    )
+    .is_ok()
+}
+
+fn is_person(sid: &str) -> bool {
+    sid.strip_prefix("S-1-5-21-").map_or(false, |rest| {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    })
+}
+
+fn short_paper(queue: &Queue) -> Option<ShortPaper> {
+    let now = plain(&queue.paper.replace(['í', 'Í'], "i"));
+    let office = ["a4", "letter", "carta", "legal", "oficio"]
+        .iter()
+        .any(|name| now.starts_with(name));
+    let roll = queue.papers.iter().find(|name| {
+        let name = name.to_lowercase();
+        [
+            "roll", "bobina", "receipt", "80mm", "80 mm", "80 x", "80x", "58mm", "58 mm", "58 x",
+            "58x",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
+    })?;
+    office.then(|| ShortPaper {
+        now: queue.paper.clone(),
+        roll: roll.clone(),
+    })
+}
+
+/// As atualizações de agosto a outubro de 2026 quebraram driver RAW e Generic / Text Only. A
+/// KB5127648, de 13/10/2026, conserta. A faixa é a das duas: não prova que é esta a causa.
+fn flawed_windows(build: u32, ubr: u32) -> bool {
+    match build {
+        26100 | 26200 => (9168..9711).contains(&ubr),
+        26300 => ubr < 9711,
+        _ => false,
+    }
 }
 
 fn fixable(device: &Device) -> bool {
@@ -604,6 +1089,10 @@ fn report(seen: &Seen, memory: &Memory) -> Look {
                     stuck: job.mask & JOB_TROUBLE != 0 || job.minutes >= JOB_LATE,
                 })
                 .collect(),
+            copy_of: copy_of(seen, queue),
+            short_paper: short_paper(queue),
+            net: None,
+            created: memory.created.contains(&queue.name),
         })
         .collect();
     Look {
@@ -622,6 +1111,31 @@ fn report(seen: &Seen, memory: &Memory) -> Look {
             })
             .collect(),
         prolific: seen.devices.iter().any(refused_by_prolific),
+        missing: missing(seen, memory),
+        naps: seen
+            .devices
+            .iter()
+            .filter(|d| is_printer(d) && d.problem == 0)
+            .filter_map(|d| {
+                let (sleeps, ours) = (d.sleeps?, memory.awake.contains(&d.id));
+                (sleeps || ours).then(|| Nap {
+                    id: printer_id(&d.id),
+                    name: d.name.clone(),
+                    sleeps,
+                    ours,
+                })
+            })
+            .collect(),
+        default: seen
+            .user
+            .as_ref()
+            .filter(|u| is_person(&u.sid))
+            .map(|u| DefaultPrinter {
+                name: u.printer.clone(),
+                wanders: u.legacy != 1,
+                ours: memory.legacy.contains_key(&u.sid),
+            }),
+        flawed_windows: flawed_windows(seen.build, seen.ubr),
     }
 }
 
@@ -650,7 +1164,7 @@ const START: &str = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;";
 /// O que `Seen` lê. O nome do documento e de quem mandou ficam lá: podem ser de cliente.
 pub fn look_script() -> String {
     format!(
-        r"{START}$ErrorActionPreference='SilentlyContinue';$dv=@(Get-CimInstance Win32_PnPEntity|?{{$_.DeviceID -like 'USBPRINT\*' -or $_.Service -eq 'usbprint' -or $_.DeviceID -like '*VID_067B*' -or ($_.DeviceID -like 'USB\*' -and $_.ConfigManagerErrorCode -ne 0)}}|%{{[ordered]@{{id=[string]$_.DeviceID;name=[string]$_.Name;service=[string]$_.Service;problem=[int]$_.ConfigManagerErrorCode}}}});$pt=@(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceClasses\{{28d78fad-5a12-11d1-ae5b-0000f803a8c2}}'|%{{$d=(Get-ItemProperty -LiteralPath $_.PSPath).DeviceInstance;$p=Get-ItemProperty -LiteralPath ($_.PSPath+'\#\Device Parameters');if($d -and $p.'Port Number'){{$b=$p.'Base Name';if(!$b){{$b='USB'}};[ordered]@{{port=('{{0}}{{1:000}}' -f $b,[int]$p.'Port Number');device=[string]$d}}}}}});$vr=@{{}};Get-PrinterDriver|%{{$n=[uint64]$_.DriverVersion;$vr[[string]$_.Name]=((48,32,16,0|%{{($n -shr $_) -band 65535}}) -join '.')}};$jb=@(Get-CimInstance Win32_PrintJob);$qu=@(Get-CimInstance Win32_Printer|%{{$q=[string]$_.Name;[ordered]@{{name=$q;port=[string]$_.PortName;driver=[string]$_.DriverName;version=[string]$vr[[string]$_.DriverName];offline=[bool]$_.WorkOffline;state=[uint32]$_.PrinterState;jobs=@($jb|?{{($_.Name -replace ', \d+$','') -ceq $q}}|%{{[ordered]@{{id=[uint32]$_.JobId;mask=[uint32]$_.StatusMask;minutes=$(if($_.TimeSubmitted){{[int]((Get-Date)-$_.TimeSubmitted).TotalMinutes}}else{{0}})}}}})}}}});ConvertTo-Json -Depth 5 -Compress ([ordered]@{{spooler=[string](Get-Service -Name Spooler).Status;queues=$qu;devices=$dv;ports=$pt}});exit 0"
+        r"{START}$ErrorActionPreference='SilentlyContinue';$pw=@{{}};Get-CimInstance -Namespace root/wmi -ClassName MSPower_DeviceEnable|%{{$pw[(([string]$_.InstanceName) -replace '_\d+$','').ToUpper()]=[bool]$_.Enable}};$dv=@(Get-CimInstance Win32_PnPEntity|?{{$_.DeviceID -like 'USBPRINT\*' -or $_.Service -eq 'usbprint' -or $_.DeviceID -like '*VID_067B*' -or ($_.DeviceID -like 'USB\*' -and $_.ConfigManagerErrorCode -ne 0)}}|%{{[ordered]@{{id=[string]$_.DeviceID;name=[string]$_.Name;service=[string]$_.Service;problem=[int]$_.ConfigManagerErrorCode;sleeps=$pw[([string]$_.DeviceID).ToUpper()]}}}});$pt=@(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceClasses\{{28d78fad-5a12-11d1-ae5b-0000f803a8c2}}'|%{{$d=(Get-ItemProperty -LiteralPath $_.PSPath).DeviceInstance;$p=Get-ItemProperty -LiteralPath ($_.PSPath+'\#\Device Parameters');if($d -and $p.'Port Number'){{$b=$p.'Base Name';if(!$b){{$b='USB'}};[ordered]@{{port=('{{0}}{{1:000}}' -f $b,[int]$p.'Port Number');device=[string]$d}}}}}});$vr=@{{}};$dr=@();Get-PrinterDriver|%{{$dr+=[string]$_.Name;$n=[uint64]$_.DriverVersion;$vr[[string]$_.Name]=((48,32,16,0|%{{($n -shr $_) -band 65535}}) -join '.')}};$jb=@(Get-CimInstance Win32_PrintJob);$pc=@{{}};Get-CimInstance Win32_PrinterConfiguration|%{{$pc[[string]$_.Name]=[string]$_.PaperSize}};$nt=@(Get-PrinterPort|?{{$_.PrinterHostAddress}}|%{{[ordered]@{{port=[string]$_.Name;host=[string]$_.PrinterHostAddress}}}});$cv=Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion';$sd=@(Get-CimInstance Win32_Process|?{{$_.Name -eq 'explorer.exe'}}|%{{[string]($_|Invoke-CimMethod -MethodName GetOwnerSid).Sid}}|Sort-Object -Unique);$us=$null;if($sd.Count -eq 1 -and $sd[0]){{$w=Get-ItemProperty -LiteralPath ('Registry::HKEY_USERS\'+$sd[0]+'\Software\Microsoft\Windows NT\CurrentVersion\Windows');$us=[ordered]@{{sid=$sd[0];legacy=$(if($null -eq $w.LegacyDefaultPrinterMode){{-1}}else{{[int64]$w.LegacyDefaultPrinterMode}});printer=(([string]$w.Device) -split ',')[0]}}}};$qu=@(Get-CimInstance Win32_Printer|%{{$q=[string]$_.Name;[ordered]@{{name=$q;port=[string]$_.PortName;driver=[string]$_.DriverName;version=[string]$vr[[string]$_.DriverName];offline=[bool]$_.WorkOffline;state=[uint32]$_.PrinterState;paper=[string]$pc[$q];papers=@($_.PrinterPaperNames|?{{$_}}|%{{[string]$_}});jobs=@($jb|?{{($_.Name -replace ', \d+$','') -ceq $q}}|%{{[ordered]@{{id=[uint32]$_.JobId;mask=[uint32]$_.StatusMask;minutes=$(if($_.TimeSubmitted){{[int]((Get-Date)-$_.TimeSubmitted).TotalMinutes}}else{{0}})}}}})}}}});ConvertTo-Json -Depth 5 -Compress ([ordered]@{{spooler=[string](Get-Service -Name Spooler).Status;queues=$qu;devices=$dv;ports=$pt;build=[uint32]$cv.CurrentBuild;ubr=[uint32]$cv.UBR;drivers=$dr;nets=$nt;user=$us}});exit 0"
     )
 }
 
@@ -701,6 +1215,41 @@ pub fn act_script(act: &Act) -> String {
             "$d={};try{{Disable-PnpDevice -InstanceId $d -Confirm:$false}}finally{{Enable-PnpDevice -InstanceId $d -Confirm:$false}};",
             hidden(device)
         ),
+        Act::Create {
+            queue,
+            driver,
+            port,
+        } => format!(
+            "Add-Printer -Name {} -DriverName {} -PortName {};",
+            hidden(queue),
+            hidden(driver),
+            hidden(port)
+        ),
+        Act::Remove { queue } => format!(
+            "$n={};$q=@(Get-Printer|?{{$_.Name -ceq $n}});if($q.Count -ne 1){{exit 1}};$q|Remove-Printer -Confirm:$false;",
+            hidden(queue)
+        ),
+        Act::Legacy { sid, value } => {
+            let key = format!(
+                "$k='Registry::HKEY_USERS\\'+{}+'\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows';",
+                hidden(sid)
+            );
+            if *value < 0 {
+                format!("{key}Remove-ItemProperty -LiteralPath $k -Name LegacyDefaultPrinterMode;")
+            } else {
+                format!("{key}New-ItemProperty -LiteralPath $k -Name LegacyDefaultPrinterMode -PropertyType DWord -Value {value} -Force|Out-Null;")
+            }
+        }
+        Act::Power { device, sleeps } => format!(
+            "$d={};$q=@(Get-CimInstance -Namespace root/wmi -ClassName MSPower_DeviceEnable|?{{(([string]$_.InstanceName) -replace '_\\d+$','') -eq $d}});if($q.Count -ne 1){{exit 1}};$q[0]|Set-CimInstance -Property @{{Enable=${sleeps}}};",
+            hidden(device)
+        ),
+        // Sem consultar o estado pela rede, que é o que faz aparecer offline sem estar.
+        Act::Address { queue, host } => format!(
+            "$n={};$h={};$q=@(Get-Printer|?{{$_.Name -ceq $n}});if($q.Count -ne 1){{exit 1}};$p='IP_'+$h;if(-not @(Get-PrinterPort|?{{$_.Name -eq $p}}).Count){{Add-PrinterPort -Name $p -PrinterHostAddress $h}};$q|Set-Printer -PortName $p;",
+            hidden(queue),
+            hidden(host)
+        ),
     };
     format!("{START}$ErrorActionPreference='Stop';try{{{body}'feito'}}catch{{exit 1}};exit 0")
 }
@@ -726,7 +1275,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             service: "usbprint".into(),
-            problem: 0,
+            ..Device::default()
         }
     }
     fn port(port: &str, device: &str) -> Port {
@@ -741,6 +1290,7 @@ mod tests {
             queues,
             devices,
             ports,
+            ..Seen::default()
         }
     }
     fn aims(seen: &Seen) -> Vec<Aim> {
@@ -787,7 +1337,7 @@ mod tests {
         assert!(look.prolific && look.printers[0].jobs[0].stuck);
         // Nome do documento e de quem mandou nem são pedidos.
         let script = look_script();
-        assert!(!script.contains("Document") && !script.contains("Owner"));
+        assert!(!script.contains("$_.Document") && !script.contains("$_.Owner"));
         // Aspas duplas se perderiam no caminho até o programa.
         assert!(!script.contains('"') && !act_script(&Act::RestartSpooler).contains('"'));
     }
@@ -938,6 +1488,36 @@ mod tests {
                 }
                 Act::Resume { .. } => w.seen.queues[0].state = 0,
                 Act::Online { .. } => w.seen.queues[0].offline = false,
+                Act::Create {
+                    queue,
+                    port,
+                    driver,
+                } => w.seen.queues.push(Queue {
+                    name: queue.clone(),
+                    port: port.clone(),
+                    driver: driver.clone(),
+                    ..Queue::default()
+                }),
+                Act::Remove { queue } => w.seen.queues.retain(|q| q.name != *queue),
+                Act::Legacy { value, .. } => {
+                    if let Some(user) = &mut w.seen.user {
+                        user.legacy = *value;
+                    }
+                }
+                Act::Power { device, sleeps } => {
+                    for d in w.seen.devices.iter_mut().filter(|d| d.id == *device) {
+                        d.sleeps = Some(*sleeps);
+                    }
+                }
+                Act::Address { queue, host } => {
+                    w.seen.nets.push(Net {
+                        port: format!("IP_{host}"),
+                        host: host.clone(),
+                    });
+                    for q in w.seen.queues.iter_mut().filter(|q| q.name == *queue) {
+                        q.port = format!("IP_{host}");
+                    }
+                }
                 Act::Enable { device } | Act::Restart { device } => {
                     for d in w.seen.devices.iter_mut().filter(|d| d.id == *device) {
                         d.problem = 0;
@@ -957,6 +1537,9 @@ mod tests {
                 });
             }
             Ok(55)
+        }
+        fn answers(&self, host: &str) -> bool {
+            host == "192.168.0.77"
         }
         fn breath(&self) -> Duration {
             Duration::ZERO
@@ -1084,6 +1667,195 @@ mod tests {
     }
 
     #[test]
+    fn a_original_toma_a_entrada_da_copia() {
+        for mark in ["(Cópia 1)", "(Copiar 1)", "(Copy 2)"] {
+            let copy = format!("ELGIN i9 {mark}");
+            let case = seen(
+                vec![queue("ELGIN i9", "USB001"), queue(&copy, "USB003")],
+                vec![device(r"USBPRINT\ELGINI9\7&2A&0&USB003", "ELGIN i9")],
+                vec![],
+            );
+            let look = report(&case, &Memory::default());
+            assert_eq!(look.printers[0].aim, moved("USB003"), "{mark}");
+            assert_eq!(look.printers[1].copy_of.as_deref(), Some("ELGIN i9"));
+        }
+        // Duas iguais ligadas de verdade: caixa e cozinha. A pessoa escolhe.
+        let case = seen(
+            vec![
+                queue("ELGIN i9", "USB001"),
+                queue("ELGIN i9 (Cópia 1)", "USB003"),
+            ],
+            vec![
+                device(r"USBPRINT\ELGINI9\7&2A&0&USB003", "ELGIN i9"),
+                device(r"USBPRINT\ELGINI9\7&2B&0&USB004", "ELGIN i9"),
+            ],
+            vec![],
+        );
+        assert_eq!(aims(&case)[0], Aim::Choose);
+        // Nome com parênteses que não é cópia, e cópia de outra coisa.
+        for name in ["ELGIN i9(USB)", "HP (Cópia 1)", "ELGIN i9 (Copiadora)"] {
+            let case = seen(
+                vec![queue("ELGIN i9", "USB001"), queue(name, "USB003")],
+                vec![],
+                vec![],
+            );
+            assert_eq!(
+                report(&case, &Memory::default()).printers[1].copy_of,
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn refaz_a_que_sumiu_com_o_mesmo_nome_e_desfaz() {
+        let mut first = queue("ELGIN i9", "USB003");
+        first.driver = "ELGIN i9 Driver".into();
+        let mut case = seen(
+            vec![first],
+            vec![device(r"USBPRINT\ELGINI9\7&2A&0&USB003", "ELGIN i9")],
+            vec![],
+        );
+        case.drivers = vec!["ELGIN i9 Driver".into()];
+        let (mut desk, windows) = desk("sumiu", case);
+        desk.remember();
+        windows.borrow_mut().seen.queues.clear();
+        let look = desk.look().unwrap();
+        assert_eq!(look.missing[0].name, "ELGIN i9");
+        assert_eq!(look.missing[0].to.as_deref(), Some("USB003"));
+        desk.fix(&order("create", "ELGIN i9")).unwrap();
+        let look = desk.look().unwrap();
+        assert!(look.missing.is_empty() && look.printers[0].created);
+        assert_eq!(look.printers[0].driver, "ELGIN i9 Driver");
+        desk.fix(&order("remove", "ELGIN i9")).unwrap();
+        assert!(windows.borrow().seen.queues.is_empty());
+        assert!(desk.look().unwrap().missing.is_empty());
+    }
+
+    #[test]
+    fn nao_inventa_impressora_nem_tira_a_dos_outros() {
+        let mut q = queue("ELGIN i9", "USB003");
+        q.driver = "Driver".into();
+        let here = || device(r"USBPRINT\ELGINI9\7&2A&0&USB003", "ELGIN i9");
+        let (mut desk, windows) = desk("inventa", seen(vec![q], vec![here()], vec![]));
+        desk.remember();
+        assert!(desk.fix(&order("remove", "ELGIN i9")).is_err());
+        assert!(desk.fix(&order("create", "Nunca vista")).is_err());
+        // Sem o driver, e sem a impressora ligada, não se cria nada.
+        windows.borrow_mut().seen.queues.clear();
+        assert!(desk.fix(&order("create", "ELGIN i9")).is_err());
+        windows.borrow_mut().seen.drivers = vec!["Driver".into()];
+        windows.borrow_mut().seen.devices.clear();
+        assert!(desk.fix(&order("create", "ELGIN i9")).is_err());
+        assert!(windows.borrow().acts.is_empty());
+        // Sumiu há mais de um mês: foi alguém que tirou.
+        let mut memory = Memory::default();
+        memory.good.insert(
+            "Velha".into(),
+            Good {
+                driver: "x".into(),
+                port: "USB001".into(),
+                paper: String::new(),
+                at: 1,
+            },
+        );
+        memory.learn(&Seen::default(), now());
+        assert!(memory.good.is_empty());
+    }
+
+    #[test]
+    fn padrao_e_energia_guardam_o_que_era() {
+        let mut printer = device(I9, "ELGIN i9");
+        printer.sleeps = Some(true);
+        let mut case = seen(vec![], vec![printer], vec![]);
+        case.user = Some(User {
+            sid: "S-1-5-21-1-2-3-1001".into(),
+            legacy: -1,
+            printer: "HP".into(),
+        });
+        let (mut desk, windows) = desk("padrao", case);
+        let on = |action: &str, target: &str, on| Order {
+            on,
+            ..order(action, target)
+        };
+        // Desfazer sem ter feito não inventa valor.
+        assert!(desk.fix(&on("default", "", false)).is_err());
+        assert!(desk.fix(&on("power", I9, true)).is_err());
+        desk.fix(&on("default", "", true)).unwrap();
+        desk.fix(&on("default", "", true)).unwrap();
+        desk.fix(&on("power", I9, false)).unwrap();
+        let look = desk.look().unwrap();
+        let default = look.default.unwrap();
+        assert!(!default.wanders && default.ours && default.name == "HP");
+        assert!(!look.naps[0].sleeps && look.naps[0].ours);
+        desk.fix(&on("default", "", false)).unwrap();
+        desk.fix(&on("power", I9, true)).unwrap();
+        let w = windows.borrow();
+        assert_eq!(w.seen.user.as_ref().unwrap().legacy, -1);
+        assert_eq!(w.seen.devices[0].sleeps, Some(true));
+        assert_eq!(w.acts.len(), 4);
+        assert!(!is_person("S-1-5-18") && !is_person("S-1-5-21-1'; calc"));
+    }
+
+    #[test]
+    fn so_troca_para_endereco_que_atende_na_rede_de_dentro() {
+        let mut case = seen(vec![queue("Cozinha", "IP_192.168.0.20")], vec![], vec![]);
+        case.nets = vec![Net {
+            port: "IP_192.168.0.20".into(),
+            host: "192.168.0.20".into(),
+        }];
+        let (mut desk, windows) = desk("rede", case);
+        let net = desk.look().unwrap().printers.remove(0).net.unwrap();
+        assert!(!net.answers && net.host == "192.168.0.20");
+        let to = |host: &str| Order {
+            host: host.into(),
+            ..order("address", "Cozinha")
+        };
+        for wrong in [
+            "8.8.8.8",
+            "127.0.0.1",
+            "192.168.0.255",
+            "192.168.0",
+            "x",
+            "192.168.0.21",
+        ] {
+            assert!(desk.fix(&to(wrong)).is_err(), "{wrong}");
+        }
+        assert!(windows.borrow().acts.is_empty());
+        desk.fix(&to("192.168.0.77")).unwrap();
+        let printer = desk.look().unwrap().printers.remove(0);
+        assert!(printer.net.unwrap().answers);
+        assert_eq!(printer.before.as_deref(), Some("IP_192.168.0.20"));
+        desk.fix(&order("back", "Cozinha")).unwrap();
+        assert_eq!(windows.borrow().seen.queues[0].port, "IP_192.168.0.20");
+    }
+
+    #[test]
+    fn avisa_o_windows_com_defeito_e_o_papel_curto() {
+        for (build, ubr, bad) in [
+            (26100, 9168, true),
+            (26200, 9710, true),
+            (26200, 9711, false),
+            (26100, 9167, false),
+            (26300, 9000, true),
+            (26300, 9711, false),
+            (19045, 9300, false),
+        ] {
+            assert_eq!(flawed_windows(build, ubr), bad, "{build}.{ubr}");
+        }
+        let mut q = queue("MP-4200", "USB001");
+        q.paper = "A4".into();
+        q.papers = vec!["A4".into(), "Print width 80mm".into()];
+        assert_eq!(short_paper(&q).unwrap().roll, "Print width 80mm");
+        q.paper = "Print width 80mm".into();
+        assert_eq!(short_paper(&q), None);
+        // Impressora de escritório em A4 está certa.
+        q.paper = "A4".into();
+        q.papers = vec!["A4".into(), "Carta".into(), "A5".into()];
+        assert_eq!(short_paper(&q), None);
+    }
+
+    #[test]
     fn nome_de_impressora_nao_vira_comando() {
         let name = "x'; Remove-Item C:\\ -Recurse; '";
         for act in [
@@ -1136,6 +1908,43 @@ mod tests {
                 },
             ),
             ("enable.ps1", Act::Enable { device: q() }),
+            (
+                "create.ps1",
+                Act::Create {
+                    queue: q(),
+                    driver: q(),
+                    port: "USB003".into(),
+                },
+            ),
+            ("remove.ps1", Act::Remove { queue: q() }),
+            (
+                "legacy.ps1",
+                Act::Legacy {
+                    sid: "S-1-5-21-7-1001".into(),
+                    value: 1,
+                },
+            ),
+            (
+                "legacy-back.ps1",
+                Act::Legacy {
+                    sid: "S-1-5-21-7-1001".into(),
+                    value: -1,
+                },
+            ),
+            (
+                "power.ps1",
+                Act::Power {
+                    device: r"USB\VID_20D1&PID_7008\7&9&0&2".into(),
+                    sleeps: false,
+                },
+            ),
+            (
+                "address.ps1",
+                Act::Address {
+                    queue: q(),
+                    host: "192.168.0.77".into(),
+                },
+            ),
             ("device.ps1", Act::Restart { device: q() }),
             (
                 "missing.ps1",
