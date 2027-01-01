@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod account;
+pub mod automation_log;
 pub mod brand;
 pub mod clock;
 pub mod database;
@@ -19,5 +20,6 @@ pub mod station;
 pub mod system_command;
 pub mod ticket;
 pub mod tune;
+pub mod unzip;
 pub mod update;
 pub mod worker;

@@ -3,6 +3,7 @@
 //! Medir custa: o uso só sai daqui enquanto a API disser que alguém está olhando.
 
 use crate::{
+    automation_log::{self, Ask, Clock, Limits},
     brand::{Brand, Shelf},
     clock::Watchmaker,
     database::Script,
@@ -18,6 +19,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{channel, Receiver, TryRecvError},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -197,6 +203,10 @@ pub trait Machine {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64)
     }
+    /// Quantos segundos somar à hora de Greenwich para ter a daqui.
+    fn utc_offset(&self) -> i64 {
+        -3 * 60 * 60
+    }
     /// Anda com o relógio: negativo atrasa.
     fn move_clock(&mut self, milliseconds: i64) -> Result<(), String>;
     /// Pede a hora ao servidor de hora do Windows. Para quando nem a API responde: com a data
@@ -319,6 +329,24 @@ struct Command {
     code: String,
     #[serde(default)]
     when: String,
+    /// O dia e o bico para comparar com a automação.
+    #[serde(default)]
+    day: String,
+    #[serde(default)]
+    pump: String,
+}
+
+/// Uma leitura do registro da automação, na linha dela: leva até um minuto, e o vigia não espera.
+struct Reading {
+    command_id: String,
+    stop: Arc<AtomicBool>,
+    answer: Receiver<Result<String, String>>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 const PRINTERS_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -345,6 +373,7 @@ pub struct Maintenance<M> {
     clock: Option<ClockFix>,
     /// Desde quando a API não responde.
     silent_since: Option<Instant>,
+    reading: Option<Reading>,
 }
 
 impl<M: Machine> Maintenance<M> {
@@ -368,6 +397,7 @@ impl<M: Machine> Maintenance<M> {
             watchmaker: Watchmaker::default(),
             clock: None,
             silent_since: None,
+            reading: None,
         }
     }
 
@@ -421,6 +451,7 @@ impl<M: Machine> Maintenance<M> {
             self.computer_id = registration.computer_id.clone();
             self.details_at = None;
             self.results.clear();
+            self.reading = None;
         }
         let wait = match self.sync(transport, &registration, now) {
             Some(_) if self.fast => FAST,
@@ -452,6 +483,7 @@ impl<M: Machine> Maintenance<M> {
             .details_at
             .is_some_and(|at| now.duration_since(at) < DETAILS_EVERY);
         let due = !fresh;
+        self.collect_reading();
         let body = Sync {
             details: due.then(|| self.machine.details()),
             usage: self.watched.then(|| self.machine.usage()),
@@ -498,6 +530,18 @@ impl<M: Machine> Maintenance<M> {
         self.watched = answer.watched;
         self.fast = answer.fast;
         for command in answer.commands {
+            if command.kind == "read-automation-log" {
+                let id = command.id.clone();
+                if let Err(message) = self.start_reading(command) {
+                    self.results.push(Outcome {
+                        command_id: id,
+                        ok: false,
+                        message,
+                        output: None,
+                    });
+                }
+                continue;
+            }
             // O que se diz quando dá certo.
             let mut good = String::new();
             let done = match command.kind.as_str() {
@@ -543,6 +587,12 @@ impl<M: Machine> Maintenance<M> {
                 "read-hub-cards" => hub_cards::look(Path::new(hub_cards::FILE))
                     .and_then(|found| serde_json::to_string(&found).map_err(|e| e.to_string()))
                     .map(Some),
+                "stop-automation-log" => {
+                    if let Some(reading) = &self.reading {
+                        reading.stop.store(true, Ordering::Relaxed);
+                    }
+                    Ok(None)
+                }
                 "prepare-look" => self.prepare(&command.prepare).map(Some),
                 "printer-look" => match &mut self.printers {
                     Some(desk) => desk
@@ -591,6 +641,63 @@ impl<M: Machine> Maintenance<M> {
             updates.offered(&registration.api, &device, &offer, now);
         }
         Some(self.watched)
+    }
+
+    /// Quem manda escolhe o dia e o bico, e mais nada: a pasta é a do webPosto deste computador.
+    fn start_reading(&mut self, command: Command) -> Result<(), String> {
+        if self.reading.is_some() {
+            return Err("Já há uma leitura andando neste computador. Espere um minuto.".to_owned());
+        }
+        let folder = self
+            .watcher
+            .as_ref()
+            .and_then(Watcher::automation_folder)
+            .ok_or("Este computador não tem webPosto.")?;
+        let ask = Ask::new(&command.day, &command.pump)?;
+        let clock = Clock {
+            now: self.machine.time(),
+            offset: self.machine.utc_offset(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (send, answer) = channel();
+        let flag = stop.clone();
+        std::thread::Builder::new()
+            .name("leitura-da-automacao".to_owned())
+            .spawn(move || {
+                let found = automation_log::read(&folder, &ask, clock, &Limits::default(), &flag);
+                let text = found.and_then(|f| serde_json::to_string(&f).map_err(|e| e.to_string()));
+                // Ninguém mais esperando: a resposta se perde com a linha.
+                send.send(text).ok();
+            })
+            .map_err(|_| "Não deu para começar a leitura.".to_owned())?;
+        self.reading = Some(Reading {
+            command_id: command.id,
+            stop,
+            answer,
+        });
+        Ok(())
+    }
+
+    fn collect_reading(&mut self) {
+        let Some(reading) = &self.reading else {
+            return;
+        };
+        let done = match reading.answer.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("A leitura parou no meio.".to_owned()),
+            Ok(done) => done,
+        };
+        let (output, message) = match done {
+            Ok(text) => (Some(text), String::new()),
+            Err(message) => (None, message),
+        };
+        self.results.push(Outcome {
+            command_id: reading.command_id.clone(),
+            ok: output.is_some(),
+            message,
+            output,
+        });
+        self.reading = None;
     }
 
     fn prepare(&mut self, order: &prepare::Order) -> Result<String, String> {
@@ -1018,6 +1125,90 @@ mod tests {
         let found: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
         assert_eq!(found["found"], false);
         assert!(!result.to_string().contains("segredo"));
+    }
+
+    #[test]
+    fn le_a_automacao_sem_prender_o_vigia_e_sem_aceitar_caminho() {
+        let root = std::env::temp_dir().join(format!("ao-lado-m-{}-automacao", std::process::id()));
+        let folder = root.join("LOG").join("webPostoLeituraAutomacao");
+        std::fs::create_dir_all(&folder).unwrap();
+        let line = "1970-01-01 00:10:00.000 Lendo\n";
+        std::fs::write(folder.join("webPostoLeituraAutomacao.log"), line).unwrap();
+        let mut m = maintenance("automacao").watching(Box::new(Posto(root)));
+        // 1º de janeiro de 1970, 06:00 no posto.
+        m.machine.time = Some(9 * 3_600_000);
+        let mut go = |order: Value| {
+            let api = Api::new(&[
+                json!({ "watched": false, "fast": true, "commands": [order] }),
+                quiet(false),
+            ]);
+            for _ in 0..200 {
+                m.next = None;
+                m.tick(&api, Instant::now());
+                let sent = api.sent();
+                let done = sent.iter().find_map(|s| s["results"].get(0).cloned());
+                if let Some(done) = done {
+                    return done;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("não respondeu");
+        };
+        let read = |day: &str, pump: &str| {
+            json!({ "id": "1", "kind": "read-automation-log", "day": day, "pump": pump,
+                "path": "/etc", "folder": "/etc" })
+        };
+        let found = go(read("1970-01-01", "3"));
+        assert_eq!(
+            (&found["commandId"], &found["ok"]),
+            (&json!("1"), &json!(true))
+        );
+        let found: Value = serde_json::from_str(found["output"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            found["gaps"],
+            json!([["00:00", "00:10"], ["00:10", "06:00"]])
+        );
+        for (day, pump) in [("../../etc", ""), ("1970-01-01", "../x")] {
+            assert_eq!(go(read(day, pump))["ok"], false);
+        }
+        let stop = go(json!({ "id": "2", "kind": "stop-automation-log" }));
+        assert_eq!(stop["ok"], true, "parar sem leitura não é erro");
+    }
+
+    #[test]
+    fn uma_leitura_por_vez_e_parar_chega_nela() {
+        let mut m = maintenance("automacao-parar").watching(Box::new(Posto(std::env::temp_dir())));
+        let start = Instant::now();
+        // A primeira volta é a que reconhece o registro deste computador.
+        m.tick(&Api::new(&[quiet(false)]), start);
+        let (send, answer) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        m.reading = Some(Reading {
+            command_id: "1".into(),
+            stop: stop.clone(),
+            answer,
+        });
+        let api = Api::new(&[
+            json!({ "watched": false, "commands": [
+                { "id": "2", "kind": "read-automation-log", "day": "1970-01-01", "pump": "" },
+                { "id": "3", "kind": "stop-automation-log" },
+            ]}),
+            quiet(false),
+        ]);
+        m.tick(&api, start + IDLE);
+        let results = api.sent()[1]["results"].clone();
+        assert_eq!(
+            (&results[0]["ok"], &results[1]["ok"]),
+            (&json!(false), &json!(true))
+        );
+        assert!(stop.load(Ordering::Relaxed));
+        send.send(Err(automation_log::STOPPED.into())).unwrap();
+        m.tick(&api, start + IDLE * 2);
+        assert_eq!(
+            api.sent()[2]["results"][0]["message"],
+            automation_log::STOPPED
+        );
+        assert!(m.reading.is_none());
     }
 
     #[test]

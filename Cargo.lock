@@ -294,6 +294,7 @@ name = "ao_lado"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "ring",
  "serde 1.0.228",
  "serde_json 1.0.118",

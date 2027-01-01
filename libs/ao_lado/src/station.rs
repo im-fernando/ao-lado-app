@@ -4,6 +4,7 @@
 //! Quem acompanha ao vivo recebe a linha com os números longos cobertos.
 
 use crate::{
+    automation_log,
     database::{self, Postgres, Script},
     files::{shown, Group, Shortcuts},
     pay::{self, Antivirus, Firewall, Listener},
@@ -629,6 +630,11 @@ impl<S: Station> Watcher<S> {
                 .iter()
                 .any(|c| std::fs::canonicalize(c).map_or(false, |c| c == file))
         })
+    }
+
+    /// Onde a Leitura Automação escreve, se este computador tem webPosto.
+    pub fn automation_folder(&self) -> Option<PathBuf> {
+        Some(join(&self.station.root()?, automation_log::FOLDER))
     }
 
     pub fn reload_database(&mut self, path: &str) -> Result<(), String> {

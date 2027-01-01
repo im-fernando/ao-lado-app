@@ -212,6 +212,10 @@ impl Machine for ThisComputer {
         Err("O sistema não deixou encerrar.".to_owned())
     }
 
+    fn utc_offset(&self) -> i64 {
+        chrono::Local::now().offset().local_minus_utc().into()
+    }
+
     #[cfg(windows)]
     fn move_clock(&mut self, milliseconds: i64) -> Result<(), String> {
         // Anda a diferença, em vez de gravar uma hora: o tempo de abrir o programa não atrapalha.
