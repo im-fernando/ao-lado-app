@@ -779,6 +779,18 @@ fn shape(line: &str) -> String {
     secrets(&out).trim().to_owned()
 }
 
+/// Os instaladores da Quality. Enquanto um roda, serviço parado é o esperado, e ninguém o religa.
+pub fn is_installer(program: &str) -> bool {
+    let name: String = program
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_lowercase();
+    ["atualizar", "setuppdv", "qualitysetup"]
+        .iter()
+        .any(|start| name.starts_with(start))
+}
+
 /// Para acompanhar ao vivo: CPF, cartão, chave de nota e senha ficam cobertos.
 fn cover(line: &str) -> String {
     let (when, rest) = match stamp(line) {
@@ -852,6 +864,21 @@ fn drop_code(lines: &mut Vec<String>) {
 
 fn secrets(text: &str) -> String {
     let mut out = hide_code(text);
+    // No INSERT, o nome da coluna fica longe do valor: não dá para saber qual é, e vão todos.
+    let folded = out.to_ascii_lowercase();
+    if let Some(at) = folded
+        .find("insert into")
+        .and_then(|_| folded.find("values"))
+    {
+        let columns = &folded[..at];
+        if ["senha", "password", "token", "secret"]
+            .iter()
+            .any(|word| columns.contains(word))
+        {
+            out.truncate(at + "values".len());
+            out.push_str(" ***");
+        }
+    }
     for word in [
         "senha",
         "password",
@@ -868,15 +895,23 @@ fn secrets(text: &str) -> String {
         {
             let start = from + found + word.len();
             let value = out[start..]
-                .find(|c: char| !matches!(c, '"' | '\'' | '=' | ':' | ' '))
+                .find(|c: char| !matches!(c, '"' | '\'' | '=' | ':' | ' ' | '>'))
                 .map(|i| start + i);
             let Some(value) = value.filter(|v| *v > start) else {
                 from = start;
                 continue;
             };
+            // Entre aspas, a senha pode ter espaço e vírgula: vai até a aspa que fecha.
+            let quote = out[start..value]
+                .chars()
+                .last()
+                .filter(|c| matches!(c, '"' | '\''));
             let end = out[value..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '}')
+                .find(|c: char| match quote {
+                    Some(quote) => c == quote,
+                    None => {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '}' | '<')
+                    }
                 })
                 .map_or(out.len(), |i| value + i);
             out.replace_range(value..end, "***");
@@ -1447,6 +1482,39 @@ mod tests {
         assert!(after(&mut w, start, 0).parts[0].handling);
         w.guard = false;
         assert!(!after(&mut w, start, 1).parts[0].handling);
+    }
+
+    #[test]
+    fn a_senha_do_certificado_nao_sai_no_registro() {
+        for line in [
+            "UPDATE empresa SET cha_ds_senha = 'Segredo1', emp_nome = 'X' WHERE id = 1",
+            "UPDATE empresa SET cha_ds_senha='Segredo1'",
+            r#"{"cha_ds_senha":"Segredo1","id":1}"#,
+            r#"{"cha_ds_senha": "Segredo1"}"#,
+            "INSERT INTO empresa (id, cha_ds_senha, nome) VALUES (1, 'Segredo1', 'X')",
+            "cha_ds_senha: Segredo1",
+            "<cha_ds_senha>Segredo1</cha_ds_senha>",
+            "UPDATE empresa SET cha_ds_senha = 'com espaço, Segredo1'",
+        ] {
+            assert!(
+                !cover(line).contains("Segredo1"),
+                "{line} => {}",
+                cover(line)
+            );
+        }
+    }
+
+    #[test]
+    fn reconhece_os_instaladores_da_quality() {
+        for name in [
+            "Atualizar_PDV_Servicos26-06-7-5.exe",
+            "Setup_PDV_Quality.exe",
+            "SetupPDVServicos.exe",
+            "QualitySetup 2026.exe",
+        ] {
+            assert!(is_installer(name), "{name}");
+        }
+        assert!(!is_installer("QualityPDV_PAF.exe"));
     }
 
     #[test]

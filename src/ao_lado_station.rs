@@ -310,7 +310,7 @@ impl Station for WebPosto {
         self.look();
         self.system.processes().values().any(|p| {
             let name = p.name().to_lowercase();
-            name.starts_with("atualizar") || name.starts_with("setuppdv")
+            ao_lado::station::is_installer(&name)
         })
     }
 
