@@ -134,6 +134,10 @@ pub trait Station {
     fn program(&mut self, part: &Part) -> Option<PathBuf>;
     /// A versão que o Windows mostra nas propriedades do arquivo.
     fn file_version(&self, file: &Path) -> Option<String>;
+    /// A página que o Pay mostra na porta dele.
+    fn pay_page(&self, port: u16) -> Option<String> {
+        pay::page(port)
+    }
     /// Os PostgreSQL rodando aqui. Costuma ser um, mas há posto com dois.
     fn databases(&mut self) -> Vec<Postgres>;
     /// Relê os arquivos de configuração. Ninguém é desconectado.
@@ -174,6 +178,9 @@ impl Station for Box<dyn Station> {
     }
     fn file_version(&self, file: &Path) -> Option<String> {
         (**self).file_version(file)
+    }
+    fn pay_page(&self, port: u16) -> Option<String> {
+        (**self).pay_page(port)
     }
     fn databases(&mut self) -> Vec<Postgres> {
         (**self).databases()
@@ -297,6 +304,8 @@ struct Watched {
     last_line_at: Option<String>,
     heard_at: Option<Instant>,
     bad_since: Option<(State, Instant)>,
+    /// Quando se perguntou a versão ao Pay pela última vez.
+    asked_at: Option<Instant>,
     attempts: Vec<Instant>,
 }
 
@@ -379,6 +388,28 @@ impl<S: Station> Watcher<S> {
                 watched.heard_at = None;
             }
             let heard = *watched.heard_at.get_or_insert(now);
+            if service.state != State::Running {
+                watched.asked_at = None;
+            } else if part.key == "pay" {
+                // Sem resposta, ele pode ainda estar subindo.
+                let wait = if watched.version.is_some() {
+                    ASK_AGAIN
+                } else {
+                    ASK_SOON
+                };
+                if watched
+                    .asked_at
+                    .map_or(true, |at| now.duration_since(at) >= wait)
+                {
+                    watched.asked_at = Some(now);
+                    let port = pay_port(&root).unwrap_or(PAY_PORT);
+                    let told = self.station.pay_page(port);
+                    watched.version = told
+                        .as_deref()
+                        .and_then(version_in)
+                        .or(watched.version.take());
+                }
+            }
             let silent = service.state == State::Running
                 && part
                     .silence
@@ -744,6 +775,14 @@ fn told_version(part: &str, folded: &str) -> Option<String> {
     quality_version(&folded[at..])
 }
 
+/// A primeira versão que aparecer no texto, seja página ou JSON.
+fn version_in(text: &str) -> Option<String> {
+    let (_, body) = text.split_once("\r\n\r\n").unwrap_or(("", text));
+    body.split(|c: char| !c.is_ascii_digit() && c != '.')
+        .map(|word| word.trim_matches('.'))
+        .find_map(quality_version)
+}
+
 /// "26.06.7.5": ano, mês e o resto. Outro formato é o que o programa traz sem ninguém ter
 /// preenchido ("1.0.0.0"), ou a versão de uma peça dele, e enganaria.
 fn quality_version(text: &str) -> Option<String> {
@@ -1049,6 +1088,9 @@ fn text(bytes: &[u8]) -> String {
 
 const PAY_CONFIG: &str = r"Conf\webPostoPayServer.properties";
 const PAY_PORT: u16 = 8080;
+/// De quanto em quanto tempo se pergunta a versão ao Pay, e enquanto ele não disse.
+const ASK_AGAIN: Duration = Duration::from_secs(15 * 60);
+const ASK_SOON: Duration = Duration::from_secs(60);
 const PDV_CONFIG: &str = r"Conf\PDV.ini";
 
 /// Só a porta sai deste arquivo: ele também guarda a senha do banco.
@@ -1140,7 +1182,8 @@ mod tests {
         listeners: Vec<Listener>,
         port_open: bool,
         databases: Vec<Postgres>,
-        /// Quantas vezes se abriu um arquivo para saber a versão.
+        page: Option<String>,
+        /// Quantas vezes se abriu um arquivo para saber a versão, ou se perguntou ao Pay.
         read: std::cell::Cell<u32>,
     }
     impl Station for Fake {
@@ -1172,6 +1215,10 @@ mod tests {
         fn file_version(&self, file: &Path) -> Option<String> {
             self.read.set(self.read.get() + 1);
             std::fs::read_to_string(file).ok()
+        }
+        fn pay_page(&self, _: u16) -> Option<String> {
+            self.read.set(self.read.get() + 1);
+            self.page.clone()
         }
         fn databases(&mut self) -> Vec<Postgres> {
             self.databases.clone()
@@ -1238,6 +1285,7 @@ mod tests {
             listeners: vec![],
             port_open: false,
             databases: vec![],
+            page: None,
             read: Default::default(),
         });
         watcher.delivered(orders(None));
@@ -1741,6 +1789,33 @@ mod tests {
         assert!(w.check_pay("firewall", false).is_ok());
         assert_eq!(w.check_pay("antivirus", false).unwrap(), "Nada barrado");
         assert!(w.check_pay("do-futuro", false).is_err());
+    }
+
+    #[test]
+    fn pergunta_a_versao_ao_pay_e_nao_fica_perguntando() {
+        let mut w = watcher("versao-pay");
+        w.station.states.insert("pay", State::Running);
+        let now = Instant::now();
+        let version = |w: &mut Watcher<Fake>, now| {
+            let parts = w.look(now).unwrap().parts;
+            parts.into_iter().find(|p| p.key == "pay").unwrap().version
+        };
+        assert_eq!(version(&mut w, now), None);
+        w.station.page = Some(
+            "HTTP/1.1 200 \r\nDate: 1.2.3\r\n\r\n<h1>webPostoPay 26.10.7</h1> porta 8080".into(),
+        );
+        assert_eq!(version(&mut w, now + ASK_SOON).as_deref(), Some("26.10.7"));
+        let asked = w.station.read.get();
+        version(&mut w, now + ASK_SOON * 2);
+        assert_eq!(w.station.read.get(), asked);
+        // Parou de responder por um momento: a última vale.
+        w.station.page = None;
+        let later = now + ASK_SOON + ASK_AGAIN;
+        assert_eq!(version(&mut w, later).as_deref(), Some("26.10.7"));
+        assert_eq!(
+            version_in(r#"{"versao":"26.10.1","data":"01.01.2027"}"#).as_deref(),
+            Some("26.10.1")
+        );
     }
 
     #[test]

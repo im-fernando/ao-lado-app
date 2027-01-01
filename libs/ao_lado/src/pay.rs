@@ -250,6 +250,57 @@ pub fn listening_pid(netstat: &str, port: u16) -> Option<u32> {
 /// O tempo entre uma olhada e outra enquanto o Pay sobe.
 pub const BREATH: Duration = Duration::from_secs(1);
 
+/// O que o Pay responde a quem abre a porta dele no navegador: é onde ele diz a versão. Só neste
+/// computador, e sem esperar muito: o vigia tem mais o que olhar.
+pub fn page(port: u16) -> Option<String> {
+    let first = ask(port, "/")?;
+    // Se ele mandar para outra página dele mesmo, vai uma vez.
+    let (head, _) = first.split_once("\r\n\r\n")?;
+    let moved = head.split_whitespace().nth(1)?.starts_with("30");
+    let place = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+        .map(|(_, place)| place.trim());
+    match (moved, place) {
+        (true, Some(place)) => {
+            let path = match place.split_once("://") {
+                Some((_, rest)) => rest.find('/').map_or("/", |at| &rest[at..]),
+                None => place,
+            };
+            path.starts_with('/').then(|| ask(port, path))?
+        }
+        _ => Some(first),
+    }
+}
+
+fn ask(port: u16, path: &str) -> Option<String> {
+    use std::{
+        io::{Read, Write},
+        net::{Ipv4Addr, SocketAddr, TcpStream},
+        time::Instant,
+    };
+    const WAIT: Duration = Duration::from_secs(2);
+    const MAX: usize = 64 * 1024;
+    let mut stream =
+        TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), WAIT).ok()?;
+    stream.set_read_timeout(Some(WAIT)).ok()?;
+    stream.set_write_timeout(Some(WAIT)).ok()?;
+    // Em 1.0 a resposta vem inteira, sem pedaços, e a conexão fecha no fim.
+    let request = format!("GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    let until = Instant::now() + WAIT * 2;
+    let mut answer = vec![];
+    let mut part = [0; 4096];
+    while answer.len() < MAX && Instant::now() < until {
+        match stream.read(&mut part) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => answer.extend_from_slice(&part[..read]),
+        }
+    }
+    (!answer.is_empty()).then(|| String::from_utf8_lossy(&answer).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +311,33 @@ mod tests {
             rules: rules.iter().map(|r| r.to_string()).collect(),
             pay: Some(r"C:\Quality\java.exe".into()),
         }
+    }
+
+    #[test]
+    fn pergunta_ao_pay_na_porta_dele() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let serving = std::thread::spawn(move || {
+            for answer in [
+                "HTTP/1.1 302 \r\nLocation: http://localhost:8080/info\r\n\r\n",
+                "HTTP/1.1 200 \r\nContent-Type: application/json\r\n\r\n{\"versao\":\"26.10.7\"}",
+            ] {
+                let (mut client, _) = server.accept().unwrap();
+                let mut asked = [0; 512];
+                let read = client.read(&mut asked).unwrap();
+                client.write_all(answer.as_bytes()).unwrap();
+                let asked = String::from_utf8_lossy(&asked[..read]).into_owned();
+                assert!(asked.starts_with("GET /"), "{asked}");
+            }
+        });
+        assert!(page(port).unwrap().contains("26.10.7"));
+        serving.join().unwrap();
+        // Ninguém atendendo mais.
+        assert_eq!(page(port), None);
     }
 
     #[test]
