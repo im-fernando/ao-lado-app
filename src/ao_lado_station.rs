@@ -44,7 +44,7 @@ const AUTOMATIC: u32 = 2;
 
 pub struct WebPosto {
     /// Programa, em minúsculas, para nome do serviço.
-    names: HashMap<String, String>,
+    names: HashMap<String, Vec<String>>,
     listed_at: Option<Instant>,
     system: System,
 }
@@ -63,10 +63,18 @@ impl WebPosto {
             self.names = installed().unwrap_or_default();
             self.listed_at = Some(Instant::now());
         }
-        part.programs
+        let found: Vec<_> = part
+            .programs
             .iter()
-            .find_map(|p| self.names.get(*p))
-            .cloned()
+            .filter_map(|p| self.names.get(*p))
+            .flatten()
+            .collect();
+        // Parado ao lado de um que roda é sobra de outra instalação: quem responde é o que roda.
+        found
+            .iter()
+            .find(|name| found.len() > 1 && state(name) == State::Running)
+            .or(found.first())
+            .map(|name| (*name).clone())
     }
 
     /// O programa que atende pelo Pay: o Java que o serviço abriu.
@@ -123,11 +131,12 @@ fn netsh(args: &[&str]) -> bool {
 }
 
 /// O registro diz que programa cada serviço abre.
-fn installed() -> Option<HashMap<String, String>> {
+/// Mais de um serviço pode abrir o mesmo programa: há posto com dois PostgreSQL.
+fn installed() -> Option<HashMap<String, Vec<String>>> {
     let services = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(SERVICES)
         .ok()?;
-    let mut names = HashMap::new();
+    let mut names: HashMap<_, Vec<_>> = HashMap::new();
     for name in services.enum_keys().flatten() {
         let Ok(service) = services.open_subkey(&name) else {
             continue;
@@ -136,7 +145,7 @@ fn installed() -> Option<HashMap<String, String>> {
             continue;
         };
         if let Some(program) = program(&command) {
-            names.entry(program).or_insert(name);
+            names.entry(program).or_default().push(name);
         }
     }
     Some(names)
