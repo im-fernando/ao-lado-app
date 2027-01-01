@@ -32,6 +32,7 @@ const MAX_LINE: usize = 16 * 1024;
 const MAX_ENTRIES: usize = 2_000;
 /// Um posto movimentado passa pouco de mil por dia.
 const MAX_ARRIVED: usize = 4_000;
+const MAX_HOLDERS: usize = 20;
 const GENERATED: &str = "gerado pelo sistema";
 
 /// O posto está vendendo, em computador fraco.
@@ -128,6 +129,18 @@ pub struct Entry {
     pub saved: Option<Saved>,
 }
 
+/// Quem tomou abastecimento na automação: preso com outro programa, ele não cai no PDV. Só informa:
+/// daqui ninguém toma nem solta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Holder {
+    /// O número do programa na automação.
+    pub by: i64,
+    pub times: u32,
+    /// `HH:MM`.
+    pub first: String,
+    pub last: String,
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Found {
     /// Falso: este computador não lê a automação.
@@ -145,6 +158,9 @@ pub struct Found {
     pub partial: bool,
     /// Horas sem nada escrito, `HH:MM`. Ali não se sabe o que aconteceu.
     pub gaps: Vec<[String; 2]>,
+    /// Só quando o registro diz com todas as letras. Na linha crua há números que podem ser o dono,
+    /// mas ninguém confirmou qual.
+    pub holders: Vec<Holder>,
     pub entries: Vec<Entry>,
 }
 
@@ -326,6 +342,29 @@ fn arrival(rest: &[u8]) -> Option<(Vec<String>, String)> {
     (plain && fields.iter().any(dated)).then(|| (fields, squeeze(text)))
 }
 
+/// `Tomado por: 53`, `LockedBy=53`. Negativo e zero querem dizer ninguém.
+fn holder(rest: &[u8]) -> Option<i64> {
+    const LABELS: [&[u8]; 4] = [
+        b"lockedby",
+        b"locked by",
+        b"tomado por",
+        b"tomado pelo cliente",
+    ];
+    let at = LABELS.iter().find_map(|label| {
+        rest.windows(label.len())
+            .position(|w| w.eq_ignore_ascii_case(label))
+            .map(|at| at + label.len())
+    })?;
+    let tail = std::str::from_utf8(rest.get(at..rest.len().min(at + 12))?).ok()?;
+    let number = tail.trim_start_matches([' ', ':', '=', '[', '"']);
+    let digits: String = number.chars().take_while(char::is_ascii_digit).collect();
+    // Número comprido não é de programa: pode ser cartão.
+    (digits.len() <= 5)
+        .then(|| digits.parse().ok())
+        .flatten()
+        .filter(|by| *by > 0)
+}
+
 fn squeeze(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
@@ -475,6 +514,8 @@ struct Page {
     arrived: Vec<(String, i64, Vec<String>, String)>,
     inserts: Vec<Insert>,
     unread: usize,
+    /// Quem tomou, e em que segundo do dia.
+    holders: Vec<(i64, i64)>,
     /// Em segundos do dia.
     last: i64,
     gaps: Vec<[i64; 2]>,
@@ -578,6 +619,8 @@ impl Reader<'_> {
                 pending = Some((at.to_owned(), seconds, sql));
             } else if let Some((fields, body)) = arrival(rest) {
                 page.arrived.push((at.to_owned(), seconds, fields, body));
+            } else if let Some(by) = holder(head).filter(|_| seconds < DAY) {
+                page.holders.push((by, seconds));
             }
         }
     }
@@ -729,6 +772,7 @@ pub fn read(
         day.arrived.append(&mut page.arrived);
         day.inserts.append(&mut page.inserts);
         day.gaps.append(&mut page.gaps);
+        day.holders.append(&mut page.holders);
         day.unread += page.unread;
         day.last = page.last;
         if full {
@@ -744,11 +788,21 @@ pub fn read(
     if close - day.last > SILENCE {
         day.gaps.push([day.last, close]);
     }
-    found.gaps = day
-        .gaps
-        .iter()
-        .map(|gap| gap.map(|s| format!("{:02}:{:02}", s / 3600, s % 3600 / 60)))
-        .collect();
+    let clock = |s: i64| format!("{:02}:{:02}", s / 3600, s % 3600 / 60);
+    found.gaps = day.gaps.iter().map(|gap| gap.map(clock)).collect();
+    for (by, seconds) in day.holders {
+        if let Some(same) = found.holders.iter_mut().find(|h| h.by == by) {
+            same.times += 1;
+            same.last = clock(seconds);
+        } else if found.holders.len() < MAX_HOLDERS {
+            found.holders.push(Holder {
+                by,
+                times: 1,
+                first: clock(seconds),
+                last: clock(seconds),
+            });
+        }
+    }
     found.unread = day.unread;
     let cut = day.arrived.len().max(day.inserts.len()) > MAX_ARRIVED;
     day.arrived.truncate(MAX_ARRIVED);
@@ -1307,6 +1361,30 @@ mod tests {
             [["00:00", "10:00"], ["10:05", "11:00"], ["11:00", "24:00"]]
                 .map(|g| g.map(String::from))
         );
+    }
+
+    #[test]
+    fn diz_quem_tomou_so_quando_esta_escrito() {
+        let folder = Folder::new("dono");
+        let text = all(&busy())
+            + "2026-12-30 10:10:00.000 Abastecimento tomado por: 53\n\
+               2026-12-30 10:20:00.000 Delivery LockedBy=53 State=1\n\
+               2026-12-30 10:30:00.000 Delivery LockedBy=-1 State=1\n\
+               2026-12-30 10:40:00.000 tomado por 1234567890123456\n";
+        folder.zip(1, &day(&text), "2026-12-31", 1);
+        let found = folder.read("");
+        assert_eq!(
+            found.holders,
+            [Holder {
+                by: 53,
+                times: 2,
+                first: "10:10".into(),
+                last: "10:20".into()
+            }]
+        );
+        // Os números sem nome da linha crua não viram dono.
+        folder.zip(1, &day(&all(&busy())), "2026-12-31", 1);
+        assert!(folder.read("").holders.is_empty());
     }
 
     #[test]
