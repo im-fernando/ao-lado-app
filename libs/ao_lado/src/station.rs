@@ -218,6 +218,9 @@ pub struct Catalog {
     pub rules: Vec<Rule>,
     pub ignore: Vec<String>,
     pub suspect: Vec<String>,
+    /// As linhas que só saem quando o concentrador respondeu.
+    #[serde(default)]
+    pub answers: Vec<Rule>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -245,6 +248,16 @@ pub struct Finding {
     pub last_at: String,
 }
 
+/// A última resposta do concentrador, lida no registro. Ninguém aqui fala com ele: há equipamento
+/// que só aceita uma conversa, e ela é do webPosto.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Answer {
+    /// Que linha do catálogo reconheceu: ela diz o protocolo.
+    pub by: String,
+    /// Em segundos, e não em hora: o relógio do posto pode estar errado.
+    pub ago: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PartReport {
@@ -258,6 +271,8 @@ pub struct PartReport {
     pub gave_up: bool,
     /// Está com problema e o vigia ainda está tentando: não é hora de chamar ninguém.
     pub handling: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<Answer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -277,6 +292,8 @@ pub struct Report {
     pub parts: Vec<PartReport>,
     pub findings: Vec<Finding>,
     pub actions: Vec<Action>,
+    /// O webPosto está sendo atualizado: serviço parado é o esperado.
+    pub updating: bool,
     /// As linhas novas, só enquanto alguém acompanha.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<String>,
@@ -307,6 +324,7 @@ struct Watched {
     /// Quando se perguntou a versão ao Pay pela última vez.
     asked_at: Option<Instant>,
     attempts: Vec<Instant>,
+    answered: Option<(String, Instant)>,
 }
 
 pub struct Watcher<S> {
@@ -370,6 +388,9 @@ impl<S: Station> Watcher<S> {
                 let folded = fold(&line);
                 if let Some(version) = told_version(part.key, &folded) {
                     watched.version = Some(version);
+                }
+                if let Some(by) = answer(&self.catalog, part.key, &folded) {
+                    watched.answered = Some((by.to_owned(), now));
                 }
                 let at = watched.last_line_at.clone().unwrap_or_default();
                 note(
@@ -440,6 +461,10 @@ impl<S: Station> Watcher<S> {
                 silent,
                 gave_up,
                 handling: guarded && bad && !gave_up,
+                answered: watched.answered.as_ref().map(|(by, at)| Answer {
+                    by: by.clone(),
+                    ago: now.duration_since(*at).as_secs(),
+                }),
             });
         }
         self.opened = false;
@@ -452,6 +477,7 @@ impl<S: Station> Watcher<S> {
             parts,
             findings: self.findings.clone(),
             actions: self.actions.clone(),
+            updating,
             lines,
             pay_port: pay.then(|| pay_port(&root)).flatten(),
             pdv: pdv_config::read(&join(&root, PDV_CONFIG)).map(|config| PdvConfig {
@@ -704,6 +730,18 @@ fn guard(
     })
 }
 
+fn matches(rule: &Rule, part: &str, folded: &str) -> bool {
+    (rule.parts.is_empty() || rule.parts.iter().any(|p| p == part))
+        && !rule.all.is_empty()
+        && rule.all.iter().all(|w| folded.contains(w.as_str()))
+        && !rule.none.iter().any(|w| folded.contains(w.as_str()))
+}
+
+fn answer<'a>(catalog: &'a Catalog, part: &str, folded: &str) -> Option<&'a str> {
+    let found = catalog.answers.iter().find(|r| matches(r, part, folded))?;
+    Some(&found.id)
+}
+
 fn note(
     findings: &mut Vec<Finding>,
     catalog: &Catalog,
@@ -713,12 +751,7 @@ fn note(
     at: &str,
 ) {
     let has = |words: &[String]| words.iter().any(|w| folded.contains(w.as_str()));
-    let rule = catalog.rules.iter().find(|r| {
-        (r.parts.is_empty() || r.parts.iter().any(|p| p == part))
-            && !r.all.is_empty()
-            && r.all.iter().all(|w| folded.contains(w.as_str()))
-            && !has(&r.none)
-    });
+    let rule = catalog.rules.iter().find(|r| matches(r, part, folded));
     // A regra vem antes do ruído: o banco avisa de coisa grave em linha que parece rotina.
     let already = ["already exist"].iter().any(|w| folded.contains(w));
     let (rule, subject) = match rule {
@@ -1305,6 +1338,12 @@ mod tests {
                 }],
                 ignore: words(&["remove conexao", "falha de comunicacao com o bico"]),
                 suspect: words(&["erro", "falha", "exception"]),
+                answers: vec![Rule {
+                    id: "eztech".into(),
+                    parts: words(&["pumps"]),
+                    all: words(&["= object_does_not_exist_result"]),
+                    none: vec![],
+                }],
             }),
             guard: true,
             follow: follow.map(str::to_owned),
@@ -1344,6 +1383,51 @@ mod tests {
         assert_eq!(w.look(now).unwrap().findings.len(), 1);
         w.delivered(orders(None));
         assert!(w.look(now).unwrap().findings.is_empty());
+    }
+
+    #[test]
+    fn a_resposta_do_concentrador_vem_do_registro_e_conta_em_segundos() {
+        const REPLY: &[u8] =
+            b"2020-01-01 00:00:00.000 Retorno:2 = OBJECT_DOES_NOT_EXIST_RESULT: O objeto\r\n";
+        let mut w = watcher("resposta");
+        let start = Instant::now();
+        let at = |w: &mut Watcher<Fake>, seconds| {
+            let report = w.look(start + Duration::from_secs(seconds)).unwrap();
+            report.parts[0].answered.clone()
+        };
+        assert_eq!(at(&mut w, 0), None);
+        // Escrever não é responder: a linha de falha também escreve.
+        write(
+            &w,
+            LOG,
+            b"2026-12-30 18:00:00.000 Retorno:-7 = CONNECTION_BROKEN\r\n",
+        );
+        assert_eq!(at(&mut w, 10), None);
+        // No PDV a mesma frase não diz nada das bombas, e o relógio errado do posto não atrapalha.
+        write(&w, "LOG/QualityPDV_PAF/QualityPDV_PAF.log", REPLY);
+        assert_eq!(at(&mut w, 20), None);
+        write(&w, LOG, REPLY);
+        let answer = |ago| {
+            Some(Answer {
+                by: "eztech".into(),
+                ago,
+            })
+        };
+        assert_eq!(at(&mut w, 30), answer(0));
+        assert_eq!(at(&mut w, 95), answer(65));
+    }
+
+    #[test]
+    fn conta_que_esta_atualizando_e_catalogo_antigo_nao_quebra() {
+        let mut w = watcher("atualizando");
+        assert!(!w.look(Instant::now()).unwrap().updating);
+        w.station.updating = true;
+        assert!(w.look(Instant::now()).unwrap().updating);
+        let old = r#"{"version":1,"rules":[],"ignore":[],"suspect":[]}"#;
+        assert!(serde_json::from_str::<Catalog>(old)
+            .unwrap()
+            .answers
+            .is_empty());
     }
 
     #[test]
