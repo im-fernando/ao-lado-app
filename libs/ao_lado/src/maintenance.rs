@@ -7,7 +7,7 @@ use crate::{
     clock::Watchmaker,
     database::Script,
     device::{self, Enrollment, Registration},
-    files, prepare, printer,
+    files, hub_cards, prepare, printer,
     protocol::{device_request, Transport},
     station::{Orders, Report, Station, Watcher},
     tune::{self, Tuner},
@@ -17,7 +17,7 @@ use ring::digest;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -539,6 +539,10 @@ impl<M: Machine> Maintenance<M> {
                 "tune-look" | "tune-clean" | "tune-starter" | "tune-shield" => {
                     self.tune(&command).map(Some)
                 }
+                // Sem parâmetro nenhum: quem manda não escolhe o arquivo.
+                "read-hub-cards" => hub_cards::look(Path::new(hub_cards::FILE))
+                    .and_then(|found| serde_json::to_string(&found).map_err(|e| e.to_string()))
+                    .map(Some),
                 "prepare-look" => self.prepare(&command.prepare).map(Some),
                 "printer-look" => match &mut self.printers {
                     Some(desk) => desk
@@ -997,6 +1001,23 @@ mod tests {
         assert!(!key.to_string().contains("segredo"));
         let list = go(json!({ "id": "4", "kind": "list-files", "path": "" }));
         assert!(list["output"].as_str().unwrap().contains("folders"));
+    }
+
+    #[test]
+    fn cartoes_da_automacao_nao_aceitam_outro_arquivo() {
+        let mut m = maintenance("cartoes");
+        let order = json!({ "id": "1", "kind": "read-hub-cards", "path": m.path });
+        let api = Api::new(&[
+            json!({ "watched": false, "commands": [order] }),
+            quiet(false),
+        ]);
+        m.tick(&api, Instant::now());
+        let result = api.sent()[1]["results"][0].clone();
+        assert_eq!(result["ok"], true);
+        // O registro existe, e mesmo assim a resposta é a de quem não achou o da EZTech.
+        let found: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
+        assert_eq!(found["found"], false);
+        assert!(!result.to_string().contains("segredo"));
     }
 
     #[test]

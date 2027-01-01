@@ -208,6 +208,11 @@ fn decode(bytes: &[u8]) -> Result<(String, Encoding), String> {
     Ok((text, Encoding::Windows))
 }
 
+/// Só o texto, para quem lê e nunca grava.
+pub(crate) fn plain(bytes: &[u8]) -> Result<String, String> {
+    decode(bytes).map(|(text, _)| text)
+}
+
 fn encode(text: &str, encoding: Encoding) -> Result<Vec<u8>, String> {
     match encoding {
         Encoding::Utf8 { bom } => {
