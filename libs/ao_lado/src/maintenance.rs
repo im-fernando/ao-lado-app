@@ -10,6 +10,7 @@ use crate::{
     device::{self, Enrollment, Registration},
     files, hub_cards, prepare, printer,
     protocol::{device_request, Transport},
+    repair,
     station::{Orders, Report, Station, Watcher},
     tune::{self, Tuner},
     update::{Installer, Offer, Updates},
@@ -324,6 +325,8 @@ struct Command {
     /// O que conferir num computador novo.
     #[serde(default)]
     prepare: prepare::Order,
+    #[serde(default)]
+    repair: repair::Order,
     /// O número que sai no papel de teste, e a hora de lá.
     #[serde(default)]
     code: String,
@@ -366,6 +369,7 @@ pub struct Maintenance<M> {
     tuner: Option<Box<dyn Tuner>>,
     printers: Option<printer::Desk>,
     surveyor: Option<Box<dyn prepare::Surveyor>>,
+    bench: Option<repair::Bench>,
     /// Quando se anotou a última configuração boa das impressoras.
     printers_at: Option<Instant>,
     brand: Option<Shelf>,
@@ -392,6 +396,7 @@ impl<M: Machine> Maintenance<M> {
             tuner: None,
             printers: None,
             surveyor: None,
+            bench: None,
             printers_at: None,
             brand: None,
             watchmaker: Watchmaker::default(),
@@ -424,6 +429,13 @@ impl<M: Machine> Maintenance<M> {
     /// Sistema em que se instala o webPosto.
     pub fn surveying(mut self, surveyor: Box<dyn prepare::Surveyor>) -> Self {
         self.surveyor = Some(surveyor);
+        self
+    }
+
+    /// Sistema em que se conserta o que a conferência achou.
+    pub fn repairing(mut self, fixer: Box<dyn repair::Fixer>) -> Self {
+        let memory = self.path.with_file_name("consertos.json");
+        self.bench = Some(repair::Bench::new(fixer, memory));
         self
     }
 
@@ -593,6 +605,14 @@ impl<M: Machine> Maintenance<M> {
                     }
                     Ok(None)
                 }
+                "prepare-fix" => match &mut self.bench {
+                    Some(bench) => bench.run(&command.repair),
+                    None => Err(ONLY_WINDOWS.to_owned()),
+                }
+                .map(|text| {
+                    good = text;
+                    None
+                }),
                 "prepare-look" => self.prepare(&command.prepare).map(Some),
                 "printer-look" => match &mut self.printers {
                     Some(desk) => desk
@@ -704,7 +724,11 @@ impl<M: Machine> Maintenance<M> {
         let surveyor = self.surveyor.as_mut().ok_or(ONLY_WINDOWS)?;
         let drives = self.tuner.as_mut().map_or(vec![], |t| t.drives());
         let printers = self.printers.as_mut().and_then(|desk| desk.look().ok());
-        let look = prepare::look(surveyor.as_mut(), order, drives, printers)?;
+        let mut look = prepare::look(surveyor.as_mut(), order, drives, printers)?;
+        if let Some(bench) = &mut self.bench {
+            look.undo = bench.undoable();
+            look.chosen = bench.chosen_offset();
+        }
         serde_json::to_string(&look).map_err(|e| e.to_string())
     }
 
@@ -1272,6 +1296,42 @@ mod tests {
         );
         assert_eq!(results[1]["message"], "É do sistema.");
         assert_eq!(results[2]["ok"], false);
+    }
+
+    struct Calm;
+    impl repair::Fixer for Calm {
+        fn state(&mut self) -> Option<repair::State> {
+            Some(repair::State {
+                offset: Some(-180),
+                time_source: "NTP".into(),
+                time_start: Some(3),
+                ..repair::State::default()
+            })
+        }
+        fn cut_by_private(&mut self) -> Option<Vec<String>> {
+            Some(vec![])
+        }
+        fn act(&mut self, act: &repair::Act) {
+            panic!("não era para mudar nada: {act:?}");
+        }
+    }
+
+    #[test]
+    fn conserta_pelo_nome_e_conta_o_que_houve() {
+        let fix =
+            |id: &str, repair: Value| json!({ "id": id, "kind": "prepare-fix", "repair": repair });
+        let orders = json!({ "watched": false, "commands": [
+            fix("1", json!({ "fix": "clock", "zone": "brasilia", "sure": true })),
+            fix("2", json!({ "fix": "formatar" })),
+        ] });
+        let api = Api::new(&[orders, quiet(false)]);
+        let mut pc = maintenance("conserto").repairing(Box::new(Calm));
+        pc.tick(&api, Instant::now());
+        let results = api.sent()[1]["results"].clone();
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[0]["message"], "Já estava certo");
+        // O que falha não impede o seguinte, e nome estranho não faz nada.
+        assert_eq!(results[1]["ok"], false);
     }
 
     #[test]

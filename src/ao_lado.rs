@@ -190,6 +190,7 @@ fn maintain() {
                 .tuning(Box::new(crate::ao_lado_tune::WindowsTuner))
                 .printing(Box::new(crate::ao_lado_printer::WindowsPrinters))
                 .surveying(Box::new(crate::ao_lado_prepare::WindowsSurveyor))
+                .repairing(Box::new(crate::ao_lado_prepare::WindowsFixer))
                 .updating(Box::new(crate::ao_lado_update::WindowsInstaller));
         }
         loop {

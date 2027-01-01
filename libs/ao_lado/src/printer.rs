@@ -1170,7 +1170,7 @@ pub fn look_script() -> String {
 
 /// Os nomes vêm do Windows, e quem usa o computador escolhe alguns: vão embaralhados, para nenhum
 /// virar comando.
-fn hidden(text: &str) -> String {
+pub(crate) fn hidden(text: &str) -> String {
     format!(
         "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')))",
         STANDARD.encode(text)

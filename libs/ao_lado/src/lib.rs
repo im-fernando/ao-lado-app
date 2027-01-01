@@ -16,6 +16,7 @@ pub mod pdv_config;
 pub mod prepare;
 pub mod printer;
 pub mod protocol;
+pub mod repair;
 pub mod station;
 pub mod system_command;
 pub mod ticket;

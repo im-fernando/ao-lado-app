@@ -1,7 +1,11 @@
 //! Computador novo, ou trocado: o que o webPosto precisa encontrar aqui antes de ser instalado. Só
 //! olha. Não instala, não muda configuração, e não manda comando a equipamento nenhum.
 
-use crate::{printer, tune::Drive};
+use crate::{
+    printer,
+    repair::Undo,
+    tune::{starter_id, Drive},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{Ipv4Addr, SocketAddr, TcpStream},
@@ -48,6 +52,8 @@ pub struct Facts {
     pub zone: String,
     /// Minutos em relação a Greenwich, agora.
     pub offset: Option<i32>,
+    /// O Windows acerta a hora pela internet.
+    pub auto_time: Option<bool>,
     /// Minutos até dormir, na tomada. Zero é nunca.
     pub sleep: Option<u32>,
     pub hibernate: Option<u32>,
@@ -75,6 +81,29 @@ pub struct Net {
     /// `Public`, `Private` ou `DomainAuthenticated`.
     pub profile: String,
     pub wireless: bool,
+    pub index: u32,
+    pub gateway: String,
+    /// O número de fábrica do roteador. Não sai daqui: lá fora vai só `router`.
+    #[serde(skip_serializing)]
+    pub mac: String,
+    /// O mesmo roteador tem sempre o mesmo. Vazio: não deu para reconhecer.
+    #[serde(skip_deserializing)]
+    pub router: String,
+}
+
+impl Net {
+    pub fn router_id(&self) -> String {
+        let mac: String = self
+            .mac
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .collect::<String>()
+            .to_uppercase();
+        if mac.len() != 12 || mac.chars().all(|c| c == '0') || mac.chars().all(|c| c == 'F') {
+            return String::new();
+        }
+        starter_id("router", &mac)
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
@@ -119,6 +148,10 @@ pub struct Look {
     pub internet: bool,
     pub hub: Option<Knock>,
     pub server: Option<Knock>,
+    /// Os consertos daqui que dá para desfazer. Quem não manda isto não sabe consertar.
+    pub undo: Vec<Undo>,
+    /// O fuso que alguém já disse ser o do posto, em minutos.
+    pub chosen: Option<i32>,
 }
 
 /// O Windows por baixo.
@@ -151,7 +184,10 @@ pub fn look(
     drives: Vec<Drive>,
     printers: Option<printer::Look>,
 ) -> Result<Look, String> {
-    let facts = surveyor.facts().ok_or(SILENT)?;
+    let mut facts = surveyor.facts().ok_or(SILENT)?;
+    for net in &mut facts.nets {
+        net.router = net.router_id();
+    }
     let reading = facts
         .services
         .iter()
@@ -189,13 +225,24 @@ pub fn look(
         internet: surveyor.cloud(),
         hub,
         server,
+        undo: vec![],
+        chosen: None,
     })
 }
 
 /// O que `Facts` lê. Nada aqui grava: só `Get-`, e o `powercfg` com `/q`, que consulta.
 pub fn script() -> String {
-    SCRIPT.replace('\n', "")
+    SCRIPT
+        .replace("@NETS@", NETS)
+        .replace("@TIME@", TIME)
+        .replace('\n', "")
 }
+
+/// As redes com saída, e o roteador de cada uma.
+pub(crate) const NETS: &str = r"$rt=@(Get-NetRoute -DestinationPrefix '0.0.0.0/0'|%{$_.InterfaceIndex});
+$nt=@(Get-NetIPAddress -AddressFamily IPv4|?{$rt -contains $_.InterfaceIndex}|%{$i=$_.InterfaceIndex;$a=Get-NetAdapter -InterfaceIndex $i;$gw=[string](Get-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex $i|Sort-Object RouteMetric|Select-Object -First 1).NextHop;$mc=[string](Get-NetNeighbor -InterfaceIndex $i -IPAddress $gw|Select-Object -First 1).LinkLayerAddress;[ordered]@{name=[string]$_.InterfaceAlias;address=[string]$_.IPAddress;automatic=([string]$_.PrefixOrigin -eq 'Dhcp');profile=[string](Get-NetConnectionProfile -InterfaceIndex $i).NetworkCategory;wireless=([string]$a.PhysicalMediaType -like '*802.11*');index=[int]$i;gateway=$gw;mac=$mc}});";
+/// Ligado é ter de onde perguntar, e o serviço não estar desativado.
+pub(crate) const TIME: &str = r"$tk='HKLM:\SYSTEM\CurrentControlSet\Services\W32Time';$tp=Get-ItemProperty -LiteralPath ($tk+'\Parameters');$ts=(Get-ItemProperty -LiteralPath $tk).Start;";
 
 const SCRIPT: &str = r"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';
 function Idle($group,$setting){$h=@(powercfg /q SCHEME_CURRENT $group $setting|Select-String ':\s*0x([0-9a-fA-F]{8})\s*$'|%{[Convert]::ToUInt32($_.Matches[0].Groups[1].Value,16)});if($h.Count -ge 2){$h[$h.Count-2]}else{$null}};
@@ -203,14 +250,14 @@ $sl=Idle 'SUB_SLEEP' 'STANDBYIDLE';$hi=Idle 'SUB_SLEEP' 'HIBERNATEIDLE';$us=Idle
 $sd=@(Get-CimInstance Win32_Process|?{$_.Name -eq 'explorer.exe'}|%{[string]($_|Invoke-CimMethod -MethodName GetOwnerSid).Sid}|Sort-Object -Unique);
 $ad=$null;if($sd.Count -eq 1 -and $sd[0]){$mb=@(Get-LocalGroupMember -SID 'S-1-5-32-544'|%{[string]$_.SID.Value});if($mb.Count){$ad=[bool]($mb -contains $sd[0])}};
 $tz=Get-TimeZone;
-$rt=@(Get-NetRoute -DestinationPrefix '0.0.0.0/0'|%{$_.InterfaceIndex});
-$nt=@(Get-NetIPAddress -AddressFamily IPv4|?{$rt -contains $_.InterfaceIndex}|%{$i=$_.InterfaceIndex;$a=Get-NetAdapter -InterfaceIndex $i;[ordered]@{name=[string]$_.InterfaceAlias;address=[string]$_.IPAddress;automatic=([string]$_.PrefixOrigin -eq 'Dhcp');profile=[string](Get-NetConnectionProfile -InterfaceIndex $i).NetworkCategory;wireless=([string]$a.PhysicalMediaType -like '*802.11*')}});
+@NETS@
+@TIME@
 $ls=@(Get-NetTCPConnection -State Listen|?{5432,5433,8080,8090 -contains $_.LocalPort}|Sort-Object LocalPort -Unique|%{[ordered]@{port=[int]$_.LocalPort;program=[string](Get-Process -Id $_.OwningProcess).ProcessName}});
 $sv=@(Get-CimInstance Win32_Service|?{$_.PathName -match '(pg_ctl|postgres|webPosto\w*|IntegraWebService)\.exe'}|%{$m=[regex]::Match([string]$_.PathName,'(?i)(pg_ctl|postgres|webPosto\w*|IntegraWebService)\.exe');[ordered]@{name=[string]$_.Name;program=$m.Value;running=([string]$_.State -eq 'Running')}});
 $av=@(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct|%{[string]$_.displayName}|Sort-Object -Unique);
 $rs=[bool]((Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'));
 $cm=@(Get-CimInstance Win32_PnPEntity|?{$_.PNPClass -eq 'Ports' -and [string]$_.Name -match '\((COM\d+)\)'}|%{$n=[string]$_.Name;[ordered]@{port=[regex]::Match($n,'\((COM\d+)\)').Groups[1].Value;name=($n -replace '\s*\(COM\d+\)','');problem=[int]$_.ConfigManagerErrorCode}});
-ConvertTo-Json -Depth 4 -Compress ([ordered]@{bits64=[Environment]::Is64BitOperatingSystem;admin=$ad;zone=[string]$tz.Id;offset=$(if($tz){[int]$tz.GetUtcOffset((Get-Date)).TotalMinutes}else{$null});sleep=$(if($null -ne $sl){[int]($sl/60)}else{$null});hibernate=$(if($null -ne $hi){[int]($hi/60)}else{$null});usb_naps=$(if($null -ne $us){[bool]$us}else{$null});nets=$nt;listening=$ls;services=$sv;folder=[bool](Test-Path -LiteralPath 'C:\Quality');antivirus=$av;restart=$rs;coms=$cm});exit 0";
+ConvertTo-Json -Depth 4 -Compress ([ordered]@{bits64=[Environment]::Is64BitOperatingSystem;admin=$ad;zone=[string]$tz.Id;offset=$(if($tz){[int]$tz.GetUtcOffset((Get-Date)).TotalMinutes}else{$null});auto_time=$(if($tp.Type){($tp.Type -ne 'NoSync') -and ($ts -ne 4)}else{$null});sleep=$(if($null -ne $sl){[int]($sl/60)}else{$null});hibernate=$(if($null -ne $hi){[int]($hi/60)}else{$null});usb_naps=$(if($null -ne $us){[bool]$us}else{$null});nets=$nt;listening=$ls;services=$sv;folder=[bool](Test-Path -LiteralPath 'C:\Quality');antivirus=$av;restart=$rs;coms=$cm});exit 0";
 
 #[cfg(test)]
 mod tests {
@@ -335,6 +382,25 @@ mod tests {
         assert_eq!((facts.admin, facts.hibernate), (None, None));
         assert_eq!(facts.sleep, Some(30));
         assert!(look(&mut Fake::default(), &Order::default(), vec![], None).is_err());
+    }
+
+    #[test]
+    fn o_roteador_e_reconhecido_e_o_numero_dele_nao_sai_daqui() {
+        let net = |mac: &str| Net {
+            mac: mac.into(),
+            ..Net::default()
+        };
+        let known = net("A4-2B-B0-11-22-33").router_id();
+        assert_eq!(known, net("a4:2b:b0:11:22:33").router_id());
+        assert_ne!(known, net("A4-2B-B0-11-22-34").router_id());
+        for none in ["", "00-00-00-00-00-00", "FF-FF-FF-FF-FF-FF", "A4-2B"] {
+            assert_eq!(net(none).router_id(), "");
+        }
+        let mut pc = fake(vec![]);
+        pc.facts.as_mut().unwrap().nets = vec![net("A4-2B-B0-11-22-33")];
+        let seen = look(&mut pc, &Order::default(), vec![], None).unwrap();
+        let text = serde_json::to_string(&seen).unwrap();
+        assert!(text.contains(&known) && !text.contains("A4-2B"));
     }
 
     #[test]
