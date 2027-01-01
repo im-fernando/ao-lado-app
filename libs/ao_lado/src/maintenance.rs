@@ -7,7 +7,7 @@ use crate::{
     clock::Watchmaker,
     database::Script,
     device::{self, Enrollment, Registration},
-    files, printer,
+    files, prepare, printer,
     protocol::{device_request, Transport},
     station::{Orders, Report, Station, Watcher},
     tune::{self, Tuner},
@@ -311,6 +311,9 @@ struct Command {
     apply: bool,
     #[serde(default)]
     printer: printer::Order,
+    /// O que conferir num computador novo.
+    #[serde(default)]
+    prepare: prepare::Order,
     /// O número que sai no papel de teste, e a hora de lá.
     #[serde(default)]
     code: String,
@@ -334,6 +337,7 @@ pub struct Maintenance<M> {
     updates: Option<Updates>,
     tuner: Option<Box<dyn Tuner>>,
     printers: Option<printer::Desk>,
+    surveyor: Option<Box<dyn prepare::Surveyor>>,
     /// Quando se anotou a última configuração boa das impressoras.
     printers_at: Option<Instant>,
     brand: Option<Shelf>,
@@ -358,6 +362,7 @@ impl<M: Machine> Maintenance<M> {
             updates: None,
             tuner: None,
             printers: None,
+            surveyor: None,
             printers_at: None,
             brand: None,
             watchmaker: Watchmaker::default(),
@@ -383,6 +388,12 @@ impl<M: Machine> Maintenance<M> {
         // A entrada de antes de cada conserto fica junto do registro deste computador.
         let memory = self.path.with_file_name("impressoras.json");
         self.printers = Some(printer::Desk::new(printers, memory));
+        self
+    }
+
+    /// Sistema em que se instala o webPosto.
+    pub fn surveying(mut self, surveyor: Box<dyn prepare::Surveyor>) -> Self {
+        self.surveyor = Some(surveyor);
         self
     }
 
@@ -528,6 +539,7 @@ impl<M: Machine> Maintenance<M> {
                 "tune-look" | "tune-clean" | "tune-starter" | "tune-shield" => {
                     self.tune(&command).map(Some)
                 }
+                "prepare-look" => self.prepare(&command.prepare).map(Some),
                 "printer-look" => match &mut self.printers {
                     Some(desk) => desk
                         .look()
@@ -575,6 +587,14 @@ impl<M: Machine> Maintenance<M> {
             updates.offered(&registration.api, &device, &offer, now);
         }
         Some(self.watched)
+    }
+
+    fn prepare(&mut self, order: &prepare::Order) -> Result<String, String> {
+        let surveyor = self.surveyor.as_mut().ok_or(ONLY_WINDOWS)?;
+        let drives = self.tuner.as_mut().map_or(vec![], |t| t.drives());
+        let printers = self.printers.as_mut().and_then(|desk| desk.look().ok());
+        let look = prepare::look(surveyor.as_mut(), order, drives, printers)?;
+        serde_json::to_string(&look).map_err(|e| e.to_string())
     }
 
     fn tune(&mut self, command: &Command) -> Result<String, String> {

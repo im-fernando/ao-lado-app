@@ -11,6 +11,7 @@ pub mod maintenance;
 pub mod marks;
 pub mod pay;
 pub mod pdv_config;
+pub mod prepare;
 pub mod printer;
 pub mod protocol;
 pub mod station;
