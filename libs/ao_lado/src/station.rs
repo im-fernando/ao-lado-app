@@ -1785,7 +1785,7 @@ mod tests {
 
     #[test]
     fn a_versao_do_pdv_aparece_ate_com_ele_fechado() {
-        let mut w = watcher("versao");
+        let mut w = watcher("versao-fechado");
         let root = w.station.root.clone();
         std::fs::create_dir_all(root.join("Conf")).unwrap();
         std::fs::create_dir_all(root.join("PDV")).unwrap();
