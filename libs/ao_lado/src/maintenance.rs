@@ -866,6 +866,12 @@ mod tests {
         fn updating(&mut self) -> bool {
             false
         }
+        fn program(&mut self, _: &Part) -> Option<PathBuf> {
+            None
+        }
+        fn file_version(&self, _: &std::path::Path) -> Option<String> {
+            None
+        }
         fn databases(&mut self) -> Vec<Postgres> {
             vec![]
         }

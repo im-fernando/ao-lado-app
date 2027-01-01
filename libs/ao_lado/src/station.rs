@@ -15,7 +15,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Computador de posto costuma ser fraco: numa volta, no máximo isto por registro.
@@ -130,6 +130,10 @@ pub trait Station {
     fn kill(&mut self, part: &Part) -> Result<(), String>;
     /// O atualizador da Quality para os serviços de propósito: ligar no meio estraga a atualização.
     fn updating(&mut self) -> bool;
+    /// O arquivo do programa de um serviço. O PDV, que não é um, se acha pela pasta.
+    fn program(&mut self, part: &Part) -> Option<PathBuf>;
+    /// A versão que o Windows mostra nas propriedades do arquivo.
+    fn file_version(&self, file: &Path) -> Option<String>;
     /// Os PostgreSQL rodando aqui. Costuma ser um, mas há posto com dois.
     fn databases(&mut self) -> Vec<Postgres>;
     /// Relê os arquivos de configuração. Ninguém é desconectado.
@@ -164,6 +168,12 @@ impl Station for Box<dyn Station> {
     }
     fn updating(&mut self) -> bool {
         (**self).updating()
+    }
+    fn program(&mut self, part: &Part) -> Option<PathBuf> {
+        (**self).program(part)
+    }
+    fn file_version(&self, file: &Path) -> Option<String> {
+        (**self).file_version(file)
     }
     fn databases(&mut self) -> Vec<Postgres> {
         (**self).databases()
@@ -298,6 +308,8 @@ pub struct Watcher<S> {
     /// Acabou de abrir: manda também o que já estava escrito.
     opened: bool,
     watched: HashMap<&'static str, Watched>,
+    /// A versão de cada programa, e a data do arquivo quando foi lida.
+    versions: HashMap<PathBuf, (Option<SystemTime>, Option<String>)>,
     /// O que ainda não chegou à API.
     findings: Vec<Finding>,
     actions: Vec<Action>,
@@ -312,6 +324,7 @@ impl<S: Station> Watcher<S> {
             follow: None,
             opened: false,
             watched: HashMap::new(),
+            versions: HashMap::new(),
             findings: vec![],
             actions: vec![],
         }
@@ -321,6 +334,7 @@ impl<S: Station> Watcher<S> {
     pub fn look(&mut self, now: Instant) -> Option<Report> {
         let root = self.station.root()?;
         let updating = self.station.updating();
+        let pdv = pdv_program(&root);
         let mut parts = vec![];
         let mut lines = vec![];
         for part in &PARTS {
@@ -329,6 +343,12 @@ impl<S: Station> Watcher<S> {
                 self.watched.remove(part.key);
                 continue;
             }
+            let file = match part.key {
+                "database" => None,
+                "pdv" => pdv.clone(),
+                _ => self.station.program(part),
+            };
+            let from_file = file.and_then(|file| self.version_of(&file));
             let watched = self.watched.entry(part.key).or_default();
             if self.opened && self.follow.as_deref() == Some(part.key) {
                 lines.extend(watched.tail.recent().iter().map(|line| cover(line)));
@@ -379,11 +399,13 @@ impl<S: Station> Watcher<S> {
             } else {
                 watched.bad_since = None;
             }
+            // O registro diz a de quem está rodando; o arquivo, a de quem rodaria.
+            let version = watched.version.clone().or(from_file);
             let gave_up = bad && !fixed && watched.attempts.len() >= ATTEMPTS;
             parts.push(PartReport {
                 key: part.key,
                 state: service.state,
-                version: watched.version.clone(),
+                version,
                 last_line_at: watched.last_line_at.clone(),
                 silent,
                 gave_up,
@@ -402,8 +424,25 @@ impl<S: Station> Watcher<S> {
             actions: self.actions.clone(),
             lines,
             pay_port: pay.then(|| pay_port(&root)).flatten(),
-            pdv: pdv_config::read(&join(&root, PDV_CONFIG)),
+            pdv: pdv_config::read(&join(&root, PDV_CONFIG)).map(|config| PdvConfig {
+                version: pdv.and_then(|file| self.version_of(&file)),
+                ..config
+            }),
         })
+    }
+
+    /// Abre o arquivo só quando ele muda: atualizou, a data é outra.
+    fn version_of(&mut self, file: &Path) -> Option<String> {
+        let changed = std::fs::metadata(file).ok()?.modified().ok();
+        if let Some((at, version)) = self.versions.get(file) {
+            if *at == changed {
+                return version.clone();
+            }
+        }
+        let version = self.station.file_version(file);
+        self.versions
+            .insert(file.to_owned(), (changed, version.clone()));
+        version
     }
 
     /// Alguém acompanha as linhas agora.
@@ -961,6 +1000,21 @@ fn server_port(config: &str) -> u16 {
         .unwrap_or(PAY_PORT)
 }
 
+/// O programa do caixa, na raiz ou numa pasta dela. A dos registros fica de fora: tem arquivo demais.
+fn pdv_program(root: &Path) -> Option<PathBuf> {
+    const NAME: &str = "QualityPDV_PAF.exe";
+    let here = root.join(NAME);
+    if here.is_file() {
+        return Some(here);
+    }
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|entry| !entry.file_name().eq_ignore_ascii_case("LOG"))
+        .map(|entry| entry.path().join(NAME))
+        .find(|file| file.is_file())
+}
+
 fn configs_in(folder: &Path) -> Vec<String> {
     let mut found: Vec<_> = std::fs::read_dir(folder)
         .into_iter()
@@ -1015,6 +1069,8 @@ mod tests {
         listeners: Vec<Listener>,
         port_open: bool,
         databases: Vec<Postgres>,
+        /// Quantas vezes se abriu um arquivo para saber a versão.
+        read: std::cell::Cell<u32>,
     }
     impl Station for Fake {
         fn root(&self) -> Option<PathBuf> {
@@ -1038,6 +1094,13 @@ mod tests {
         }
         fn updating(&mut self) -> bool {
             self.updating
+        }
+        fn program(&mut self, _: &Part) -> Option<PathBuf> {
+            None
+        }
+        fn file_version(&self, file: &Path) -> Option<String> {
+            self.read.set(self.read.get() + 1);
+            std::fs::read_to_string(file).ok()
         }
         fn databases(&mut self) -> Vec<Postgres> {
             self.databases.clone()
@@ -1104,6 +1167,7 @@ mod tests {
             listeners: vec![],
             port_open: false,
             databases: vec![],
+            read: Default::default(),
         });
         watcher.delivered(orders(None));
         watcher
@@ -1481,6 +1545,33 @@ mod tests {
         w.reload_database(&file).unwrap();
         assert_eq!(w.station.calls, ["reload 5433"]);
         assert!(w.reload_database(&found.groups[2].paths[0]).is_err());
+    }
+
+    #[test]
+    fn a_versao_do_pdv_aparece_ate_com_ele_fechado() {
+        let mut w = watcher("versao");
+        let root = w.station.root.clone();
+        std::fs::create_dir_all(root.join("Conf")).unwrap();
+        std::fs::create_dir_all(root.join("PDV")).unwrap();
+        std::fs::write(
+            root.join("Conf").join("PDV.ini"),
+            "PDV=1\r\n[BANCO DE DADOS]\r\nIP=localhost\r\n",
+        )
+        .unwrap();
+        let program = root.join("PDV").join("QualityPDV_PAF.exe");
+        std::fs::write(&program, "26.12.2.0").unwrap();
+        w.station.states.remove("pdv");
+        let now = Instant::now();
+        let version = |w: &mut Watcher<Fake>| w.look(now).unwrap().pdv.unwrap().version;
+        assert_eq!(version(&mut w).as_deref(), Some("26.12.2.0"));
+        version(&mut w);
+        assert_eq!(w.station.read.get(), 1, "não abre de novo sem mudar");
+        // Atualizou: o arquivo é outro.
+        std::fs::write(&program, "26.12.3.0").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&program).unwrap();
+        file.set_modified(later).unwrap();
+        assert_eq!(version(&mut w).as_deref(), Some("26.12.3.0"));
     }
 
     #[test]

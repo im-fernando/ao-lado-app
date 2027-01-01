@@ -305,48 +305,88 @@ mod system {
         place.to_lowercase().starts_with(&drive.to_lowercase())
     }
 
-    /// O nome do programa como o fabricante escreveu: "Google Chrome", e não "chrome.exe".
-    pub fn title(path: &str) -> Option<String> {
-        use windows::{
-            core::HSTRING,
-            Win32::Storage::FileSystem::{
-                GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
-            },
-        };
-        let path = HSTRING::from(path);
-        // SAFETY: `block` tem o tamanho que o Windows pediu, e os ponteiros que ele devolve
-        // apontam para dentro dele, que vive até o fim da função.
-        unsafe {
-            let size = GetFileVersionInfoSizeW(&path, None);
-            if size == 0 {
-                return None;
+    /// O que o fabricante gravou dentro do arquivo do programa.
+    struct About(Vec<u8>);
+
+    impl About {
+        fn of(path: &str) -> Option<Self> {
+            use windows::{
+                core::HSTRING,
+                Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW},
+            };
+            let path = HSTRING::from(path);
+            // SAFETY: `block` tem o tamanho que o Windows pediu.
+            unsafe {
+                let size = GetFileVersionInfoSizeW(&path, None);
+                if size == 0 {
+                    return None;
+                }
+                let mut block = vec![0u8; size as usize];
+                GetFileVersionInfoW(&path, None, size, block.as_mut_ptr().cast()).ok()?;
+                Some(Self(block))
             }
-            let mut block = vec![0u8; size as usize];
-            GetFileVersionInfoW(&path, None, size, block.as_mut_ptr().cast()).ok()?;
-            let query = |name: &str| -> Option<(*const u16, usize)> {
-                let mut found = std::ptr::null_mut();
-                let mut length = 0u32;
-                let ok = VerQueryValueW(
-                    block.as_ptr().cast(),
+        }
+
+        /// O ponteiro aponta para dentro de `self`, e o tamanho é o que o Windows disse.
+        fn query(&self, name: &str) -> Option<(*const u16, usize)> {
+            use windows::{core::HSTRING, Win32::Storage::FileSystem::VerQueryValueW};
+            let mut found = std::ptr::null_mut();
+            let mut length = 0u32;
+            // SAFETY: o bloco foi preenchido pelo Windows, e vive enquanto `self`.
+            let ok = unsafe {
+                VerQueryValueW(
+                    self.0.as_ptr().cast(),
                     &HSTRING::from(name),
                     &mut found,
                     &mut length,
-                );
-                (ok.as_bool() && !found.is_null() && length > 0)
-                    .then_some((found as *const u16, length as usize))
+                )
             };
-            let (languages, bytes) = query(r"\VarFileInfo\Translation")?;
-            if bytes < 4 {
-                return None;
-            }
-            let (language, page) = (*languages, *languages.add(1));
-            let (text, letters) = query(&format!(
-                "\\StringFileInfo\\{language:04x}{page:04x}\\FileDescription"
-            ))?;
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(text, letters));
-            super::filled(text.trim_end_matches('\0').to_owned())
+            (ok.as_bool() && !found.is_null() && length > 0)
+                .then_some((found as *const u16, length as usize))
         }
     }
+
+    /// O nome do programa como o fabricante escreveu: "Google Chrome", e não "chrome.exe".
+    pub fn title(path: &str) -> Option<String> {
+        let about = About::of(path)?;
+        let (languages, bytes) = about.query(r"\VarFileInfo\Translation")?;
+        if bytes < 4 {
+            return None;
+        }
+        // SAFETY: conferido acima que há dois números de 16 bits.
+        let (language, page) = unsafe { (*languages, *languages.add(1)) };
+        let (text, letters) = about.query(&format!(
+            "\\StringFileInfo\\{language:04x}{page:04x}\\FileDescription"
+        ))?;
+        // SAFETY: o tamanho é o que o Windows disse, em letras.
+        let text = unsafe { std::slice::from_raw_parts(text, letters) };
+        let text = String::from_utf16_lossy(text);
+        super::filled(text.trim_end_matches('\0').to_owned())
+    }
+
+    /// "26.12.2.0", a das propriedades do arquivo. Sem nenhuma gravada, nada.
+    pub fn version(path: &str) -> Option<String> {
+        let about = About::of(path)?;
+        let (fixed, bytes) = about.query("\\")?;
+        // `VS_FIXEDFILEINFO`: a versão está no terceiro e no quarto número de 32 bits, e cada um
+        // guarda dois pedaços, o mais importante na metade de cima.
+        if bytes < 16 {
+            return None;
+        }
+        // SAFETY: conferido acima que há oito números de 16 bits.
+        let half = |at: usize| unsafe { *fixed.add(at) };
+        let pieces = [half(5), half(4), half(7), half(6)];
+        pieces
+            .iter()
+            .any(|piece| *piece != 0)
+            .then(|| pieces.map(|piece| piece.to_string()).join("."))
+    }
+}
+
+/// A versão que o Windows mostra nas propriedades do arquivo.
+#[cfg(windows)]
+pub fn file_version(file: &std::path::Path) -> Option<String> {
+    system::version(&file.to_string_lossy())
 }
 
 #[cfg(not(target_os = "windows"))]

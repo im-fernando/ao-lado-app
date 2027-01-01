@@ -314,6 +314,14 @@ impl Station for WebPosto {
         })
     }
 
+    fn program(&mut self, part: &Part) -> Option<PathBuf> {
+        service_program(&self.name(part)?)
+    }
+
+    fn file_version(&self, file: &Path) -> Option<String> {
+        crate::ao_lado_machine::file_version(file)
+    }
+
     fn databases(&mut self) -> Vec<Postgres> {
         let services = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(SERVICES);
         let Ok(services) = services else {

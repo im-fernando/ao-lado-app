@@ -16,6 +16,9 @@ pub struct PdvConfig {
     pub number: String,
     /// `localhost` ou o IP do servidor.
     pub server: String,
+    /// A do programa do caixa, mesmo com ele fechado. Não vem deste arquivo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// Em bytes: o arquivo é do Windows antigo, e regravar como UTF-8 estragaria os acentos.
@@ -70,6 +73,7 @@ pub fn read(file: &Path) -> Option<PdvConfig> {
     Some(PdvConfig {
         number: number.unwrap_or_default(),
         server: server.filter(|s| !s.is_empty())?,
+        version: None,
     })
 }
 
