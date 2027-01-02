@@ -34,6 +34,11 @@ pub const TEXT: &str = "Este computador vai reiniciar em 5 minutos.\n\n\
 pub const HELD_TEXT: &str = "O PDV foi fechado, e o computador não reiniciou.\n\n\
     Abra o PDV para voltar a vender.";
 
+/// O que a pessoa do posto lê depois que a equipe fecha o PDV daqui.
+pub const CLOSED_TEXT: &str = "O PDV estava travado e foi fechado pelo suporte.\n\n\
+    Abra o PDV para voltar a vender.";
+
+const STUCK: &str = "O PDV não fechou.";
 const UNABLE: &str = "Este computador não sabe reiniciar sozinho.";
 
 /// O que houve com o aviso.
@@ -120,7 +125,7 @@ pub struct Weekly {
 }
 
 /// O PDV do webPosto, e nenhum outro: o nome inteiro do programa, dentro da pasta dele.
-fn is_pdv(path: &str, root: &Path) -> bool {
+pub(crate) fn is_pdv(path: &str, root: &Path) -> bool {
     let pieces = |path: &str| -> Vec<String> {
         path.trim_start_matches(r"\\?\")
             .split(['\\', '/'])
@@ -176,7 +181,7 @@ fn close_pdv(system: &dyn Restarter, root: &Path) -> Result<bool, String> {
     if open_pdvs(system, root).is_empty() {
         Ok(true)
     } else {
-        Err("O PDV não fechou, e o computador não reiniciou.".to_owned())
+        Err(STUCK.to_owned())
     }
 }
 
@@ -228,7 +233,8 @@ impl Weekly {
     pub fn restart(&mut self, now: Instant, root: Option<&Path>) -> Result<Outcome, String> {
         let system = self.system.clone().ok_or(UNABLE)?;
         let pdv_closed = match root {
-            Some(root) => close_pdv(system.as_ref(), root)?,
+            Some(root) => close_pdv(system.as_ref(), root)
+                .map_err(|why| format!("{why} O computador não reiniciou."))?,
             None => false,
         };
         if let Err(why) = system.restart() {
@@ -241,6 +247,22 @@ impl Weekly {
         self.left_at = Some(now);
         self.pdv_closed = pdv_closed;
         Ok(Outcome::Going { pdv_closed })
+    }
+
+    /// Fecha o PDV travado, e mais nada. Só por ordem de uma pessoa: venda aberta na tela se perde.
+    ///
+    /// Como no reinício, ninguém o abre daqui: o atalho, a pasta de início e a permissão são os de quem
+    /// está no posto, e o aviso na tela pede para abrir.
+    pub fn close_pdv(&self, root: &Path) -> Result<String, String> {
+        let system = self
+            .system
+            .as_deref()
+            .ok_or("Isto só funciona no Windows.")?;
+        if !close_pdv(system, root)? {
+            return Err("O PDV não está aberto neste computador.".to_owned());
+        }
+        system.tell(TITLE, CLOSED_TEXT);
+        Ok("PDV fechado. Peça para abrirem de novo no posto.".to_owned())
     }
 
     /// Chame a cada volta. O Windows aceitou e continua aberto: desiste, e pede para abrirem o PDV.

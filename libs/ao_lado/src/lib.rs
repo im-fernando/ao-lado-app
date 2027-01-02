@@ -20,6 +20,7 @@ pub mod marks;
 pub mod network;
 pub mod pay;
 pub mod pdv_config;
+pub mod pdv_load;
 pub mod prepare;
 pub mod printer;
 pub mod protocol;

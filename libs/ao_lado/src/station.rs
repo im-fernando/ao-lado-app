@@ -11,6 +11,8 @@ use crate::{
     log_files,
     pay::{self, Antivirus, Firewall, Listener},
     pdv_config::{self, PdvConfig},
+    pdv_load::{Load, Loads, Told},
+    weekly::is_pdv,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -188,6 +190,10 @@ pub trait Station {
     fn breath(&self) -> Duration {
         pay::BREATH
     }
+    /// Os PDVs abertos, e quanto do Windows cada um usa.
+    fn pdv_loads(&mut self) -> Vec<Load> {
+        vec![]
+    }
 }
 
 impl Station for Box<dyn Station> {
@@ -242,6 +248,9 @@ impl Station for Box<dyn Station> {
     fn breath(&self) -> Duration {
         (**self).breath()
     }
+    fn pdv_loads(&mut self) -> Vec<Load> {
+        (**self).pdv_loads()
+    }
 }
 
 /// O que procurar. Vem da API: erro novo não pede programa novo no posto.
@@ -265,6 +274,9 @@ pub struct Rule {
     pub all: Vec<String>,
     #[serde(default)]
     pub none: Vec<String>,
+    /// Na hora deste erro, guarda também os números do PDV.
+    #[serde(default)]
+    pub shot: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -343,6 +355,9 @@ pub struct Report {
     pub gauge: Option<Gauge>,
     /// Há quantos segundos não se vê sinal de venda, ou desde quando se olha.
     pub quiet: u64,
+    /// Quanto do Windows o PDV usa, e as fotos dos erros dele. Poucas vezes por hora.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdv_load: Option<Told>,
 }
 
 /// O que a API manda de volta.
@@ -396,6 +411,7 @@ pub struct Watcher<S> {
     /// O que ainda não chegou à API.
     findings: Vec<Finding>,
     actions: Vec<Action>,
+    loads: Loads,
 }
 
 impl<S: Station> Watcher<S> {
@@ -415,6 +431,7 @@ impl<S: Station> Watcher<S> {
             last_written: None,
             findings: vec![],
             actions: vec![],
+            loads: Loads::default(),
         }
     }
 
@@ -426,6 +443,7 @@ impl<S: Station> Watcher<S> {
         let pdv = pdv_program(&root);
         let mut parts = vec![];
         let mut lines = vec![];
+        let mut shots = vec![];
         for part in &PARTS {
             if (part.key == GAUGE && !self.gauge) || (part.key == AUTOSALE && !self.autosale) {
                 continue;
@@ -472,6 +490,10 @@ impl<S: Station> Watcher<S> {
                 }
                 if part.key == GAUGE {
                     self.gauged.read(&line, stamp(&line), now);
+                }
+                if part.key == "pdv" {
+                    self.loads.heard(&line);
+                    shots.extend(shot(&self.catalog, &folded));
                 }
                 let at = watched.last_line_at.clone().unwrap_or_default();
                 note(
@@ -548,6 +570,13 @@ impl<S: Station> Watcher<S> {
                 }),
             });
         }
+        if !shots.is_empty() || self.loads.is_due(now) {
+            self.look_at_pdv(now);
+        }
+        for rule in &shots {
+            let version = self.pdv_version();
+            self.loads.failed(rule, version.as_deref(), now);
+        }
         self.opened = false;
         self.sold_at = Some(sold_at);
         drop_code(&mut lines);
@@ -583,6 +612,26 @@ impl<S: Station> Watcher<S> {
             }),
             gauge: gauge.then(|| self.gauged.told(now)),
             quiet: now.saturating_duration_since(sold_at).as_secs(),
+            pdv_load: self.loads.told(now),
+        })
+    }
+
+    /// Olha os PDVs abertos agora. Chame também antes de fechar um: depois, não há o que ler.
+    pub fn look_at_pdv(&mut self, now: Instant) {
+        let Some(root) = self.station.root() else {
+            return;
+        };
+        let mut open = self.station.pdv_loads();
+        open.retain(|load| is_pdv(&load.path, &root));
+        let version = self.pdv_version();
+        self.loads.look(open, version.as_deref(), now);
+    }
+
+    fn pdv_version(&mut self) -> Option<String> {
+        let told = self.watched.get("pdv").and_then(|w| w.version.clone());
+        told.or_else(|| {
+            let root = self.station.root()?;
+            self.version_of(&pdv_program(&root)?)
         })
     }
 
@@ -666,6 +715,7 @@ impl<S: Station> Watcher<S> {
         let kept = !self.gauge;
         self.findings.retain(|found| kept && found.part == GAUGE);
         self.actions.retain(|action| kept && action.part == GAUGE);
+        self.loads.delivered();
         if let Some(catalog) = orders.catalog {
             self.catalog = catalog;
         }
@@ -895,6 +945,12 @@ fn matches(rule: &Rule, part: &str, folded: &str) -> bool {
         && !rule.all.is_empty()
         && rule.all.iter().all(|w| folded.contains(w.as_str()))
         && !rule.none.iter().any(|w| folded.contains(w.as_str()))
+}
+
+/// O erro desta linha pede a foto dos números do PDV.
+fn shot(catalog: &Catalog, folded: &str) -> Option<String> {
+    let rule = catalog.rules.iter().find(|r| matches(r, "pdv", folded))?;
+    rule.shot.then(|| rule.id.clone())
 }
 
 fn answer<'a>(catalog: &'a Catalog, part: &str, folded: &str) -> Option<&'a str> {
@@ -1585,6 +1641,8 @@ mod tests {
         autosale: Option<PathBuf>,
         /// Quantas vezes se abriu um arquivo para saber a versão, ou se perguntou ao Pay.
         read: std::cell::Cell<u32>,
+        pdvs: Vec<Load>,
+        looks: u32,
     }
     impl Station for Fake {
         fn root(&self) -> Option<PathBuf> {
@@ -1660,6 +1718,10 @@ mod tests {
         fn breath(&self) -> Duration {
             Duration::ZERO
         }
+        fn pdv_loads(&mut self) -> Vec<Load> {
+            self.looks += 1;
+            self.pdvs.clone()
+        }
     }
 
     const LOG: &str = "LOG/webPostoLeituraAutomacao/webPostoLeituraAutomacao.log";
@@ -1688,6 +1750,8 @@ mod tests {
             page: None,
             autosale: None,
             read: Default::default(),
+            pdvs: vec![],
+            looks: 0,
         });
         watcher.delivered(orders(None));
         watcher
@@ -1703,6 +1767,7 @@ mod tests {
                     parts: vec![],
                     all: words(&["libpq", "does not exist"]),
                     none: words(&["prepared statement"]),
+                    shot: false,
                 }],
                 ignore: words(&["remove conexao", "falha de comunicacao com o bico"]),
                 suspect: words(&["erro", "falha", "exception"]),
@@ -1711,6 +1776,7 @@ mod tests {
                     parts: words(&["pumps"]),
                     all: words(&["= object_does_not_exist_result"]),
                     none: vec![],
+                    shot: false,
                 }],
             }),
             guard: true,
@@ -1727,6 +1793,107 @@ mod tests {
     }
 
     const MISSING: &str = "ServicoGerouException - EPgNativeException: [FireDAC][Phys][PG][libpq] ERROR: relation \"cartao_nao_cadastrado_seq\" does not exist";
+
+    const PDV_LOG: &str = "LOG/QualityPDV_PAF/QualityPDV_PAF.log";
+
+    fn pdv_load(w: &Watcher<Fake>, pid: u32, gdi: u32) -> Load {
+        let inside = w.station.root.join("QualityPDV_PAF.exe");
+        Load {
+            pid,
+            path: inside.to_string_lossy().into_owned(),
+            open_for: 3_600,
+            gdi: Some(gdi),
+            user: Some(200),
+            handles: Some(800),
+            memory: Some(1 << 28),
+            gdi_limit: 10_000,
+            user_limit: 10_000,
+        }
+    }
+
+    #[test]
+    fn o_erro_de_desenho_do_pdv_leva_os_numeros_e_os_passos() {
+        let mut w = watcher("pdv-trava");
+        let mut with = orders(None);
+        with.catalog.as_mut().unwrap().rules.push(Rule {
+            id: "screen-resources".into(),
+            parts: vec!["pdv".into()],
+            all: vec!["out of system resources".into()],
+            none: vec![],
+            shot: true,
+        });
+        w.delivered(with);
+        let mine = pdv_load(&w, 7, 9_990);
+        let copy = Load {
+            pid: 8,
+            path: r"D:\Copia\QualityPDV_PAF.exe".into(),
+            ..mine.clone()
+        };
+        w.station.pdvs = vec![
+            Load {
+                gdi: Some(3_000),
+                ..mine.clone()
+            },
+            copy,
+        ];
+        let now = Instant::now();
+        let told = w.look(now).unwrap().pdv_load.unwrap();
+        assert_eq!(told.readings.len(), 1, "a cópia fora da pasta não conta");
+        assert_eq!(told.shots, []);
+        // Numa volta logo depois não se pergunta de novo ao Windows.
+        w.delivered(orders_keep());
+        assert_eq!(
+            w.look(now + Duration::from_secs(10)).unwrap().pdv_load,
+            None
+        );
+        assert_eq!(w.station.looks, 1);
+
+        w.station.pdvs = vec![mine];
+        let block = [
+            "Tform_principal.tmrTempoTimer",
+            "Exceção.........: Out of system resources",
+            "Classe Exceção..: EOutOfResources",
+            "Formulário......: form_principal_pdvnovo",
+            "Cliente JOSE DA SILVA",
+        ];
+        for line in block {
+            write(
+                &w,
+                PDV_LOG,
+                format!("2027-01-02 10:13:17.100 {line}\r\n").as_bytes(),
+            );
+        }
+        let report = w.look(now + Duration::from_secs(20)).unwrap();
+        let shots = report.pdv_load.clone().unwrap().shots;
+        assert_eq!(shots.len(), 2, "o erro, e perto do limite");
+        assert!(shots
+            .iter()
+            .all(|s| s.load.as_ref().unwrap().gdi == Some(9_990)));
+        assert!(shots.iter().any(|s| s.why == "screen-resources"));
+        assert_eq!(
+            shots[1].steps,
+            [
+                "Tform_principal.tmrTempoTimer",
+                "excecao: out of system resources",
+                "classe excecao: EOutOfResources",
+                "formulario: form_principal_pdvnovo",
+            ]
+        );
+        let sent = serde_json::to_string(&report).unwrap();
+        assert!(sent.contains(r#""pdvLoad""#) && sent.contains(r#""gdiLimit":10000"#));
+        assert!(!sent.contains("JOSE") && !sent.contains("path"), "{sent}");
+        // Sem resposta do servidor, a prova fica para a próxima.
+        let again = w.look(now + Duration::from_secs(30)).unwrap();
+        assert_eq!(again.pdv_load.unwrap().shots.len(), 2);
+    }
+
+    /// O servidor respondeu, e o catálogo é o mesmo.
+    fn orders_keep() -> Orders {
+        Orders {
+            catalog: None,
+            ..orders(None)
+        }
+    }
 
     #[test]
     fn acha_a_tabela_que_falta_e_conta_uma_vez_por_acontecimento() {
@@ -1875,6 +2042,7 @@ mod tests {
                     parts: vec![],
                     all: vec!["nao.encontrada".into()],
                     none: vec![],
+                    shot: false,
                 }],
                 suspect: vec!["exception".into()],
                 ..Catalog::default()

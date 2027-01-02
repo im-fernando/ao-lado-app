@@ -127,15 +127,19 @@ fn allow_restart() -> WindowsResult<()> {
 }
 
 /// Um processo aberto por nós, que o Windows segura até soltarmos: o número não passa a ser de outro.
-struct Process(HANDLE);
+pub(crate) struct Process(HANDLE);
 
 impl Process {
-    fn open(pid: u32, rights: PROCESS_ACCESS_RIGHTS) -> WindowsResult<Self> {
+    pub(crate) fn open(pid: u32, rights: PROCESS_ACCESS_RIGHTS) -> WindowsResult<Self> {
         // SAFETY: só pede a chave do processo, que o `Drop` devolve.
         unsafe { OpenProcess(rights, false, pid) }.map(Self)
     }
 
-    fn path(&self) -> WindowsResult<String> {
+    pub(crate) fn handle(&self) -> HANDLE {
+        self.0
+    }
+
+    pub(crate) fn path(&self) -> WindowsResult<String> {
         let mut text = vec![0u16; 32 * 1024];
         let mut length = text.len() as u32;
         // SAFETY: o tamanho é o do vetor, e o Windows devolve quanto escreveu.
@@ -158,7 +162,7 @@ impl Drop for Process {
     }
 }
 
-fn pids(program: &str) -> WindowsResult<Vec<u32>> {
+pub(crate) fn pids(program: &str) -> WindowsResult<Vec<u32>> {
     let mut found = vec![];
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -298,7 +302,7 @@ impl Restarter for WindowsRestarter {
 
     fn ask_to_close(&self, program: &Running) {
         log::info!(
-            "Ao Lado: reinício da semana, pedindo para fechar {} ({})",
+            "Ao Lado: pedindo para fechar {} ({})",
             program.path,
             program.pid
         );
@@ -311,11 +315,7 @@ impl Restarter for WindowsRestarter {
 
     fn end(&self, program: &Running) {
         match end(program) {
-            Ok(()) => log::info!(
-                "Ao Lado: reinício da semana, encerrou {} ({})",
-                program.path,
-                program.pid
-            ),
+            Ok(()) => log::info!("Ao Lado: encerrou {} ({})", program.path, program.pid),
             Err(e) => log::error!("Ao Lado: não encerrou {}: {}", program.path, e),
         }
     }

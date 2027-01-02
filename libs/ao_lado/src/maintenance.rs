@@ -872,6 +872,10 @@ impl<M: Machine> Maintenance<M> {
                 Some(watcher) => watcher.restart(&command.part).map(|()| None),
                 None => Err("Este computador não tem webPosto.".to_owned()),
             },
+            "close-pdv" => self.close_pdv(now).map(|text| {
+                good = text;
+                None
+            }),
             "run-sql" => match &mut self.watcher {
                 Some(watcher) => watcher
                     .run_sql(
@@ -1063,6 +1067,20 @@ impl<M: Machine> Maintenance<M> {
             },
         };
         self.told_weekly(command_id, done);
+    }
+
+    fn close_pdv(&mut self, now: Instant) -> Result<String, String> {
+        let watcher = self
+            .watcher
+            .as_mut()
+            .ok_or("Este computador não tem webPosto.")?;
+        if watcher.is_updating() {
+            return Err("O webPosto está sendo atualizado. Espere terminar.".to_owned());
+        }
+        let root = watcher.root().ok_or("Este computador não tem webPosto.")?;
+        // Os números de agora são a prova de por que ele travou.
+        watcher.look_at_pdv(now);
+        self.weekly.close_pdv(&root)
     }
 
     fn told_weekly(&mut self, command_id: String, done: Result<weekly::Outcome, String>) {
@@ -2204,6 +2222,64 @@ mod tests {
             held("segurou-saindo", false, false),
             (none.clone(), none, told.clone(), told)
         );
+    }
+
+    /// A equipe mandou fechar o PDV travado.
+    fn close_order(name: &str, root: PathBuf, shy: &Arc<Shy>) -> Value {
+        let mut m = maintenance(name)
+            .watching(Box::new(Posto(root)))
+            .restarting(shy.clone());
+        let order = json!({ "id": "1", "kind": "close-pdv" });
+        let api = Api::new(&[
+            json!({ "watched": false, "commands": [order] }),
+            quiet(false),
+        ]);
+        m.tick(&api, Instant::now());
+        api.sent()[1]["results"][0].clone()
+    }
+
+    #[test]
+    fn fecha_o_pdv_travado_e_pede_para_abrir() {
+        let others = (3, r"D:\Copia\QualityPDV_PAF.exe");
+        let shy = Arc::new(Shy {
+            stubborn: vec![1],
+            ..Shy::opening(&[(1, PDV), others])
+        });
+        // Uma venda há pouco ou alguém vendo a tela não impedem: quem mandou sabe, e confirmou.
+        shy.visited.store(true, Ordering::Relaxed);
+        let done = close_order("fecha-pdv", quality(), &shy);
+        assert_eq!(done["ok"], true);
+        assert!(done["message"].as_str().unwrap().contains("abrirem"));
+        assert_eq!(shy.did(), ["pede 1", "encerra 1", "recado"]);
+        assert_eq!(shy.open.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sem_pdv_aberto_ou_preso_no_windows_diz_o_que_houve() {
+        let shy = Arc::new(Shy::default());
+        let done = close_order("fecha-nada", quality(), &shy);
+        assert_eq!(done["ok"], false);
+        assert!(done["message"]
+            .as_str()
+            .unwrap()
+            .contains("não está aberto"));
+        assert!(shy.did().is_empty());
+
+        let shy = Arc::new(Shy {
+            immortal: vec![1],
+            ..Shy::opening(&[(1, PDV)])
+        });
+        let done = close_order("fecha-preso", quality(), &shy);
+        assert_eq!(done["message"], "O PDV não fechou.");
+        // Não se diz ao posto que fechou.
+        assert_eq!(shy.did(), ["pede 1", "encerra 1"]);
+
+        let done = close_order(
+            "fecha-sem-posto",
+            empty(),
+            &Arc::new(Shy::opening(&[(1, PDV)])),
+        );
+        assert_eq!(done["ok"], false);
     }
 
     #[test]
