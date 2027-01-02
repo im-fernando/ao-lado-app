@@ -15,6 +15,20 @@ só mexe com arquivos entra por `/acesso/#arquivos`.
 
 Quem pode o quê não se decide aqui: o computador de lá confere o passe e recusa o resto.
 
+## Quanto a entrada demorou
+
+Cada passo deixa uma marca de tempo no navegador de quem entra, só com o nome do passo e a hora. Com a tela
+aberta dentro do site, no console da página (F12):
+
+```js
+console.table(frames[0].tempos())
+```
+
+`ms` conta desde o pedido do passe, e `levou`, desde o passo anterior. "Chamou o computador" mais de uma vez
+quer dizer que o chamado, que vai por UDP, se perdeu no caminho: o costume é uma vez só, atendida em menos de
+meio segundo. Uma chamada só e muita demora até "atendeu" aponta para o computador ou a internet de lá. Entrar
+de novo começa outra conta.
+
 `npm run dev` abre em `http://localhost:5180/acesso/`. A chave pública do servidor de conexão entra na
 geração, em `VITE_AO_LADO_KEY`.
 

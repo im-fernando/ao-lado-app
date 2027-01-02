@@ -28,8 +28,8 @@ const BACKUP_TIMEOUT = 25_000;
  * O computador costuma atender em menos de meio segundo.
  */
 const CALLS = [
-  { asks: [0, 800, 2_000], wait: 4_000 },
-  { asks: [0, 1_500, 3_500], wait: 6_000 },
+  { asks: [0, 600, 1_500, 2_700], wait: 4_000 },
+  { asks: [0, 1_200, 2_600, 4_200], wait: 6_000 },
   { asks: [0, 3_000, 6_000], wait: 9_000 },
 ];
 /** A do motor de que o app parte. O servidor recusa quem não diz a sua. */
