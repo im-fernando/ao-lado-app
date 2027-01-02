@@ -10,6 +10,7 @@ pub mod clock;
 pub mod copies;
 pub mod database;
 pub mod device;
+pub mod emitter;
 pub mod evidence;
 pub mod files;
 pub mod gauge;

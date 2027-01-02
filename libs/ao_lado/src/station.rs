@@ -6,6 +6,7 @@
 use crate::{
     automation_log, copies,
     database::{self, Postgres, Script},
+    emitter::{Emitter, Emitters},
     files::{shown, Group, Shortcuts},
     gauge::{Gauge, Gauged},
     log_files,
@@ -278,6 +279,11 @@ pub struct Finding {
     /// A última linha do desconhecido, como saiu: sem o número, o código de um erro não diz nada.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample: Option<String>,
+    /// O número do PDV da nota. `Some(None)`: não deu para saber. `None`: não é o caso.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdv: Option<Option<String>>,
+    #[serde(skip)]
+    emitter: Emitter,
     pub count: u32,
     /// No relógio do posto, como o registro escreve.
     pub first_at: String,
@@ -382,6 +388,7 @@ pub struct Watcher<S> {
     /// Acabou de abrir: manda também o que já estava escrito.
     opened: bool,
     watched: HashMap<&'static str, Watched>,
+    emitters: Emitters,
     /// A versão de cada programa, e a data do arquivo quando foi lida.
     versions: HashMap<PathBuf, (Option<SystemTime>, Option<String>)>,
     /// O servidor entende o medidor de tanque.
@@ -407,6 +414,7 @@ impl<S: Station> Watcher<S> {
             follow: None,
             opened: false,
             watched: HashMap::new(),
+            emitters: Emitters::default(),
             versions: HashMap::new(),
             gauge: false,
             gauged: Gauged::default(),
@@ -474,6 +482,7 @@ impl<S: Station> Watcher<S> {
                     self.gauged.read(&line, stamp(&line), now);
                 }
                 let at = watched.last_line_at.clone().unwrap_or_default();
+                let emitter = self.emitters.hear(part.key, &folded, now);
                 note(
                     &mut self.findings,
                     &self.catalog,
@@ -481,6 +490,7 @@ impl<S: Station> Watcher<S> {
                     &line,
                     &folded,
                     &at,
+                    emitter,
                 );
                 if self.follow.as_deref() == Some(part.key) {
                     lines.push(cover(&line));
@@ -562,7 +572,10 @@ impl<S: Station> Watcher<S> {
                 .findings
                 .iter()
                 .filter(|found| self.gauge || found.part != GAUGE)
-                .cloned()
+                .map(|found| Finding {
+                    pdv: self.emitters.number(&found.emitter),
+                    ..found.clone()
+                })
                 .collect(),
             actions: self
                 .actions
@@ -909,6 +922,7 @@ fn note(
     line: &str,
     folded: &str,
     at: &str,
+    emitter: Emitter,
 ) {
     let has = |words: &[String]| words.iter().any(|w| folded.contains(w.as_str()));
     let rule = catalog.rules.iter().find(|r| matches(r, part, folded));
@@ -928,9 +942,15 @@ fn note(
         }
         _ => ("unknown".to_owned(), shape(line), Some(sample(line))),
     };
+    // O desconhecido se junta pelo texto, seja de quem for.
+    let emitter = if sample.is_some() {
+        Emitter::Unsaid
+    } else {
+        emitter
+    };
     if let Some(found) = findings
         .iter_mut()
-        .find(|f| f.part == part && f.rule == rule && f.subject == subject)
+        .find(|f| f.part == part && f.rule == rule && f.subject == subject && f.emitter == emitter)
     {
         found.sample = sample;
         // O mesmo erro sai em duas ou três linhas no mesmo segundo.
@@ -944,6 +964,8 @@ fn note(
             rule,
             subject,
             sample,
+            pdv: None,
+            emitter,
             count: 1,
             first_at: at.to_owned(),
             last_at: at.to_owned(),
@@ -1729,6 +1751,51 @@ mod tests {
     const MISSING: &str = "ServicoGerouException - EPgNativeException: [FireDAC][Phys][PG][libpq] ERROR: relation \"cartao_nao_cadastrado_seq\" does not exist";
 
     #[test]
+    fn diz_de_que_pdv_e_a_nota_que_falhou() {
+        let mut w = watcher("nota");
+        let (fiscal, pay) = (
+            "LOG/webPostoFiscalServer/webPostoFiscalServer.log",
+            "LOG/webPostoPayServer/spring.log",
+        );
+        for file in [fiscal, pay] {
+            std::fs::create_dir_all(w.station.root.join(file).parent().unwrap()).unwrap();
+            std::fs::write(w.station.root.join(file), "").unwrap();
+        }
+        w.station.states.insert("fiscal", State::Running);
+        w.station.states.insert("pay", State::Running);
+        w.catalog.rules.push(Rule {
+            id: "missing-csc".into(),
+            parts: vec!["fiscal".into()],
+            all: vec!["csc nao configurado".into()],
+            none: vec![],
+        });
+        let now = Instant::now();
+        w.look(now);
+        write(&w, pay, b"2027-01-02T11:28:10.083-03:00 TRACE 1 --- [exec-9] o.s.web.servlet.DispatcherServlet : POST \"/fiscal/emitir\", headers={pdv_idq:[101], pdv_referencia:[004]}\r\n");
+        for line in [
+            r#"2027-01-02 11:28:10.387 Pacote Entrada:{"cd_pedido":"1"}"#,
+            r#"2027-01-02 11:28:10.387 Pacote Entrada-token:{"tok_CD_PDV":101}"#,
+            "2027-01-02 11:28:10.509 Funcao:ENVIAR Classe:Exception Erro: CSC nao configurado!",
+            "2027-01-02 11:28:40.000 ServicoGerouException - Exception: CSC nao configurado!",
+        ] {
+            write(&w, fiscal, format!("{line}\r\n").as_bytes());
+        }
+        let report = serde_json::to_value(w.look(now).unwrap()).unwrap();
+        let pdvs: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule"] == "missing-csc")
+            .map(|f| f["pdv"].clone())
+            .collect();
+        assert_eq!(pdvs, [serde_json::json!("004"), serde_json::Value::Null]);
+        assert!(
+            !report.to_string().contains("101"),
+            "o código interno fica lá"
+        );
+    }
+
+    #[test]
     fn acha_a_tabela_que_falta_e_conta_uma_vez_por_acontecimento() {
         let mut w = watcher("tabela");
         let now = Instant::now();
@@ -1879,7 +1946,15 @@ mod tests {
                 suspect: vec!["exception".into()],
                 ..Catalog::default()
             };
-            note(&mut findings, &catalog, "pay", line, &fold(line), "");
+            note(
+                &mut findings,
+                &catalog,
+                "pay",
+                line,
+                &fold(line),
+                "",
+                Emitter::Unsaid,
+            );
             findings.pop()
         };
         let at = "2026-12-30T18:00:01.000-03:00";
