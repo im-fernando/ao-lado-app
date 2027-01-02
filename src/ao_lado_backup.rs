@@ -10,20 +10,38 @@ use hbb_common::{
     config::{option2bool, Config, CONNECT_TIMEOUT},
     log,
     rendezvous_proto::{RendezvousMessage, RequestRelay},
+    tokio::runtime::Handle,
     websocket::WsFramedStream,
     ResultType, Stream,
 };
-use std::net::{Ipv4Addr, SocketAddr};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::OnceLock,
+};
 
-pub async fn attend(server: ServerPtr, meeting: Meeting) {
+static DESK: OnceLock<(Handle, ServerPtr)> = OnceLock::new();
+
+/// Quem recebe as conexões já está de pé. Chame de dentro do tokio.
+pub fn serve(server: ServerPtr) {
+    DESK.set((Handle::current(), server)).ok();
+}
+
+pub fn attend(meeting: Meeting) {
+    // Sem ninguém para receber ainda, este encontro se perde, e quem entra tenta de novo.
+    let Some((runtime, server)) = DESK.get() else {
+        return;
+    };
     // Quem desligou o acesso neste computador desligou por aqui também.
     if option2bool("stop-service", &Config::get_option("stop-service")) {
         return;
     }
     log::info!("Ao Lado: entrada pelo caminho de reserva");
-    if let Err(e) = meet(server, meeting).await {
-        log::warn!("Ao Lado: caminho de reserva não abriu: {}", e);
-    }
+    let server = server.clone();
+    runtime.spawn(async move {
+        if let Err(e) = meet(server, meeting).await {
+            log::warn!("Ao Lado: caminho de reserva não abriu: {}", e);
+        }
+    });
 }
 
 async fn meet(server: ServerPtr, Meeting { relay, code }: Meeting) -> ResultType<()> {
