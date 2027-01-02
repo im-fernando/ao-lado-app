@@ -11,10 +11,13 @@ import {
   RendezvousMessageSchema,
 } from './gerado/rendezvous_pb';
 import { AWAY } from './motivo';
+import type { Step } from './tempos';
 
 /** O encontro marcado no repasse quando a rede de lá não deixa o servidor chamar o computador. */
 export type Backup = { /** Vale uma vez. */ code: string; /** A chave com que o computador assina quem é. */ identity: string };
 export type Server = { rendezvous: string; relay: string; key: string };
+
+type OnStep = (step: Step) => void;
 
 const TIMEOUT = 18_000;
 /** O computador de lá busca a ordem a cada 5 s. */
@@ -35,9 +38,17 @@ const FAILURE: Record<number, string> = {
 };
 
 /** Pede ao servidor que chame o computador para o repasse. */
-async function call(server: Server, engineId: string, connType: ConnType, timeout: number) {
+async function call(
+  server: Server,
+  engineId: string,
+  connType: ConnType,
+  timeout: number,
+  onStep: OnStep,
+) {
   const channel = await Channel.open(server.rendezvous, TIMEOUT);
+  onStep('server');
   try {
+    onStep('call');
     channel.send(
       encode({
         case: 'punchHoleRequest',
@@ -71,10 +82,10 @@ async function call(server: Server, engineId: string, connType: ConnType, timeou
   }
 }
 
-async function insist(server: Server, engineId: string, connType: ConnType) {
+async function insist(server: Server, engineId: string, connType: ConnType, onStep: OnStep) {
   for (const [i, timeout] of CALLS.entries()) {
     try {
-      return await call(server, engineId, connType, timeout);
+      return await call(server, engineId, connType, timeout, onStep);
     } catch (error) {
       // Recusa é resposta: só o silêncio merece outra tentativa.
       if (!(error instanceof Silence) || i === CALLS.length - 1) throw error;
@@ -84,8 +95,9 @@ async function insist(server: Server, engineId: string, connType: ConnType) {
 }
 
 /** Pelo servidor de encontro, que chama o computador e assina a chave dele. */
-async function called(server: Server, engineId: string, connType: ConnType) {
-  const { uuid, identity } = await insist(server, engineId, connType);
+async function called(server: Server, engineId: string, connType: ConnType, onStep: OnStep) {
+  const { uuid, identity } = await insist(server, engineId, connType, onStep);
+  onStep('answered');
   return { uuid, signKey: openIdentity(identity, fromBase64(server.key), engineId).pk };
 }
 
@@ -115,13 +127,15 @@ export async function connect(
   engineId: string,
   connType = ConnType.DEFAULT_CONN,
   backup?: Backup,
+  onStep: OnStep = () => {},
 ): Promise<Link> {
   await ready();
   const { uuid, signKey } = backup
     ? // Quem garante a chave aqui é a API, que a ouviu do próprio computador. O repasse não a escolhe.
       { uuid: backup.code, signKey: fromBase64(backup.identity) }
-    : await called(server, engineId, connType);
+    : await called(server, engineId, connType, onStep);
   const channel = await Channel.open(server.relay, TIMEOUT);
+  onStep('relay');
   try {
     channel.send(
       encode({
@@ -132,6 +146,7 @@ export async function connect(
     const { union } = fromBinary(MessageSchema, await channel.next(backup ? BACKUP_TIMEOUT : TIMEOUT));
     if (union.case !== 'signedId') throw new Error('O computador não se identificou.');
     const { answer, cipher } = agree(openIdentity(union.value.id, signKey, engineId));
+    onStep('identified');
     channel.send(
       toBinary(
         MessageSchema,

@@ -28,6 +28,7 @@ import { MARKS_CHANNEL, MARKS_SUPPORT } from './marcas';
 import { hidingWays } from './privacidade';
 import type { Size } from './resolucao';
 import { position } from './teclas';
+import { mark } from './tempos';
 import { copiedText } from './texto';
 import { type Area, around, Screen } from './video';
 
@@ -95,7 +96,7 @@ export class Session {
 
   async open(server: Server, entry: Entry) {
     try {
-      const link = await connect(server, entry.engineId, undefined, entry.backup);
+      const link = await connect(server, entry.engineId, undefined, entry.backup, mark);
       // Fecharam a página enquanto conectava.
       if (this.ended) return link.close();
       this.link = link;
@@ -124,6 +125,7 @@ export class Session {
         if (answer.case === 'error') return this.end(answer.value, false);
         if (answer.case !== 'peerInfo') return;
         this.ready = true;
+        mark('inside');
         this.platform = answer.value.platform;
         this.hidingWays = hidingWays(answer.value.platformAdditions);
         this.showsMarks = supports(answer.value.platformAdditions, MARKS_SUPPORT);

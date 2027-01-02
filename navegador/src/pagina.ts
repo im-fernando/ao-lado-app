@@ -30,6 +30,7 @@ import { SecondTry } from './reserva';
 import { bestResolution, inWords, type Size, sameSize, thisMonitor } from './resolucao';
 import { type End, type Entry, Session } from './sessao';
 import { SHORTCUTS } from './teclas';
+import { mark, restart, times } from './tempos';
 import { canDecode } from './video';
 import { Call, canTalk, type Line, Speaker } from './voz';
 
@@ -217,7 +218,11 @@ function warn(text: string) {
 
 const askFor = (purpose: Purpose, backup: boolean) =>
   window.parent.postMessage({ type: 'ask', purpose, ...(backup && { backup }) }, location.origin);
-const way = new SecondTry<End>((backup) => askFor('screen', backup));
+const way = new SecondTry<End>((backup) => {
+  restart();
+  askFor('screen', backup);
+});
+Object.assign(window, { tempos: times });
 const rights = () => ({
   send: capabilities.includes('send-files'),
   take: capabilities.includes('take-files'),
@@ -732,6 +737,7 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
   if (message.purpose === 'files') return files.enter(server, message);
   const failure = way.granted(message.backup !== undefined);
   if (failure) return ended(failure);
+  mark('granted');
   leaveSession();
   if (message.backup) cover('Entrando pelo caminho de reserva…', waiting.on);
   const opened = new Session(canvas, {
@@ -801,7 +807,12 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
       if (shown) ended(shown);
     },
   });
-  opened.screen.onPicture = () => recording.touch();
+  let seen = false;
+  opened.screen.onPicture = () => {
+    if (!seen) mark('picture');
+    seen = true;
+    recording.touch();
+  };
   session = opened;
   void opened.open(server, message);
 }
