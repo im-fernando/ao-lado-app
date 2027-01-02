@@ -35,6 +35,12 @@ const APP_NAME: &str = "AoLado";
 const DEFAULT_API: Option<&str> = option_env!("AO_LADO_API");
 const DEFAULT_RENDEZVOUS: Option<&str> = option_env!("AO_LADO_RENDEZVOUS");
 const DEFAULT_KEY: Option<&str> = option_env!("AO_LADO_KEY");
+const COMMIT: Option<&str> = option_env!("AO_LADO_COMMIT");
+
+/// O código desta versão, para a tela Sobre.
+pub fn source_url() -> String {
+    ao_lado::source::url(COMMIT)
+}
 
 /// Chamado antes de qualquer leitura de configuração: a pasta e o serviço saem do nome.
 pub fn brand() {
