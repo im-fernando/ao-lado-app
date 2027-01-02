@@ -601,6 +601,8 @@ impl<M: Machine> Maintenance<M> {
             .is_some_and(|at| now.duration_since(at) < DETAILS_EVERY);
         let due = !fresh;
         self.collect_reading();
+        // Antes do reinício da semana: uma venda de agora há pouco ainda o impede.
+        let station = self.watcher.as_mut().and_then(|w| w.look(now));
         self.turn_weekly(now);
         if let Some(network) = &mut self.network {
             network.turn(now);
@@ -611,7 +613,7 @@ impl<M: Machine> Maintenance<M> {
         let body = Sync {
             details: due.then(|| self.machine.details()),
             usage: self.watched.then(|| self.machine.usage()),
-            station: self.watcher.as_mut().and_then(|w| w.look(now)),
+            station,
             build: self.updates.as_ref().and_then(Updates::build),
             update_error: self.updates.as_ref().and_then(Updates::error),
             clock: self.clock.as_ref(),
@@ -885,7 +887,7 @@ impl<M: Machine> Maintenance<M> {
             return Err("Este computador já vai reiniciar.".to_owned());
         }
         if let Some(why) = self.busy(now) {
-            self.told_weekly(command_id, Ok(weekly::Outcome::Busy(why)));
+            self.told_weekly(command_id, Ok(weekly::Outcome::Busy { why }));
             return Ok(());
         }
         self.weekly.begin(command_id)
@@ -893,6 +895,8 @@ impl<M: Machine> Maintenance<M> {
 
     /// O aviso acabou: reinicia, ou diz por que não.
     fn turn_weekly(&mut self, now: Instant) {
+        let root = self.watcher.as_ref().and_then(Watcher::root);
+        self.weekly.check_left(now, root.as_deref());
         let Some((command_id, reply)) = self.weekly.answered() else {
             return;
         };
@@ -900,8 +904,8 @@ impl<M: Machine> Maintenance<M> {
             weekly::Reply::Failed(why) => Err(why),
             weekly::Reply::Postponed => Ok(weekly::Outcome::Postponed),
             weekly::Reply::Go => match self.busy(now) {
-                Some(why) => Ok(weekly::Outcome::Busy(why)),
-                None => self.weekly.restart(now),
+                Some(why) => Ok(weekly::Outcome::Busy { why }),
+                None => self.weekly.restart(now, root.as_deref()),
             },
         };
         self.told_weekly(command_id, done);
@@ -1477,9 +1481,14 @@ mod tests {
         fn root(&self) -> Option<PathBuf> {
             Some(self.0.clone())
         }
-        fn service(&mut self, _: &Part) -> Service {
+        fn service(&mut self, part: &Part) -> Service {
+            let is_open = part.key == "pdv" && self.0.join("QualityPDV_PAF.exe").is_file();
             Service {
-                state: State::Missing,
+                state: if is_open {
+                    State::Running
+                } else {
+                    State::Missing
+                },
                 automatic: false,
             }
         }
@@ -1694,6 +1703,36 @@ mod tests {
         reply: std::sync::Mutex<Option<weekly::Reply>>,
         visited: AtomicBool,
         restarts: std::sync::atomic::AtomicUsize,
+        refuses: AtomicBool,
+        /// O Windows ainda com alguém dentro.
+        in_use: AtomicBool,
+        open: std::sync::Mutex<Vec<weekly::Running>>,
+        /// Quem não fecha por bem, e quem nem à força.
+        stubborn: Vec<u32>,
+        immortal: Vec<u32>,
+        did: std::sync::Mutex<Vec<String>>,
+    }
+    impl Shy {
+        fn opening(programs: &[(u32, &str)]) -> Self {
+            let open = programs.iter().map(|(pid, path)| weekly::Running {
+                pid: *pid,
+                path: (*path).to_owned(),
+            });
+            Self {
+                open: std::sync::Mutex::new(open.collect()),
+                ..Self::default()
+            }
+        }
+        fn note(&self, what: String) {
+            self.did.lock().unwrap().push(what);
+        }
+        fn did(&self) -> Vec<String> {
+            self.did.lock().unwrap().clone()
+        }
+        fn close(&self, pid: u32, strong: &[u32]) {
+            let keeps = |p: &weekly::Running| p.pid != pid || strong.contains(&pid);
+            self.open.lock().unwrap().retain(keeps);
+        }
     }
     impl Restarter for Shy {
         fn warn(&self, _: &str, text: &str, wait: Duration) -> weekly::Reply {
@@ -1709,8 +1748,43 @@ mod tests {
             self.visited.load(Ordering::Relaxed)
         }
         fn restart(&self) -> Result<(), String> {
+            self.note("reinicia".into());
+            if self.refuses.load(Ordering::Relaxed) {
+                return Err("O Windows não deixou reiniciar.".into());
+            }
             self.restarts.fetch_add(1, Ordering::Relaxed);
             Ok(())
+        }
+        /// Pelo começo do nome, de propósito: quem confere o resto é a regra.
+        fn running(&self, program: &str) -> Vec<weekly::Running> {
+            let start = program.trim_end_matches(".exe");
+            let open = self.open.lock().unwrap();
+            let like = |p: &&weekly::Running| p.path.to_lowercase().contains(start);
+            open.iter().filter(like).cloned().collect()
+        }
+        fn ask_to_close(&self, program: &weekly::Running) {
+            self.note(format!("pede {}", program.pid));
+            self.close(
+                program.pid,
+                &[&self.stubborn[..], &self.immortal[..]].concat(),
+            );
+        }
+        fn end(&self, program: &weekly::Running) {
+            self.note(format!("encerra {}", program.pid));
+            self.close(program.pid, &self.immortal);
+        }
+        fn is_in_use(&self) -> bool {
+            self.in_use.load(Ordering::Relaxed)
+        }
+        fn give_up(&self) {
+            self.note("desiste".into());
+        }
+        fn tell(&self, _: &str, text: &str) {
+            assert!(text.contains("Abra o PDV"));
+            self.note("recado".into());
+        }
+        fn patience(&self) -> Duration {
+            Duration::from_millis(20)
         }
     }
 
@@ -1721,8 +1795,19 @@ mod tests {
         during: impl Fn(&Shy, &mut Maintenance<Fake>),
     ) -> (Value, usize, Maintenance<Fake>, Instant) {
         let shy = Arc::new(Shy::default());
+        let (done, m, at) = restart_on(name, empty(), &shy, reply, during);
+        (done, shy.restarts.load(Ordering::Relaxed), m, at)
+    }
+
+    fn restart_on(
+        name: &str,
+        root: PathBuf,
+        shy: &Arc<Shy>,
+        reply: weekly::Reply,
+        during: impl Fn(&Shy, &mut Maintenance<Fake>),
+    ) -> (Value, Maintenance<Fake>, Instant) {
         let mut m = maintenance(name)
-            .watching(Box::new(Posto(empty())))
+            .watching(Box::new(Posto(root)))
             .restarting(shy.clone());
         let start = Instant::now();
         m.tick(&Api::new(&[quiet(false)]), start);
@@ -1732,14 +1817,14 @@ mod tests {
         let mut at = start + CALM;
         m.tick(&api, at);
         assert!(api.sent().iter().all(|s| s["results"] == json!([])));
-        during(&shy, &mut m);
+        during(shy, &mut m);
         *shy.reply.lock().unwrap() = Some(reply);
         for _ in 0..200 {
             std::thread::sleep(Duration::from_millis(10));
             at += IDLE;
             m.tick(&api, at);
             if let Some(done) = api.sent().iter().find_map(|s| s["results"].get(0)) {
-                return (done.clone(), shy.restarts.load(Ordering::Relaxed), m, at);
+                return (done.clone(), m, at);
             }
         }
         panic!("não respondeu");
@@ -1796,6 +1881,133 @@ mod tests {
         let why = weekly::Reply::Failed("Não deu para avisar na tela.".into());
         let (done, restarts, ..) = restart_with("semana-tela", why, |_, _| {});
         assert_eq!((&done["ok"], restarts), (&json!(false), 0));
+    }
+
+    const PDV: &str = r"C:\Quality\PDV\QualityPDV_PAF.exe";
+
+    fn quality() -> PathBuf {
+        PathBuf::from(r"C:\Quality")
+    }
+
+    #[test]
+    fn fecha_so_o_pdv_e_depois_reinicia() {
+        let shy = Arc::new(Shy::opening(&[
+            (1, PDV),
+            (2, r"C:\Quality\PDV\QualityPDV_PAF_antigo.exe"),
+            (3, r"D:\Copia\QualityPDV_PAF.exe"),
+        ]));
+        let (done, ..) = restart_on("pdv", quality(), &shy, weekly::Reply::Go, |shy, _| {
+            assert!(shy.did().is_empty());
+        });
+        assert_eq!(done["output"], r#"{"state":"going","pdvClosed":true}"#);
+        assert_eq!(shy.did(), ["pede 1", "reinicia"]);
+        assert_eq!(shy.open.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn pdv_que_nao_fecha_por_bem_e_encerrado() {
+        let shy = Arc::new(Shy {
+            stubborn: vec![1],
+            ..Shy::opening(&[(1, PDV), (2, PDV)])
+        });
+        restart_on("pdv-teima", quality(), &shy, weekly::Reply::Go, |_, _| {});
+        assert_eq!(shy.did(), ["pede 1", "pede 2", "encerra 1", "reinicia"]);
+        // Nem à força: o Windows não é chamado.
+        let shy = Arc::new(Shy {
+            immortal: vec![1],
+            ..Shy::opening(&[(1, PDV)])
+        });
+        let (done, ..) = restart_on("pdv-preso", quality(), &shy, weekly::Reply::Go, |_, _| {});
+        assert_eq!(done["ok"], false);
+        assert_eq!(shy.did(), ["pede 1", "encerra 1"]);
+    }
+
+    #[test]
+    fn com_motivo_para_esperar_o_pdv_fica_aberto() {
+        let shy = Arc::new(Shy::opening(&[(1, PDV)]));
+        restart_on(
+            "pdv-adia",
+            quality(),
+            &shy,
+            weekly::Reply::Postponed,
+            |_, _| {},
+        );
+        let enters = |shy: &Shy, _: &mut Maintenance<Fake>| {
+            shy.visited.store(true, Ordering::Relaxed);
+        };
+        restart_on("pdv-gente", quality(), &shy, weekly::Reply::Go, enters);
+        assert!(shy.did().is_empty());
+        assert_eq!(shy.open.lock().unwrap().len(), 1);
+    }
+
+    /// O PDV escreve com o aviso na tela, e a volta que confere é a primeira a ler.
+    #[test]
+    fn venda_durante_o_aviso_impede() {
+        let root = std::env::temp_dir().join(format!("ao-lado-venda-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("LOG/QualityPDV_PAF")).unwrap();
+        let log = root.join("LOG/QualityPDV_PAF/QualityPDV_PAF.log");
+        std::fs::write(root.join("QualityPDV_PAF.exe"), "").unwrap();
+        std::fs::write(&log, "03/01/2027 02:00:00 antes\r\n").unwrap();
+        let path = format!("{}/QualityPDV_PAF.exe", root.display());
+        let shy = Arc::new(Shy::opening(&[(1, path.as_str())]));
+        let sells = |_: &Shy, _: &mut Maintenance<Fake>| {
+            let old = std::fs::read_to_string(&log).unwrap();
+            std::fs::write(&log, old + "03/01/2027 03:02:00 venda\r\n").unwrap();
+        };
+        let (done, ..) = restart_on("pdv-venda", root.clone(), &shy, weekly::Reply::Go, sells);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(done["output"], r#"{"state":"busy","why":"selling"}"#);
+        assert!(shy.did().is_empty());
+    }
+
+    #[test]
+    fn pdv_fechado_e_reinicio_segurado_pede_para_abrir() {
+        let held = |name: &str, reopens: bool, in_use: bool| {
+            let shy = Arc::new(Shy::opening(&[(1, PDV)]));
+            shy.in_use.store(in_use, Ordering::Relaxed);
+            let (_, mut m, at) = restart_on(name, quality(), &shy, weekly::Reply::Go, |_, _| {});
+            if reopens {
+                *shy.open.lock().unwrap() = Shy::opening(&[(9, PDV)]).open.into_inner().unwrap();
+            }
+            let mut turn = |minutes: u64| {
+                let api = Api::new(&[quiet(false)]);
+                m.tick(&api, at + Duration::from_secs(minutes * 60));
+                shy.did().split_off(2)
+            };
+            (turn(2), turn(5), turn(11), turn(20))
+        };
+        let none = Vec::<String>::new();
+        let told = vec!["desiste".to_owned(), "recado".to_owned()];
+        assert_eq!(
+            held("segurou", false, true),
+            (none.clone(), told.clone(), told.clone(), told.clone())
+        );
+        // Alguém já abriu: não há o que pedir.
+        let quit = vec!["desiste".to_owned()];
+        assert_eq!(
+            held("segurou-abriu", true, true),
+            (none.clone(), quit.clone(), quit.clone(), quit)
+        );
+        // Ninguém dentro: está saindo, e o Windows pode demorar.
+        assert_eq!(
+            held("segurou-saindo", false, false),
+            (none.clone(), none, told.clone(), told)
+        );
+    }
+
+    #[test]
+    fn windows_que_recusa_depois_do_pdv_fechado_conta_os_dois() {
+        let shy = Arc::new(Shy::opening(&[(1, PDV)]));
+        shy.refuses.store(true, Ordering::Relaxed);
+        let (done, ..) = restart_on("recusa", quality(), &shy, weekly::Reply::Go, |_, _| {});
+        assert_eq!(done["output"], r#"{"state":"held"}"#);
+        assert_eq!(shy.did(), ["pede 1", "reinicia", "recado"]);
+        // Sem PDV aberto, é só a recusa.
+        let shy = Arc::new(Shy::default());
+        shy.refuses.store(true, Ordering::Relaxed);
+        let (done, ..) = restart_on("recusa-so", quality(), &shy, weekly::Reply::Go, |_, _| {});
+        assert_eq!(done["ok"], false);
+        assert_eq!(shy.did(), ["reinicia"]);
     }
 
     #[test]
