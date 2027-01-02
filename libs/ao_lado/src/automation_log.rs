@@ -5,7 +5,7 @@
 //! que está em [`Entry`]. Ninguém confirmou o que é cada campo da linha crua: quem diz é o `INSERT`
 //! que vem depois dela, que tem nomes. Campo que não se descobre assim não vira palpite.
 
-use crate::unzip;
+use crate::{log_files, unzip};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -18,6 +18,8 @@ use std::{
 pub const FOLDER: &str = r"LOG\webPostoLeituraAutomacao";
 const NAME: &str = "webPostoLeituraAutomacao.";
 const LIVE: &str = "webPostoLeituraAutomacao.log";
+/// Outra versão do programa grava um destes por hora, em pastas de ano, mês e dia.
+const HOURLY: &str = "webPostoLeituraAutomacao_";
 pub const STOPPED: &str = "Leitura parada.";
 
 const SECOND: i64 = 1_000;
@@ -635,6 +637,34 @@ struct File {
 
 /// Os fechados, do mais antigo para o mais novo. Só o nome exato do webPosto.
 fn files(folder: &Path, offset: i64) -> Vec<File> {
+    named(folder, NAME, ".log.zip", offset)
+}
+
+/// Os de um dia, hora por hora. Quem diz o dia é a pasta: o nome não tem zero à esquerda.
+fn hours(folder: &Path, day: &str, offset: i64) -> Vec<File> {
+    let folder = day.split('-').fold(folder.to_owned(), |f, p| f.join(p));
+    let mut found = named(&folder, HOURLY, ".txt", offset);
+    for file in &mut found {
+        // A lista da pasta atrasa enquanto o webPosto mantém o arquivo aberto.
+        if let Some(changed) = changed(&file.path, offset) {
+            file.changed = changed;
+        }
+    }
+    // Empatou, vale a hora: dentro da mesma pasta, só ela muda no nome.
+    found.sort_by(|a, b| {
+        let key = |f: &File| (f.changed, f.path.as_os_str().len());
+        key(a).cmp(&key(b)).then_with(|| a.path.cmp(&b.path))
+    });
+    found
+}
+
+/// Segundos desde 1970, na hora do posto.
+fn changed(path: &Path, offset: i64) -> Option<i64> {
+    let since = log_files::modified(path)?.duration_since(UNIX_EPOCH).ok()?;
+    Some(since.as_secs() as i64 + offset)
+}
+
+fn named(folder: &Path, start: &str, end: &str, offset: i64) -> Vec<File> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return vec![];
     };
@@ -642,7 +672,7 @@ fn files(folder: &Path, offset: i64) -> Vec<File> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            let number = name.strip_prefix(NAME)?.strip_suffix(".log.zip")?;
+            let number = name.strip_prefix(start)?.strip_suffix(end)?;
             if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
@@ -683,6 +713,13 @@ fn load(path: &Path, limit: u64) -> Option<Vec<u8>> {
     (data.len() as u64 <= limit).then_some(data)
 }
 
+enum Source {
+    /// Quando fechou, e o tamanho.
+    Zip(i64, u64),
+    Hour(PathBuf),
+    Live,
+}
+
 pub fn read(
     folder: &Path,
     ask: &Ask,
@@ -697,7 +734,11 @@ pub fn read(
     let started = Instant::now();
     let all = files(folder, clock.offset);
     let live = folder.join(LIVE);
-    if all.is_empty() && !live.is_file() {
+    let mut hourly = hours(folder, &ask.day, clock.offset);
+    // Do dia seguinte interessa só a primeira hora.
+    hourly.extend(hours(folder, &ask.next, clock.offset).into_iter().next());
+    let by_hour = !hourly.is_empty() || log_files::newest(folder).is_some();
+    if all.is_empty() && !live.is_file() && !by_hour {
         return Ok(Found::default());
     }
     let chosen = of_day(&all, ask);
@@ -716,7 +757,10 @@ pub fn read(
         lines: 0,
     };
     // Antes dos outros: se ele fechar no meio da leitura, o que tinha já está aqui.
-    let wants_live = newest <= ask.start + DAY + AFTER;
+    let live_changed = changed(&live, clock.offset);
+    // Onde se grava por hora, este pode ser sobra de outra versão, ou nem existir.
+    let wants_live = newest <= ask.start + DAY + AFTER
+        && (!by_hour || live_changed.is_some_and(|at| at >= ask.start));
     let mut live = wants_live.then(|| load(&live, limits.open)).flatten();
     if wants_live && live.is_none() {
         found.broken += 1;
@@ -724,15 +768,27 @@ pub fn read(
     let mut day = Page::default();
     let mut full = false;
     let mut all = Some(all);
-    let pages = chosen.into_iter().map(Some).chain([None]);
-    for wanted in pages {
+    let live_at = live_changed.filter(|_| !hourly.is_empty());
+    let mut sources: Vec<_> = chosen
+        .into_iter()
+        .map(|(changed, size)| (changed, Source::Zip(changed, size)))
+        .chain(
+            hourly
+                .into_iter()
+                .map(|f| (f.changed, Source::Hour(f.path))),
+        )
+        .chain([(live_at.unwrap_or(i64::MAX), Source::Live)])
+        .collect();
+    // No dia em que o programa foi atualizado há dos dois jeitos.
+    sources.sort_by_key(|(changed, _)| *changed);
+    for (_, source) in sources {
         let packed;
         let end;
         let mut page = Page {
             last: day.last,
             ..Page::default()
         };
-        if let Some((changed, size)) = wanted {
+        if let Source::Zip(changed, size) = source {
             // Um arquivo novo muda o número de todos: quem diz qual é qual são a data e o tamanho.
             let list = all.take().unwrap_or_else(|| files(folder, clock.offset));
             let file = list
@@ -753,6 +809,11 @@ pub fn read(
                     reader.page(head.as_slice().chain(data), &mut page)
                 }
                 Err(_) => End::Broken,
+            };
+        } else if let Source::Hour(path) = source {
+            end = match load(&path, limits.open) {
+                Some(data) => reader.page(data.as_slice(), &mut page),
+                None => End::Broken,
             };
         } else if let Some(data) = live.take() {
             end = reader.page(data.as_slice(), &mut page);
@@ -1495,6 +1556,106 @@ mod tests {
         assert_eq!(none.unwrap(), Found::default());
     }
 
+    impl Folder {
+        /// O arquivo de uma hora, com a data de quando ela acabou.
+        fn hour(&self, day: &str, hour: i64, text: &str) {
+            let path = day.split('-').fold(self.0.clone(), |f, p| f.join(p));
+            std::fs::create_dir_all(path).unwrap();
+            let short: String = day.split('-').map(|p| p.trim_start_matches('0')).collect();
+            let name = format!("{}/{HOURLY}{short}{hour}.txt", day.replace('-', "/"));
+            self.put(&name, text.as_bytes(), day, hour + 1);
+        }
+        fn hours(&self, day: &str, text: &str, range: std::ops::Range<i64>) {
+            for hour in range {
+                let of = |line: &&str| line[11..13].parse() == Ok(hour);
+                let lines: Vec<_> = text.lines().filter(of).collect();
+                self.hour(day, hour, &(lines.join("\r\n") + "\r\n"));
+            }
+        }
+    }
+
+    #[test]
+    fn le_o_dia_gravado_hora_por_hora() {
+        let folder = Folder::new("horas");
+        folder.hours("2026-12-30", &day(&all(&busy())), 0..24);
+        // Terminou às 23:59 e foi gravado depois da meia-noite.
+        let late = fuel("23:59:50", 7, 3, 9_870, 1_017_630);
+        let text = format!(
+            "2026-12-31 00:00:10.000 {}\r\n2026-12-31 00:50:00.000 Lendo\r\n",
+            late.insert("")
+        );
+        folder.hour("2026-12-31", 0, &text);
+        folder.hour("2026-12-31", 9, "2026-12-31 09:00:00.000 Lendo\r\n");
+        // Nomes que não são do webPosto.
+        for name in ["webPostoLeituraAutomacao_x.txt", "outro_1.txt"] {
+            folder.put(&format!("2026/12/30/{name}"), b"x", "2026-12-30", 10);
+        }
+        let found = folder.read("");
+        assert_eq!((found.files, found.broken), (25, 0));
+        assert!(found.known && found.gaps.is_empty() && !found.partial);
+        assert_eq!(found.entries.len(), 7);
+        assert_eq!(found.entries[6].saved.as_ref().unwrap().control, Some(7));
+        // A hora que sumiu aparece como buraco, e não como dia vazio.
+        std::fs::remove_file(
+            folder
+                .0
+                .join("2026/12/30/webPostoLeituraAutomacao_2026123013.txt"),
+        )
+        .unwrap();
+        assert_eq!(folder.read("").gaps, [["12:59", "14:00"].map(String::from)]);
+        std::fs::remove_dir_all(folder.0.join("2026/12/30")).unwrap();
+        let found = folder.read("");
+        assert!(found.found && found.broken == 0);
+        assert_eq!(found.gaps, [["00:00", "24:00"].map(String::from)]);
+    }
+
+    #[test]
+    fn o_mesmo_nome_em_dias_diferentes_nao_se_mistura() {
+        let folder = Folder::new("ambiguo");
+        // Os três se chamam 20271111.
+        for (day, hour) in [("2027-01-01", 11), ("2027-01-11", 1), ("2027-11-01", 1)] {
+            folder.hour(
+                day,
+                hour,
+                &format!("{day} {hour:02}:30:00.000 tomado por: {hour}\n"),
+            );
+        }
+        let now = Clock {
+            now: (days_of("2027-12-01").unwrap() * DAY) * SECOND,
+            offset: OFFSET,
+        };
+        for (day, by) in [("2027-01-01", 11), ("2027-01-11", 1), ("2027-11-01", 1)] {
+            let ask = Ask::new(day, "").unwrap();
+            let found = read(&folder.0, &ask, now, &quick(), &AtomicBool::new(false)).unwrap();
+            assert_eq!((found.files, found.holders.len()), (1, 1), "{day}");
+            assert_eq!(found.holders[0].by, by, "{day}");
+        }
+    }
+
+    #[test]
+    fn no_dia_da_atualizacao_junta_os_dois_jeitos_e_ignora_a_sobra() {
+        let folder = Folder::new("os-dois");
+        let text = day(&all(&busy()));
+        let (before, after) = text.split_at(text.find("2026-12-30 10:03").unwrap());
+        folder.put(LIVE, before.as_bytes(), "2026-12-30", 10);
+        folder.hours("2026-12-30", after, 10..24);
+        let found = folder.read("");
+        assert!(found.known && found.gaps.is_empty(), "{found:?}");
+        assert_eq!((found.files, found.entries.len()), (15, 6));
+        // No dia seguinte, o arquivo único já é sobra.
+        folder.hour("2026-12-31", 8, "2026-12-31 08:00:00.000 Lendo\n");
+        let ask = Ask::new("2026-12-31", "").unwrap();
+        let found = read(&folder.0, &ask, clock(), &quick(), &AtomicBool::new(false)).unwrap();
+        assert_eq!((found.files, found.broken), (1, 0));
+        // E as pastas que sobraram não mudam quem grava num arquivo só.
+        let folder = Folder::new("sobra");
+        folder.hour("2026-10-01", 8, "2026-10-01 08:00:00.000 Lendo\n");
+        folder.put(LIVE, text.as_bytes(), "2026-12-31", 11);
+        let found = folder.read("");
+        assert!(found.gaps.is_empty());
+        assert_eq!((found.files, found.entries.len()), (1, 6));
+    }
+
     #[test]
     fn para_nos_limites_e_quando_mandam() {
         let folder = Folder::new("limites");
@@ -1535,6 +1696,40 @@ mod tests {
                 .broken,
             1
         );
+    }
+
+    /// 24 arquivos de 6,3 MB, com as linhas curtas da versão que grava por hora.
+    #[test]
+    #[ignore]
+    fn custo_de_um_dia_por_hora() {
+        let folder = Folder::new("custo-hora");
+        for hour in 0..24 {
+            let mut text = String::new();
+            let mut n = 0;
+            while text.len() < 6_300_000 {
+                let s = (n / 36).min(3_599);
+                text += &format!(
+                    "2026-12-30 {hour:02}:{:02}:{:02}.{:03} vStatusNovo =BBBBBB\r\n",
+                    s / 60,
+                    s % 60,
+                    n % 1000
+                );
+                n += 1;
+            }
+            folder.hour("2026-12-30", hour, &text);
+        }
+        for limits in [quick(), Limits::default()] {
+            let found = folder
+                .try_read("", &limits, &AtomicBool::new(false))
+                .unwrap();
+            assert!(!found.partial);
+            println!(
+                "{} arquivos, {} MB, {} ms",
+                found.files,
+                found.bytes >> 20,
+                found.millis
+            );
+        }
     }
 
     /// Quanto custa um dia de verdade: `cargo test --release custo -- --ignored --nocapture`.
