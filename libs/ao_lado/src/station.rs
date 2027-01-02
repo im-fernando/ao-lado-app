@@ -1935,6 +1935,7 @@ mod tests {
             parts: vec!["fiscal".into()],
             all: vec!["csc nao configurado".into()],
             none: vec![],
+            shot: false,
         });
         let now = Instant::now();
         w.look(now);
