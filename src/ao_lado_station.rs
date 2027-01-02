@@ -24,6 +24,7 @@ const ROOT: &str = r"C:\Quality";
 const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
 /// Serviço instalado agora aparece em até isto.
 const LIST_EVERY: Duration = Duration::from_secs(5 * 60);
+const DATABASE: &str = "postgres.exe";
 const ALREADY_RUNNING: i32 = 1056;
 const FIREWALL: &str = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy";
 /// A pasta do registro de cada tipo de rede, e o nome dele nas regras. A privada é a `Standard`.
@@ -239,8 +240,14 @@ impl Station for WebPosto {
                 automatic: false,
             };
         };
+        let mut told = state(&name);
+        // Ligado por fora do serviço, como depois de uma partida que demorou, o banco roda e o Windows
+        // diz que ele parou.
+        if part.key == "database" && told == State::Stopped && self.is_open(DATABASE) {
+            told = State::Running;
+        }
         Service {
-            state: state(&name),
+            state: told,
             automatic: automatic(&name),
         }
     }
@@ -332,6 +339,7 @@ impl Station for WebPosto {
     }
 
     fn databases(&mut self) -> Vec<Postgres> {
+        self.look();
         let services = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(SERVICES);
         let Ok(services) = services else {
             return vec![];
@@ -345,10 +353,14 @@ impl Station for WebPosto {
                 let service = services.open_subkey(&name).ok()?;
                 let command: String = service.get_value("ImagePath").ok()?;
                 let program = program(&command)?;
-                if !programs.contains(&program.as_str()) || state(&name) != State::Running {
+                if !programs.contains(&program.as_str()) {
                     return None;
                 }
                 let (psql, data) = postgres(&command)?;
+                let open = || self.running(&psql.with_file_name(DATABASE)).is_some();
+                if state(&name) != State::Running && !open() {
+                    return None;
+                }
                 let config = data
                     .as_ref()
                     .and_then(|d| std::fs::read(d.join("postgresql.conf")).ok());
