@@ -492,7 +492,7 @@ impl RendezvousMediator {
                         continue;
                     }
                     let now = Some(Instant::now());
-                    let expired = last_register_resp.map(|x| x.elapsed().as_millis() as i64 >= REG_INTERVAL).unwrap_or(true);
+                    let expired = last_register_resp.map(|x| x.elapsed().as_millis() as i64 >= crate::ao_lado::REGISTER_EVERY).unwrap_or(true);
                     let timeout = last_register_sent.map(|x| x.elapsed().as_millis() as i64 >= reg_timeout).unwrap_or(false);
                     // temporarily disable exponential backoff for android before we add wakeup trigger to force connect in android
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -757,6 +757,20 @@ impl RendezvousMediator {
             secure,
         );
 
+        if initiate && webrtc_sdp_answer.is_empty() {
+            return self
+                .answer_while_relaying(
+                    socket_addr,
+                    relay_server,
+                    uuid,
+                    server,
+                    secure,
+                    socket_addr_v6,
+                    meta,
+                )
+                .await;
+        }
+
         let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
         // A relay response carrying an answer carries this machine's ICE candidates with it, so
         // that half goes out only on an encrypted channel. A server that does not complete the
@@ -798,6 +812,53 @@ impl RendezvousMediator {
             meta,
         )
         .await;
+        Ok(())
+    }
+
+    /// Responde ao servidor e abre o repasse ao mesmo tempo: um não precisa do outro, e em fila quem entra
+    /// esperava uma ida e volta a mais.
+    async fn answer_while_relaying(
+        &self,
+        socket_addr: Vec<u8>,
+        relay_server: String,
+        uuid: String,
+        server: ServerPtr,
+        secure: bool,
+        socket_addr_v6: bytes::Bytes,
+        meta: ConnectionMeta,
+    ) -> ResultType<()> {
+        let peer_addr = AddrMangle::decode(&socket_addr);
+        let mut response = RelayResponse {
+            socket_addr: socket_addr.into(),
+            version: crate::VERSION.to_owned(),
+            socket_addr_v6,
+            uuid: uuid.clone(),
+            relay_server: relay_server.clone(),
+            ..Default::default()
+        };
+        response.set_id(Config::get_id());
+        let mut msg_out = Message::new();
+        msg_out.set_relay_response(response);
+        let answer = async {
+            let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+            socket.send(&msg_out).await
+        };
+        let ipv4 = is_ipv4(&self.addr);
+        let relay = async {
+            crate::create_relay_connection(
+                server,
+                relay_server,
+                uuid,
+                peer_addr,
+                secure,
+                ipv4,
+                meta,
+            )
+            .await;
+            Ok(())
+        };
+        // Sem a resposta ninguém vem, e o repasse aberto cai junto.
+        tokio::try_join!(answer, relay)?;
         Ok(())
     }
 

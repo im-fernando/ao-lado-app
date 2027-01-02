@@ -31,6 +31,11 @@ lazy_static::lazy_static! {
 pub const DISPLAY_NAME: &str = "Ao Lado";
 /// O nome do programa, do serviço e das pastas. O instalador do RustDesk não aceita espaço.
 const APP_NAME: &str = "AoLado";
+/// De quanto em quanto tempo este computador se anuncia ao servidor de conexão, em ms. É o anúncio que mantém
+/// aberta, no roteador, a volta por onde chega o chamado de quem quer entrar. Há roteador que a fecha antes dos
+/// 15 s do motor, e até o anúncio seguinte o chamado se perde.
+pub const REGISTER_EVERY: i64 = 5_000;
+
 /// Vêm da geração do programa (`.github/workflows/windows.yml`). Vazios, valem os do RustDesk.
 const DEFAULT_API: Option<&str> = option_env!("AO_LADO_API");
 const DEFAULT_RENDEZVOUS: Option<&str> = option_env!("AO_LADO_RENDEZVOUS");
