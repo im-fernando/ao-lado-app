@@ -3,7 +3,8 @@
 use ao_lado::{
     database::Postgres,
     pay::{listening_pid, Antivirus, Firewall, Listener, Owner},
-    station::{Part, Service, State, Station},
+    pdv_load::Load,
+    station::{part, Part, Service, State, Station},
     system_command::output,
 };
 use hbb_common::sysinfo::{Pid, ProcessRefreshKind, System};
@@ -520,5 +521,13 @@ impl Station for WebPosto {
         powershell(&script)
             .map(|_| ())
             .ok_or_else(|| "O antivírus do Windows não aceitou. Pode estar desligado, ou ser outro que manda aqui.".to_owned())
+    }
+
+    fn pdv_loads(&mut self) -> Vec<Load> {
+        let programs = part("pdv").map_or(&[][..], |pdv| pdv.programs);
+        programs
+            .iter()
+            .flat_map(|program| crate::ao_lado_pdv::loads(program))
+            .collect()
     }
 }

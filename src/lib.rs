@@ -25,6 +25,8 @@ mod ao_lado_copies;
 #[cfg(windows)]
 mod ao_lado_network;
 #[cfg(windows)]
+mod ao_lado_pdv;
+#[cfg(windows)]
 mod ao_lado_prepare;
 #[cfg(windows)]
 mod ao_lado_printer;
