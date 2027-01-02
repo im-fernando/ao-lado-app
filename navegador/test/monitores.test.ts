@@ -35,6 +35,7 @@ beforeEach(async () => {
   link.sent = [];
   const none = () => undefined;
   session = new Session(canvas, {
+    onStep: none,
     onReady: none,
     onDisplays: none,
     onControl: none,

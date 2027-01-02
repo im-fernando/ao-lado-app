@@ -1,4 +1,5 @@
 import { type Action, Bar } from './barra';
+import { Ahead } from './conexao';
 import { Drawing, savePicture } from './desenho';
 import { control, locksOf } from './entrada';
 import { ControlKey, ImageQuality, PermissionInfo_Permission } from './gerado/message_pb';
@@ -30,7 +31,7 @@ import { SecondTry } from './reserva';
 import { bestResolution, inWords, type Size, sameSize, thisMonitor } from './resolucao';
 import { type End, type Entry, Session } from './sessao';
 import { SHORTCUTS } from './teclas';
-import { mark, restart, times } from './tempos';
+import { mark, restart, type Step, times } from './tempos';
 import { canDecode } from './video';
 import { Call, canTalk, type Line, Speaker } from './voz';
 
@@ -67,6 +68,13 @@ const server = {
   relay: `${scheme}://${location.host}/ws/relay`,
   key: import.meta.env.VITE_AO_LADO_KEY ?? '',
 };
+/** O que se diz enquanto espera, em cada passo que demora. */
+const SAID: Partial<Record<Step, string>> = {
+  call: 'Chamando o computador…',
+  answered: 'Abrindo a tela…',
+  identified: 'Abrindo a tela…',
+};
+const PICTURE_TAKES = 3_000;
 /** Quantas vezes volta sozinho antes de perguntar. A conta zera quando a imagem volta. */
 const RETRIES = [500, 2_000, 5_000];
 /** Quem só mexe com arquivos entra direto neles. O site diz isto no endereço. */
@@ -218,8 +226,12 @@ function warn(text: string) {
 
 const askFor = (purpose: Purpose, backup: boolean) =>
   window.parent.postMessage({ type: 'ask', purpose, ...(backup && { backup }) }, location.origin);
+/** O servidor já vai sendo procurado enquanto a API decide. */
+let ahead: Ahead | undefined;
 const way = new SecondTry<End>((backup) => {
   restart();
+  ahead?.close();
+  ahead = new Ahead(server, backup);
   askFor('screen', backup);
 });
 Object.assign(window, { tempos: times });
@@ -740,7 +752,20 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
   mark('granted');
   leaveSession();
   if (message.backup) cover('Entrando pelo caminho de reserva…', waiting.on);
+  let shown = false;
+  const show = () => {
+    if (shown || session !== opened) return;
+    shown = true;
+    cover();
+    canvas.focus();
+  };
   const opened = new Session(canvas, {
+    onStep: (step) => {
+      mark(step);
+      const said = SAID[step];
+      // Esperando o computador voltar, quem fala é a espera.
+      if (said && !waiting.on) cover(said);
+    },
     onReady: () => {
       if (waiting.on) {
         waiting.stop();
@@ -768,8 +793,9 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
       if (chosen.lockOnExit) opened.locksOnExit = true;
       if (chosen.together) opened.watchAll();
       if (chosen.hears) opened.hears = true;
-      cover();
-      canvas.focus();
+      // A tela aparece com a primeira imagem. Se ela não vier, quem entrou ainda precisa dos botões.
+      cover(SAID.identified);
+      setTimeout(show, PICTURE_TAKES);
       // As permissões chegam logo depois da entrada, uma por mensagem.
       setTimeout(() => {
         if (session !== opened) return;
@@ -807,14 +833,18 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
       if (shown) ended(shown);
     },
   });
-  let seen = false;
+  let pictured = false;
   opened.screen.onPicture = () => {
-    if (!seen) mark('picture');
-    seen = true;
+    if (!pictured) {
+      pictured = true;
+      mark('picture');
+      show();
+    }
     recording.touch();
   };
   session = opened;
-  void opened.open(server, message);
+  void opened.open(server, message, ahead);
+  ahead = undefined;
 }
 
 function leaveSession() {
@@ -867,6 +897,7 @@ window.addEventListener('message', (event: MessageEvent<FromSite>) => {
   else if (event.data.type !== 'refused') return;
   else if (event.data.purpose === 'files') files.refused(event.data.message);
   else {
+    ahead?.close();
     const failure = way.refused();
     if (failure) return ended(failure);
     waiting.stop();

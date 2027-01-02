@@ -19,10 +19,17 @@ export function fromBase64(text: string): Uint8Array {
   return sodium.from_base64(text, sodium.base64_variants.ORIGINAL);
 }
 
+/** A assinatura confere, mas é de outro computador. */
+export class OtherComputer extends Error {
+  constructor() {
+    super('A identidade é de outro computador.');
+  }
+}
+
 /** Lança se a assinatura não confere: seguir sem ela seria falar com quem estiver no meio. */
 export function openIdentity(signed: Uint8Array, key: Uint8Array, engineId: string): IdPk {
   const identity = fromBinary(IdPkSchema, sodium.crypto_sign_open(signed, key));
-  if (identity.id !== engineId) throw new Error('A identidade é de outro computador.');
+  if (identity.id !== engineId) throw new OtherComputer();
   if (identity.pk.length !== 32) throw new Error('Chave de tamanho errado.');
   return identity;
 }
