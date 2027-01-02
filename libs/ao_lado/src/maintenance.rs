@@ -4,6 +4,7 @@
 
 use crate::{
     automation_log::{self, Ask, Clock, Limits},
+    bell::Bell,
     boot::{self, Boots},
     brand::{Brand, Shelf},
     clock::{Watchmaker, SLOW, TOLERATED},
@@ -43,6 +44,10 @@ const RETRY: Duration = Duration::from_secs(30);
 /// Sem falar com a API por tanto tempo, a culpa pode ser da data errada.
 const LOST: Duration = Duration::from_secs(10 * 60);
 const ASK_TIME_EVERY: Duration = Duration::from_secs(60 * 60);
+/// Ordem emendada em ordem não prende o vigia além disto.
+const ERRANDS: Duration = IDLE;
+/// Resposta pronta há mais que isto não espera as outras ordens da mesma leva.
+const SOON: Duration = Duration::from_millis(300);
 const DETAILS_EVERY: Duration = Duration::from_secs(10 * 60);
 const MAX_PROGRAMS: usize = 60;
 
@@ -300,6 +305,9 @@ struct Sync<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     boot: Option<boot::Report>,
     results: &'a [Outcome],
+    /// Lê a resposta: a próxima ordem pode vir nela. API antiga não conhece, e não manda.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    takes: bool,
 }
 
 #[derive(Deserialize)]
@@ -409,6 +417,9 @@ pub struct Maintenance<M> {
     path: PathBuf,
     machine: M,
     next: Option<Instant>,
+    bell: Bell,
+    /// A última volta inteira não chegou à API.
+    lost: bool,
     details_at: Option<Instant>,
     watched: bool,
     fast: bool,
@@ -451,6 +462,8 @@ impl<M: Machine> Maintenance<M> {
             path,
             machine,
             next: None,
+            bell: Bell::default(),
+            lost: false,
             details_at: None,
             watched: false,
             fast: false,
@@ -481,6 +494,12 @@ impl<M: Machine> Maintenance<M> {
             weekly: Weekly::default(),
             server_time: None,
         }
+    }
+
+    /// Quem toca: a espera por ordem, e as leituras que rodam à parte quando terminam.
+    pub fn called_by(mut self, bell: Bell) -> Self {
+        self.bell = bell;
+        self
     }
 
     /// Posto com webPosto: o vigia dá uma volta junto com cada conversa com a API.
@@ -551,13 +570,24 @@ impl<M: Machine> Maintenance<M> {
         self
     }
 
-    /// Chame a cada segundo, numa linha só para isto: medir e esperar a rede demoram.
+    /// Chame a cada segundo, e na hora em que a campainha tocar, numa linha só para isto: medir e esperar
+    /// a rede demoram.
     pub fn tick(&mut self, transport: &impl Transport, now: Instant) {
-        if self.next.is_some_and(|at| now < at) {
-            return;
+        let called = self.bell.hear();
+        let useful = self.turn(transport, now, called);
+        if called {
+            self.bell.serve(useful);
+        }
+    }
+
+    /// Devolve se houve ordem ou resposta.
+    fn turn(&mut self, transport: &impl Transport, now: Instant, called: bool) -> bool {
+        let due = self.next.map_or(true, |at| now >= at);
+        if !due && !called {
+            return false;
         }
         let Enrollment::Registered(registration) = device::load(&self.path) else {
-            return;
+            return false;
         };
         if self.computer_id != registration.computer_id {
             // Outro registro: o retrato e as respostas eram do anterior.
@@ -567,15 +597,26 @@ impl<M: Machine> Maintenance<M> {
             self.reading = None;
             self.search = None;
             self.server_time = None;
+        } else if !due {
+            // Só a ordem: a volta do vigia continua na hora dela.
+            self.collect_reading();
+            let heard = self.errands(transport, &registration, vec![], now);
+            if heard.is_some() && self.lost {
+                // A rede voltou: o resto não espera o fim da folga.
+                self.next = Some(now);
+            }
+            return heard.unwrap_or(false);
         }
-        let wait = match self.sync(transport, &registration, now) {
+        let heard = self.sync(transport, &registration, now);
+        let wait = match heard {
             Some(_) if self.fast => FAST,
-            Some(true) => WATCHED,
-            Some(false) if self.watcher.as_ref().is_some_and(Watcher::is_followed) => WATCHED,
-            Some(false) => IDLE,
+            Some(_) if self.watched => WATCHED,
+            Some(_) if self.watcher.as_ref().is_some_and(Watcher::is_followed) => WATCHED,
+            Some(_) => IDLE,
             None => RETRY,
         };
-        if wait == RETRY && self.watcher.is_some() {
+        self.lost = heard.is_none();
+        if self.lost && self.watcher.is_some() {
             let since = *self.silent_since.get_or_insert(now);
             if now.duration_since(since) >= LOST {
                 if !self.holding {
@@ -587,9 +628,11 @@ impl<M: Machine> Maintenance<M> {
             self.silent_since = None;
         }
         self.next = Some(now + wait);
+        heard.unwrap_or(false)
     }
 
-    /// `None` = não deu para falar com a API.
+    /// Uma volta inteira: o vigia, o retrato e as ordens. `None` = não deu para falar com a API; senão, se
+    /// houve ordem ou resposta.
     fn sync(
         &mut self,
         transport: &impl Transport,
@@ -626,6 +669,7 @@ impl<M: Machine> Maintenance<M> {
             network: self.network.as_ref().and_then(|n| n.report(now)),
             boot: self.boots.as_ref().and_then(|b| b.report(due)),
             results: &self.results,
+            takes: false,
         };
         let posto = body.station.is_some();
         let (local, asked) = (self.machine.time(), Instant::now());
@@ -666,6 +710,7 @@ impl<M: Machine> Maintenance<M> {
         if due {
             self.details_at = Some(now);
         }
+        let told = !self.results.is_empty();
         self.results.clear();
         // Só depois de falar com a API: olhar leva segundos, e quem espera vem antes.
         let stale = self
@@ -677,136 +722,9 @@ impl<M: Machine> Maintenance<M> {
         }
         self.watched = answer.watched;
         self.fast = answer.fast;
-        for command in answer.commands {
-            if self.weekly.is_leaving(now) {
-                self.results.push(Outcome {
-                    command_id: command.id,
-                    ok: false,
-                    message: "Este computador está reiniciando. Tente daqui a pouco.".to_owned(),
-                    output: None,
-                });
-                continue;
-            }
-            if matches!(
-                command.kind.as_str(),
-                "read-automation-log" | "copy-look" | "restart-computer"
-            ) {
-                let id = command.id.clone();
-                let started = match command.kind.as_str() {
-                    "copy-look" => self.start_search(command.id),
-                    "restart-computer" => self.start_weekly(command.id, now),
-                    _ => self.start_reading(command),
-                };
-                if let Err(message) = started {
-                    self.results.push(Outcome {
-                        command_id: id,
-                        ok: false,
-                        message,
-                        output: None,
-                    });
-                }
-                continue;
-            }
-            // O que se diz quando dá certo.
-            let mut good = String::new();
-            let done = match command.kind.as_str() {
-                "check-pay" | "point-to-server" => match &mut self.watcher {
-                    Some(watcher) if command.kind == "check-pay" => {
-                        watcher.check_pay(&command.step, command.fix)
-                    }
-                    Some(watcher) => watcher.point_to_server(&command.server),
-                    None => Err("Este computador não tem webPosto.".to_owned()),
-                }
-                .map(|text| {
-                    good = text;
-                    None
-                }),
-                "end-program" => self
-                    .machine
-                    .end_program(&command.program_key)
-                    .map(|()| None),
-                "restart-service" => match &mut self.watcher {
-                    Some(watcher) => watcher.restart(&command.part).map(|()| None),
-                    None => Err("Este computador não tem webPosto.".to_owned()),
-                },
-                "run-sql" => match &mut self.watcher {
-                    Some(watcher) => watcher
-                        .run_sql(
-                            &Script {
-                                sql: &command.sql,
-                                user: &command.user,
-                                password: &command.password,
-                                database: &command.database,
-                                rows: command.rows,
-                            },
-                            command.pause,
-                        )
-                        .map(Some),
-                    None => Err("Este computador não tem webPosto.".to_owned()),
-                },
-                "list-files" | "read-file" | "write-file" => self.file(&command).map(Some),
-                "tune-look" | "tune-clean" | "tune-starter" | "tune-shield" => {
-                    self.tune(&command).map(Some)
-                }
-                // Sem parâmetro nenhum: quem manda não escolhe o arquivo.
-                "read-hub-cards" => hub_cards::look(Path::new(hub_cards::FILE))
-                    .and_then(|found| serde_json::to_string(&found).map_err(|e| e.to_string()))
-                    .map(Some),
-                "stop-automation-log" => {
-                    if let Some(reading) = &self.reading {
-                        reading.stop.store(true, Ordering::Relaxed);
-                    }
-                    Ok(None)
-                }
-                "prepare-fix" => match &mut self.bench {
-                    Some(bench) => bench.run(&command.repair),
-                    None => Err(ONLY_WINDOWS.to_owned()),
-                }
-                .map(|text| {
-                    good = text;
-                    None
-                }),
-                "prepare-look" => self.prepare(&command.prepare).map(Some),
-                "printer-look" => match &mut self.printers {
-                    Some(desk) => desk
-                        .look()
-                        .and_then(|look| serde_json::to_string(&look).map_err(|e| e.to_string()))
-                        .map(Some),
-                    None => Err(ONLY_WINDOWS.to_owned()),
-                },
-                "printer-fix" | "printer-test" => match &mut self.printers {
-                    Some(desk) if command.kind == "printer-fix" => desk.fix(&command.printer),
-                    Some(desk) => desk.test(&command.printer.target, &command.code, &command.when),
-                    None => Err(ONLY_WINDOWS.to_owned()),
-                }
-                .map(|text| {
-                    good = text;
-                    None
-                }),
-                _ => Err("O Ao Lado deste computador é antigo e não sabe fazer isto.".to_owned()),
-            };
-            let ok = done.is_ok();
-            let (output, message) = match done {
-                Ok(output) => (output, good),
-                Err(message) => (None, message),
-            };
-            self.results.push(Outcome {
-                command_id: command.id,
-                ok,
-                message,
-                output,
-            });
-        }
-        if !self.results.is_empty() {
-            // A pessoa está esperando: responde já, e o que sobrar vai na próxima volta.
-            let body = Sync {
-                usage: self.watched.then(|| self.machine.usage()),
-                results: &self.results,
-                ..Sync::default()
-            };
-            if self.ask(transport, registration, &body).is_some() {
-                self.results.clear();
-            }
+        let ordered = !answer.commands.is_empty();
+        if ordered {
+            self.errands(transport, registration, answer.commands, now);
         }
         // Por último: dando certo, este processo é encerrado.
         let near = self.weekly.is_near(now);
@@ -814,7 +732,184 @@ impl<M: Machine> Maintenance<M> {
             let device = format!("Device {}", registration.device_token);
             updates.offered(&registration.api, &device, &offer, now);
         }
-        Some(self.watched)
+        Some(told || ordered)
+    }
+
+    /// Cumpre as ordens, conta o que houve, e cumpre as que vierem na resposta. Sem ordem nenhuma, pergunta
+    /// por elas. `None` = não deu para falar com a API; senão, se houve ordem ou resposta.
+    fn errands(
+        &mut self,
+        transport: &impl Transport,
+        registration: &Registration,
+        mut commands: Vec<Command>,
+        now: Instant,
+    ) -> Option<bool> {
+        let began = Instant::now();
+        let mut useful = false;
+        let mut ask = commands.is_empty();
+        loop {
+            useful |= !commands.is_empty() || !self.results.is_empty();
+            let mut left = commands.len();
+            for command in commands {
+                left -= 1;
+                let started = Instant::now();
+                self.obey(command, now + began.elapsed());
+                if left > 0 && started.elapsed() > SOON {
+                    // A pessoa está esperando esta, e a próxima pode demorar.
+                    self.tell(transport, registration, false);
+                }
+            }
+            if self.results.is_empty() && !ask {
+                return Some(useful);
+            }
+            ask = false;
+            let takes = began.elapsed() < ERRANDS;
+            commands = self.tell(transport, registration, takes)?;
+            if commands.is_empty() {
+                return Some(useful);
+            }
+        }
+    }
+
+    /// Conta o que está pronto. Não chegou: vai na próxima volta. Devolve as ordens que vieram.
+    fn tell(
+        &mut self,
+        transport: &impl Transport,
+        registration: &Registration,
+        takes: bool,
+    ) -> Option<Vec<Command>> {
+        // Medir leva tempo, e quem só busca a ordem tem pressa.
+        let measures = self.watched && !self.results.is_empty();
+        let body = Sync {
+            usage: measures.then(|| self.machine.usage()),
+            results: &self.results,
+            takes,
+            ..Sync::default()
+        };
+        let answer = self.ask(transport, registration, &body)?;
+        self.results.clear();
+        Some(answer.commands)
+    }
+
+    fn obey(&mut self, command: Command, now: Instant) {
+        if self.weekly.is_leaving(now) {
+            self.results.push(Outcome {
+                command_id: command.id,
+                ok: false,
+                message: "Este computador está reiniciando. Tente daqui a pouco.".to_owned(),
+                output: None,
+            });
+            return;
+        }
+        if matches!(
+            command.kind.as_str(),
+            "read-automation-log" | "copy-look" | "restart-computer"
+        ) {
+            let id = command.id.clone();
+            let started = match command.kind.as_str() {
+                "copy-look" => self.start_search(command.id),
+                "restart-computer" => self.start_weekly(command.id, now),
+                _ => self.start_reading(command),
+            };
+            if let Err(message) = started {
+                self.results.push(Outcome {
+                    command_id: id,
+                    ok: false,
+                    message,
+                    output: None,
+                });
+            }
+            return;
+        }
+        // O que se diz quando dá certo.
+        let mut good = String::new();
+        let done = match command.kind.as_str() {
+            "check-pay" | "point-to-server" => match &mut self.watcher {
+                Some(watcher) if command.kind == "check-pay" => {
+                    watcher.check_pay(&command.step, command.fix)
+                }
+                Some(watcher) => watcher.point_to_server(&command.server),
+                None => Err("Este computador não tem webPosto.".to_owned()),
+            }
+            .map(|text| {
+                good = text;
+                None
+            }),
+            "end-program" => self
+                .machine
+                .end_program(&command.program_key)
+                .map(|()| None),
+            "restart-service" => match &mut self.watcher {
+                Some(watcher) => watcher.restart(&command.part).map(|()| None),
+                None => Err("Este computador não tem webPosto.".to_owned()),
+            },
+            "run-sql" => match &mut self.watcher {
+                Some(watcher) => watcher
+                    .run_sql(
+                        &Script {
+                            sql: &command.sql,
+                            user: &command.user,
+                            password: &command.password,
+                            database: &command.database,
+                            rows: command.rows,
+                        },
+                        command.pause,
+                    )
+                    .map(Some),
+                None => Err("Este computador não tem webPosto.".to_owned()),
+            },
+            "list-files" | "read-file" | "write-file" => self.file(&command).map(Some),
+            "tune-look" | "tune-clean" | "tune-starter" | "tune-shield" => {
+                self.tune(&command).map(Some)
+            }
+            // Sem parâmetro nenhum: quem manda não escolhe o arquivo.
+            "read-hub-cards" => hub_cards::look(Path::new(hub_cards::FILE))
+                .and_then(|found| serde_json::to_string(&found).map_err(|e| e.to_string()))
+                .map(Some),
+            "stop-automation-log" => {
+                if let Some(reading) = &self.reading {
+                    reading.stop.store(true, Ordering::Relaxed);
+                }
+                Ok(None)
+            }
+            "prepare-fix" => match &mut self.bench {
+                Some(bench) => bench.run(&command.repair),
+                None => Err(ONLY_WINDOWS.to_owned()),
+            }
+            .map(|text| {
+                good = text;
+                None
+            }),
+            "prepare-look" => self.prepare(&command.prepare).map(Some),
+            "printer-look" => match &mut self.printers {
+                Some(desk) => desk
+                    .look()
+                    .and_then(|look| serde_json::to_string(&look).map_err(|e| e.to_string()))
+                    .map(Some),
+                None => Err(ONLY_WINDOWS.to_owned()),
+            },
+            "printer-fix" | "printer-test" => match &mut self.printers {
+                Some(desk) if command.kind == "printer-fix" => desk.fix(&command.printer),
+                Some(desk) => desk.test(&command.printer.target, &command.code, &command.when),
+                None => Err(ONLY_WINDOWS.to_owned()),
+            }
+            .map(|text| {
+                good = text;
+                None
+            }),
+            _ => Err("O Ao Lado deste computador é antigo e não sabe fazer isto.".to_owned()),
+        };
+        let ok = done.is_ok();
+        let (output, message) = match done {
+            Ok(output) => (output, good),
+            Err(message) => (None, message),
+        };
+        self.results.push(Outcome {
+            command_id: command.id,
+            ok,
+            message,
+            output,
+        });
     }
 
     /// Quem manda escolhe o dia e o bico, e mais nada: a pasta é a do webPosto deste computador.
@@ -835,6 +930,7 @@ impl<M: Machine> Maintenance<M> {
         let stop = Arc::new(AtomicBool::new(false));
         let (send, answer) = channel();
         let flag = stop.clone();
+        let bell = self.bell.clone();
         std::thread::Builder::new()
             .name("leitura-da-automacao".to_owned())
             .spawn(move || {
@@ -842,6 +938,7 @@ impl<M: Machine> Maintenance<M> {
                 let text = found.and_then(|f| serde_json::to_string(&f).map_err(|e| e.to_string()));
                 // Ninguém mais esperando: a resposta se perde com a linha.
                 send.send(text).ok();
+                bell.ring();
             })
             .map_err(|_| "Não deu para começar a leitura.".to_owned())?;
         self.reading = Some(Reading {
@@ -865,6 +962,7 @@ impl<M: Machine> Maintenance<M> {
         let stop = Arc::new(AtomicBool::new(false));
         let (send, answer) = channel();
         let flag = stop.clone();
+        let bell = self.bell.clone();
         std::thread::Builder::new()
             .name("procura-de-copias".to_owned())
             .spawn(move || {
@@ -872,6 +970,7 @@ impl<M: Machine> Maintenance<M> {
                 let text = found.and_then(|f| serde_json::to_string(&f).map_err(|e| e.to_string()));
                 // Ninguém mais esperando: a resposta se perde com a linha.
                 send.send(text).ok();
+                bell.ring();
             })
             .map_err(|_| "Não deu para começar a procura.".to_owned())?;
         self.search = Some(Reading {
@@ -2528,5 +2627,87 @@ mod tests {
         assert_eq!(api.sent()[2]["results"][0]["commandId"], "1");
         m.tick(&api, start + IDLE + IDLE);
         assert_eq!(api.sent()[3]["results"], json!([]));
+    }
+
+    fn closing(id: &str) -> Value {
+        json!({ "id": id, "kind": "end-program", "programKey": id })
+    }
+
+    #[test]
+    fn a_campainha_busca_a_ordem_sem_mudar_a_hora_do_vigia() {
+        let api = Api::new(&[
+            quiet(false),
+            json!({ "watched": false, "commands": [closing("a")] }),
+            json!({ "watched": false, "commands": [closing("b"), closing("c")] }),
+            quiet(false),
+        ]);
+        let bell = Bell::default();
+        let mut m = maintenance("campainha").called_by(bell.clone());
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        m.tick(&api, at(0));
+        m.tick(&api, at(3));
+        assert_eq!(api.sent().len(), 1, "ninguém chamou");
+        bell.ring();
+        m.tick(&api, at(4));
+        // Uma ordem emenda na outra, na conversa que entrega a resposta.
+        assert_eq!(m.machine.ended, ["a", "b", "c"]);
+        let sent = api.sent();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[1], json!({ "results": [], "takes": true }));
+        assert_eq!(sent[2]["results"][0]["commandId"], "a");
+        assert_eq!(sent[3]["results"][1]["commandId"], "c");
+        m.tick(&api, at(9));
+        assert_eq!(
+            api.sent().len(),
+            4,
+            "a volta do vigia continua aos dez segundos"
+        );
+        m.tick(&api, at(10));
+        let whole = &api.sent()[4];
+        assert!(whole.get("takes").is_none() && whole["results"] == json!([]));
+    }
+
+    #[test]
+    fn a_leitura_que_terminou_nao_espera_a_proxima_volta() {
+        let root = std::env::temp_dir().join(format!("ao-lado-m-{}-toca", std::process::id()));
+        let folder = root.join("LOG").join("webPostoLeituraAutomacao");
+        std::fs::create_dir_all(&folder).unwrap();
+        let line = "1970-01-01 00:10:00.000 Lendo\n";
+        std::fs::write(folder.join("webPostoLeituraAutomacao.log"), line).unwrap();
+        let bell = Bell::default();
+        let mut m = maintenance("toca")
+            .watching(Box::new(Posto(root)))
+            .called_by(bell.clone());
+        m.machine.time = Some(9 * 3_600_000);
+        let api = Api::new(&[
+            json!({ "watched": false, "commands": [
+                { "id": "1", "kind": "read-automation-log", "day": "1970-01-01", "pump": "" }
+            ]}),
+            quiet(false),
+        ]);
+        let start = Instant::now();
+        m.tick(&api, start);
+        bell.rest(Duration::from_secs(20));
+        m.tick(&api, start + Duration::from_secs(1));
+        let told = &api.sent()[1]["results"][0];
+        assert_eq!(
+            (&told["commandId"], &told["ok"]),
+            (&json!("1"), &json!(true))
+        );
+    }
+
+    #[test]
+    fn a_rede_que_voltou_encurta_a_folga() {
+        let api = Api::new(&[Value::Null, quiet(false)]);
+        let bell = Bell::default();
+        let mut m = maintenance("voltou").called_by(bell.clone());
+        let start = Instant::now();
+        m.tick(&api, start);
+        bell.ring();
+        m.tick(&api, start + Duration::from_secs(5));
+        m.tick(&api, start + Duration::from_secs(6));
+        assert_eq!(api.sent().len(), 3);
+        assert!(api.sent()[2].get("details").is_some(), "a volta inteira");
     }
 }
