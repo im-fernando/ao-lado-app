@@ -50,8 +50,6 @@ pub struct Part {
     pub key: &'static str,
     /// Um deles é o programa do serviço.
     pub programs: &'static [&'static str],
-    /// O nome do serviço no Windows, em minúsculas, quando não se sabe o do programa.
-    pub service: Option<&'static str>,
     pub log: Log,
     /// O PDV é aberto por gente, e o banco não se mata: estes o vigia só olha.
     pub guarded: bool,
@@ -67,15 +65,13 @@ pub const GAUGE: &str = "gauge";
 /// A baixa automática, que emite sozinha a nota do abastecimento que ninguém finalizou. Vale para ela
 /// o mesmo cuidado com servidor antigo.
 ///
-/// O nome do serviço é o que o manual da Quality mostra. O do programa ainda não se viu: quem diz é o
-/// Windows. Parada pode ser escolha do posto, e ligá-la emitiria nota: daqui, só se olha.
+/// Parada pode ser escolha do posto, e ligá-la emitiria nota: daqui, só se olha.
 pub const AUTOSALE: &str = "autosale";
 
 pub const PARTS: [Part; 8] = [
     Part {
         key: "pumps",
         programs: &["webpostoleituraautomacao.exe"],
-        service: None,
         log: Log::AnyOf(&[
             Log::File(r"LOG\webPostoLeituraAutomacao\webPostoLeituraAutomacao.log"),
             Log::ByDay(automation_log::FOLDER),
@@ -86,7 +82,6 @@ pub const PARTS: [Part; 8] = [
     Part {
         key: "cloud",
         programs: &["integrawebservice.exe"],
-        service: None,
         log: Log::ByDay(r"LOG\Integra"),
         guarded: true,
         silence: Some(Duration::from_secs(10 * 60)),
@@ -94,7 +89,6 @@ pub const PARTS: [Part; 8] = [
     Part {
         key: "fiscal",
         programs: &["webpostofiscalserver.exe"],
-        service: None,
         log: Log::File(r"LOG\webPostoFiscalServer\webPostoFiscalServer.log"),
         guarded: true,
         silence: None,
@@ -102,7 +96,6 @@ pub const PARTS: [Part; 8] = [
     Part {
         key: "pay",
         programs: &["webpostopaysw.exe"],
-        service: None,
         log: Log::File(r"LOG\webPostoPayServer\spring.log"),
         guarded: true,
         silence: None,
@@ -110,7 +103,6 @@ pub const PARTS: [Part; 8] = [
     Part {
         key: GAUGE,
         programs: &["pulserweb.exe"],
-        service: None,
         log: Log::File(r"LOG\PulserWeb\PulserWeb.log"),
         guarded: true,
         // Escreve a cada segundo no único posto em que se viu, e o intervalo é configurável: folga.
@@ -118,8 +110,7 @@ pub const PARTS: [Part; 8] = [
     },
     Part {
         key: AUTOSALE,
-        programs: &[],
-        service: Some("webpostobaixaautomatica"),
+        programs: &["webpostobaixaautomatica.exe"],
         log: Log::None,
         guarded: false,
         silence: None,
@@ -127,7 +118,6 @@ pub const PARTS: [Part; 8] = [
     Part {
         key: "pdv",
         programs: &["qualitypdv_paf.exe"],
-        service: None,
         log: Log::File(r"LOG\QualityPDV_PAF\QualityPDV_PAF.log"),
         guarded: false,
         silence: None,
@@ -135,7 +125,6 @@ pub const PARTS: [Part; 8] = [
     Part {
         key: "database",
         programs: &["pg_ctl.exe", "postgres.exe"],
-        service: None,
         log: Log::None,
         guarded: false,
         silence: None,
@@ -2033,7 +2022,10 @@ mod tests {
     fn a_baixa_automatica_so_se_olha() {
         let mut w = watcher("baixa");
         w.station.states.insert(AUTOSALE, State::Stopped);
-        let program = w.station.root.join("Services").join("Baixa.exe");
+        let program = w
+            .station
+            .root
+            .join("Services/webPostoBaixaAutomatica/webPostoBaixaAutomatica.exe");
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
         std::fs::write(&program, "26.06.7.5").unwrap();
         w.station.autosale = Some(program);
@@ -2043,17 +2035,21 @@ mod tests {
         let first = seen(&after(&mut w, start, 0)).unwrap();
         assert_eq!(first.version.as_deref(), Some("26.06.7.5"));
         assert_eq!((first.state, first.last_line_at), (State::Stopped, None));
-        let log = w.station.root.join("LOG/Baixa/Baixa.log");
-        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        // Como se viu num posto em 02/01/2027.
+        let log = w
+            .station
+            .root
+            .join("LOG/webPostoBaixaAutomatica/2026/02/06");
+        std::fs::create_dir_all(&log).unwrap();
         std::fs::write(
-            &log,
-            "2026-02-12 08:00:00.000 inicio\r\n2026-02-12 08:01:00.781 SistemaGerenciamento - erro: falha\r\nsem data\r\n",
+            log.join("webPostoBaixaAutomatica_2026269.txt"),
+            "2026-02-06 09:23:32.413 conexao_banco - Criando nova conexao\r\n2026-02-06 09:23:32.488 --> AtualizaEstruturaBanco\r\nsem data\r\n",
         )
         .unwrap();
         for seconds in [10, 100, 1_000, 5_000] {
             let report = after(&mut w, start, seconds);
             let part = seen(&report).unwrap();
-            assert_eq!(part.last_line_at.as_deref(), Some("2026-02-12 08:01:00"));
+            assert_eq!(part.last_line_at.as_deref(), Some("2026-02-06 09:23:32"));
             assert!(!part.silent && !part.gave_up && !part.handling);
             assert!(report.findings.is_empty() && report.actions.is_empty());
         }
