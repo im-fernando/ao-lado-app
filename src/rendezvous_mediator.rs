@@ -1929,6 +1929,51 @@ mod tests {
         assert_eq!(&sent.socket_addr_v6[..], b"v6");
     }
 
+    /// O repasse se abre mesmo com o servidor ainda sem responder, e os dois ouvem o mesmo código.
+    #[tokio::test]
+    async fn answers_and_relays_at_the_same_time() {
+        let hbbs = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = hbbs.local_addr().unwrap();
+        let mediator = RendezvousMediator {
+            addr: host.into_target_addr().unwrap(),
+            host: host.to_string(),
+            host_prefix: String::new(),
+            keep_alive: 0,
+        };
+        let peer: super::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let relay_at = relay.local_addr().unwrap().to_string();
+        let uuid = super::Uuid::new_v4().to_string();
+        let expected = uuid.clone();
+        let call = tokio::spawn(async move {
+            mediator
+                .create_relay(
+                    super::AddrMangle::encode(peer),
+                    relay_at,
+                    uuid,
+                    crate::server::new_for_test(),
+                    true,
+                    true,
+                    Default::default(),
+                    String::new(),
+                    connection_meta(None, None),
+                )
+                .await
+        });
+        async fn first(listener: &tokio::net::TcpListener) -> RendezvousMessage {
+            let (stream, from) = hbb_common::timeout(3000, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut stream = hbb_common::tcp::FramedStream::from(stream, from);
+            let bytes = stream.next_timeout(3000).await.unwrap().unwrap();
+            RendezvousMessage::parse_from_bytes(&bytes).unwrap()
+        }
+        assert_eq!(first(&relay).await.request_relay().uuid, expected);
+        assert_eq!(first(&hbbs).await.relay_response().uuid, expected);
+        call.abort();
+    }
+
     fn queue(route: &mut IceRoute, candidate: &str) -> bool {
         route.queue(candidate.to_owned())
     }
