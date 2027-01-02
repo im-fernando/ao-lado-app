@@ -8,6 +8,7 @@ pub mod bell;
 pub mod boot;
 pub mod brand;
 pub mod clock;
+pub mod command;
 pub mod copies;
 pub mod database;
 pub mod device;

@@ -5,7 +5,9 @@
 
 use crate::{
     activity::{Activity, Desk, Sign},
-    automation_log, copies,
+    automation_log,
+    command::{self, Command},
+    copies,
     database::{self, Postgres, Script},
     emitter::{Emitter, Emitters},
     files::{shown, Group, Shortcuts},
@@ -404,6 +406,8 @@ struct Watched {
     asked_at: Option<Instant>,
     attempts: Vec<Instant>,
     answered: Option<(String, Instant)>,
+    /// O último comando de banco que o programa anotou, à espera da linha seguinte.
+    command: Option<Command>,
 }
 
 pub struct Watcher<S> {
@@ -525,6 +529,7 @@ impl<S: Station> Watcher<S> {
                     &folded,
                     &at,
                     emitter,
+                    &mut watched.command,
                 );
                 if self.follow.as_deref() == Some(part.key) {
                     lines.push(cover(&line));
@@ -994,6 +999,7 @@ fn answer<'a>(catalog: &'a Catalog, part: &str, folded: &str) -> Option<&'a str>
     Some(&found.id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn note(
     findings: &mut Vec<Finding>,
     catalog: &Catalog,
@@ -1002,24 +1008,58 @@ fn note(
     folded: &str,
     at: &str,
     emitter: Emitter,
+    command: &mut Option<Command>,
 ) {
     let has = |words: &[String]| words.iter().any(|w| folded.contains(w.as_str()));
     let rule = catalog.rules.iter().find(|r| matches(r, part, folded));
     // A regra vem antes do ruído: o banco avisa de coisa grave em linha que parece rotina.
     let already = ["already exist"].iter().any(|w| folded.contains(w));
     let routine = is_routine(part, folded);
+    let stamped = stamp(line).is_some();
+    // O comando que o programa anotou não é erro. A linha seguinte diz se ele falhou.
+    let after = if stamped {
+        command.take()
+    } else {
+        command.clone()
+    };
+    if stamped && rule.is_none() {
+        if let Some(found) = command::whole(told(line)) {
+            *command = Some(found);
+            return;
+        }
+    }
+    // Sem data, só vale o que é com certeza a resposta do banco: o comando pode ter várias linhas.
+    let answer = !stamped && after.is_some() && command::is_answer(folded);
+    if answer {
+        *command = None;
+    }
     let (rule, subject, sample) = match rule {
         Some(rule) if !already && routine => (rule.id.clone(), String::new(), None),
         Some(rule) if !already => (rule.id.clone(), quoted(line), None),
         _ if already
             || routine
             || has(&catalog.ignore)
-            || stamp(line).is_none()
-            || !has(&catalog.suspect) =>
+            || (!stamped && !answer)
+            || (stamped && !has(&catalog.suspect)) =>
         {
             return
         }
-        _ => ("unknown".to_owned(), shape(line), Some(sample(line))),
+        _ => {
+            let (shape, sample) = if answer {
+                // Os dois cortam a data, que esta linha não tem.
+                let dated = format!("{:19} {line}", "");
+                (shape(&dated), sample(&dated))
+            } else {
+                (shape(line), sample(line))
+            };
+            // Com data, a linha seguinte a uma consulta pode ser de outro assunto.
+            let of = after.filter(|c| answer || c.writes);
+            let with = |text: String| match &of {
+                Some(c) => format!("{}. Causa: {text}", c.named()),
+                None => text,
+            };
+            ("unknown".to_owned(), with(shape), Some(with(sample)))
+        }
     };
     // O desconhecido se junta pelo texto, seja de quem for.
     let emitter = if sample.is_some() {
@@ -1169,12 +1209,13 @@ fn shape(line: &str) -> String {
             break;
         }
     }
-    secrets(&out).trim().to_owned()
+    command::without(secrets(&out).trim())
 }
 
 /// A mesma linha como saiu. Cobre antes de cortar: um segredo pela metade não se reconhece.
 fn sample(line: &str) -> String {
-    let covered = personal(&secrets(told(line)));
+    // O comando sai antes: cortado pelo meio, não se reconhece.
+    let covered = personal(&secrets(&command::without(told(line))));
     covered
         .chars()
         .take(300)
@@ -2174,6 +2215,7 @@ mod tests {
                 &fold(line),
                 "",
                 Emitter::Unsaid,
+                &mut None,
             );
             findings.pop()
         };
@@ -2686,6 +2728,60 @@ mod tests {
         assert!(seen(&after(&mut w, start, 5_010)).is_none());
         let plain: Orders = serde_json::from_str(r#"{"guard":true,"gauge":true}"#).unwrap();
         assert!(!plain.autosale);
+    }
+
+    #[test]
+    fn comando_de_banco_nao_sobe_e_o_erro_dele_diz_a_tabela() {
+        const PDV: &str = "LOG/QualityPDV_PAF/QualityPDV_PAF.log";
+        let found = |name: &str, lines: &[&str]| {
+            let mut w = watcher(name);
+            let now = Instant::now();
+            w.look(now);
+            write(&w, PDV, (lines.join("\r\n") + "\r\n").as_bytes());
+            let report = w.look(now).unwrap();
+            let all = serde_json::to_string(&report.findings).unwrap();
+            assert!(!all.contains("150.75") && !all.contains("MOTIVO"), "{all}");
+            let told = report.findings.iter().map(|f| f.subject.clone());
+            told.collect::<Vec<_>>()
+        };
+        const SAVE: &str =
+            "2027-01-02 11:20:47.100 INSERT INTO ABASTECIMENTOS (TOTAL, MOTIVO_ERRO) VALUES (150.75, null)";
+        // Visto num posto: a palavra ERRO é o nome de uma coluna.
+        let fine = [
+            SAVE,
+            "2027-01-02 11:20:47.120 (Id: 1) abastecimento_pendente",
+        ];
+        assert!(found("comando-certo", &fine).is_empty());
+        let several = [
+            SAVE,
+            "  , MOTIVO_ERRO = null",
+            "2027-01-02 11:20:48.000 Retorno:0",
+        ];
+        assert!(found("comando-em-linhas", &several).is_empty());
+        let dated = [SAVE, "2027-01-02 11:20:47.120 ERRO->Falha ao gravar"];
+        assert_eq!(
+            found("comando-com-data", &dated),
+            ["comando no banco: abastecimentos. Causa: ERRO->Falha ao gravar"]
+        );
+        // A resposta do PostgreSQL vem sem data, e antes se perdia.
+        let plain = [
+            SAVE,
+            "[FireDAC][Phys][PG][libpq] ERROR: value too long for type",
+        ];
+        assert_eq!(
+            found("comando-sem-data", &plain),
+            ["comando no banco: abastecimentos. Causa: [FireDAC][Phys][PG][libpq] ERROR: value too long for type"]
+        );
+        let apart = [
+            "2027-01-02 11:20:47.100 SELECT total FROM pedido",
+            "2027-01-02 11:20:47.120 Erro na tela",
+        ];
+        assert_eq!(found("comando-que-le", &apart), ["Erro na tela"]);
+        let inside = ["2027-01-02 11:20:47.100 falha -> update itemped set valor = 150.75"];
+        assert_eq!(
+            found("comando-no-meio", &inside),
+            ["falha -> comando no banco: itemped"]
+        );
     }
 
     #[test]
