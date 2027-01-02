@@ -5,7 +5,7 @@
 use crate::{
     automation_log::{self, Ask, Clock, Limits},
     brand::{Brand, Shelf},
-    clock::Watchmaker,
+    clock::{Watchmaker, SLOW, TOLERATED},
     database::Script,
     device::{self, Enrollment, Registration},
     files, hub_cards, prepare, printer,
@@ -14,6 +14,7 @@ use crate::{
     station::{Orders, Report, Station, Watcher},
     tune::{self, Tuner},
     update::{Installer, Offer, Updates},
+    zone::{self, Attempt, Expected, Hour, Verdict},
 };
 use ring::digest;
 use serde::{Deserialize, Serialize};
@@ -208,6 +209,14 @@ pub trait Machine {
     fn utc_offset(&self) -> i64 {
         -3 * 60 * 60
     }
+    /// O nome do fuso no Windows.
+    fn zone(&self) -> String {
+        String::new()
+    }
+    /// O Windows acerta a hora pela internet. `None`: não se sabe.
+    fn is_automatic(&self) -> Option<bool> {
+        None
+    }
     /// Anda com o relógio: negativo atrasa.
     fn move_clock(&mut self, milliseconds: i64) -> Result<(), String>;
     /// Pede a hora ao servidor de hora do Windows. Para quando nem a API responde: com a data
@@ -221,6 +230,18 @@ pub trait Machine {
 struct ClockFix {
     /// Quanto estava adiantado. Negativo: atrasado.
     ahead_seconds: i64,
+    ok: bool,
+    message: String,
+}
+
+/// O fuso foi acertado, ou a hora automática religada, sem ninguém pedir. Ou não deu.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ZoneFix {
+    from: i32,
+    to: i32,
+    /// Foi a hora automática, e não o fuso.
+    automatic: bool,
     ok: bool,
     message: String,
 }
@@ -250,6 +271,11 @@ struct Sync<'a> {
     update_error: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     clock: Option<&'a ClockFix>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zone: Option<&'a ZoneFix>,
+    /// Como está a hora agora. Vai em toda volta, e só depois de se ter certeza.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hour: Option<&'static str>,
     /// A versão da marca que já está aqui.
     #[serde(skip_serializing_if = "Option::is_none")]
     brand: Option<String>,
@@ -269,6 +295,9 @@ struct Answer {
     /// A hora da API, em milissegundos.
     #[serde(default)]
     now: Option<i64>,
+    /// O fuso do posto. API antiga não manda, e aí só se cuida da hora.
+    #[serde(default)]
+    zone: Option<Expected>,
     #[serde(default)]
     brand: Option<Brand>,
 }
@@ -375,6 +404,14 @@ pub struct Maintenance<M> {
     brand: Option<Shelf>,
     watchmaker: Watchmaker,
     clock: Option<ClockFix>,
+    zone: Option<ZoneFix>,
+    hour: Option<Hour>,
+    /// O que se viu do fuso na volta passada.
+    seen: Option<Verdict>,
+    /// A hora de Greenwich está errada e a da parede pode estar certa: não se mexe nela.
+    holding: bool,
+    zone_try: Attempt,
+    automatic_try: Attempt,
     /// Desde quando a API não responde.
     silent_since: Option<Instant>,
     reading: Option<Reading>,
@@ -401,6 +438,12 @@ impl<M: Machine> Maintenance<M> {
             brand: None,
             watchmaker: Watchmaker::default(),
             clock: None,
+            zone: None,
+            hour: None,
+            seen: None,
+            holding: false,
+            zone_try: Attempt::default(),
+            automatic_try: Attempt::default(),
             silent_since: None,
             reading: None,
         }
@@ -475,7 +518,9 @@ impl<M: Machine> Maintenance<M> {
         if wait == RETRY && self.watcher.is_some() {
             let since = *self.silent_since.get_or_insert(now);
             if now.duration_since(since) >= LOST {
-                self.machine.ask_time();
+                if !self.holding {
+                    self.machine.ask_time();
+                }
                 self.silent_since = Some(now + ASK_TIME_EVERY);
             }
         } else {
@@ -503,6 +548,8 @@ impl<M: Machine> Maintenance<M> {
             build: self.updates.as_ref().and_then(Updates::build),
             update_error: self.updates.as_ref().and_then(Updates::error),
             clock: self.clock.as_ref(),
+            zone: self.zone.as_ref(),
+            hour: self.hour.map(Hour::name),
             brand: self
                 .brand
                 .as_mut()
@@ -514,11 +561,12 @@ impl<M: Machine> Maintenance<M> {
         let answer = self.ask(transport, registration, &body)?;
         let took = asked.elapsed();
         self.clock = None;
+        self.zone = None;
         if let Some(server) = answer.now.filter(|_| posto) {
             // A hora daqui na volta: a de antes do pedido, mais o que ele levou.
             let local = local + took.as_millis() as i64;
             let server = server + took.as_millis() as i64 / 2;
-            self.set_clock(local, server, took, now);
+            self.keep_time(answer.zone, local, server, took, now);
         }
         if let Some((shelf, brand)) = self.brand.as_mut().zip(answer.brand) {
             // Não gravou: a versão continua a antiga, e na próxima volta ela vem de novo.
@@ -728,6 +776,7 @@ impl<M: Machine> Maintenance<M> {
         if let Some(bench) = &mut self.bench {
             look.undo = bench.undoable();
             look.chosen = bench.chosen_offset();
+            look.keeps = true;
         }
         serde_json::to_string(&look).map_err(|e| e.to_string())
     }
@@ -778,6 +827,118 @@ impl<M: Machine> Maintenance<M> {
             }
         };
         answer.map_err(|e| e.to_string())
+    }
+
+    /// Primeiro o fuso, depois a hora. Mudar só a hora de quem compensou o fuso à mão poria as
+    /// vendas uma hora fora.
+    fn keep_time(
+        &mut self,
+        expected: Option<Expected>,
+        local: i64,
+        server: i64,
+        took: Duration,
+        now: Instant,
+    ) {
+        let Some((expected, bench)) = expected.zip(self.bench.as_mut()) else {
+            return self.set_clock(local, server, took, now);
+        };
+        bench.measured(0);
+        if took > SLOW {
+            return;
+        }
+        let ahead = local - server;
+        bench.measured(ahead);
+        let offset = (self.machine.utc_offset() / 60) as i32;
+        let noronha = offset == -120 && self.machine.zone() == "UTC-02";
+        let verdict = zone::judge(expected, bench.known(), offset, ahead, noronha);
+        let again = self.seen.replace(verdict) == Some(verdict);
+        self.holding = verdict != Verdict::Right && zone::whole_hours(ahead).is_some();
+        if let (Verdict::Wrong(right), true, true) = (verdict, again, self.zone_try.may(now)) {
+            return self.set_zone(offset, right, ahead, now);
+        }
+        if verdict == Verdict::Right {
+            self.zone_try.clear();
+        }
+        if !self.holding {
+            self.set_clock(local, server, took, now);
+        }
+        let calm = verdict == Verdict::Right && ahead.abs() < TOLERATED;
+        if calm {
+            self.turn_automatic(offset, now);
+        }
+        let hour = match verdict {
+            Verdict::Doubt if again => Hour::Doubt,
+            Verdict::Wrong(_) if self.zone_try.failed => Hour::Zone,
+            Verdict::Right if self.watchmaker.has_failed() => Hour::Clock,
+            Verdict::Right if calm && self.automatic_try.failed => Hour::Automatic,
+            Verdict::Right if calm => Hour::Right,
+            // Ainda não se tem certeza: vale o que se disse antes.
+            _ => return,
+        };
+        self.hour = Some(hour);
+    }
+
+    fn set_zone(&mut self, from: i32, right: i32, ahead: i64, now: Instant) {
+        let Some(bench) = &mut self.bench else {
+            return;
+        };
+        let known_bad = self.zone_try.failed;
+        let done = bench.keep_zone(right);
+        self.seen = None;
+        self.zone_try.tried(done.is_ok(), now);
+        let (ok, message) = match done {
+            Ok(false) => return,
+            Ok(true) => {
+                self.holding = false;
+                let by_hand = zone::whole_hours(ahead) == Some(right - from);
+                // A hora foi junto. Quem compensou o fuso à mão nem viu a parede mudar.
+                if ahead.abs() >= TOLERATED && !by_hand {
+                    self.clock = Some(ClockFix {
+                        ahead_seconds: ahead / 1_000,
+                        ok: true,
+                        message: String::new(),
+                    });
+                }
+                (true, String::new())
+            }
+            Err(message) => {
+                self.hour = Some(Hour::Zone);
+                (false, message)
+            }
+        };
+        // Cada hora uma tentativa, e não uma linha no histórico.
+        if ok || !known_bad {
+            self.zone = Some(ZoneFix {
+                from,
+                to: right,
+                automatic: false,
+                ok,
+                message,
+            });
+        }
+    }
+
+    fn turn_automatic(&mut self, offset: i32, now: Instant) {
+        if self.machine.is_automatic() != Some(false) {
+            self.automatic_try.clear();
+            return;
+        }
+        let Some(bench) = self.bench.as_mut().filter(|_| self.automatic_try.may(now)) else {
+            return;
+        };
+        let known_bad = self.automatic_try.failed;
+        let done = bench.keep_automatic();
+        self.automatic_try.tried(done.is_ok(), now);
+        if done == Ok(false) || (done.is_err() && known_bad) {
+            return;
+        }
+        self.zone = Some(ZoneFix {
+            from: offset,
+            to: offset,
+            automatic: true,
+            ok: done.is_ok(),
+            message: done.err().unwrap_or_default(),
+        });
     }
 
     fn set_clock(&mut self, local: i64, server: i64, took: Duration, now: Instant) {
@@ -1332,6 +1493,352 @@ mod tests {
         assert_eq!(results[0]["message"], "Já estava certo");
         // O que falha não impede o seguinte, e nome estranho não faz nada.
         assert_eq!(results[1]["ok"], false);
+    }
+
+    /// Um Windows com fuso, ponteiro e hora automática.
+    #[derive(Default)]
+    struct Wall {
+        /// Quanto a hora de Greenwich daqui está adiantada.
+        ahead: i64,
+        state: repair::State,
+        refuses: bool,
+        /// Depois de pedido, não responde mais.
+        mute: bool,
+        acts: usize,
+        /// Toda hora de parede por que se passou.
+        walls: Vec<i64>,
+        asked: usize,
+    }
+    #[derive(Clone, Default)]
+    struct Windows(Arc<std::sync::Mutex<Wall>>);
+
+    const NOW: i64 = 1_800_000_000_000;
+    const HOUR: i64 = 3_600_000;
+
+    impl Windows {
+        fn new(offset: i32, ahead: i64) -> Self {
+            let pc = Self::default();
+            pc.set(|w| {
+                w.ahead = ahead;
+                w.state = repair::State {
+                    zone: "o de antes".into(),
+                    offset: Some(offset),
+                    time_source: "NTP".into(),
+                    time_server: "time.windows.com".into(),
+                    time_start: Some(3),
+                    folder: true,
+                    ..repair::State::default()
+                };
+            });
+            pc
+        }
+        fn set<T>(&self, change: impl FnOnce(&mut Wall) -> T) -> T {
+            change(&mut self.0.lock().unwrap())
+        }
+        fn offset(&self) -> i32 {
+            self.set(|w| w.state.offset.unwrap())
+        }
+        /// Quantos minutos a hora da parede está longe de Greenwich.
+        fn wall(&self) -> i64 {
+            self.set(|w| w.wall())
+        }
+    }
+    impl Wall {
+        fn wall(&self) -> i64 {
+            (self.ahead + 30_000).div_euclid(60_000) + i64::from(self.state.offset.unwrap())
+        }
+    }
+    impl Machine for Windows {
+        fn details(&mut self) -> Details {
+            Fake::default().details()
+        }
+        fn usage(&mut self) -> Usage {
+            Fake::default().usage()
+        }
+        fn end_program(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn time(&self) -> i64 {
+            NOW + self.set(|w| w.ahead)
+        }
+        fn utc_offset(&self) -> i64 {
+            i64::from(self.offset()) * 60
+        }
+        fn zone(&self) -> String {
+            self.set(|w| w.state.zone.clone())
+        }
+        fn is_automatic(&self) -> Option<bool> {
+            self.set(|w| Some(w.state.time_source != "NoSync" && w.state.time_start != Some(4)))
+        }
+        fn move_clock(&mut self, milliseconds: i64) -> Result<(), String> {
+            self.set(|w| {
+                if w.refuses {
+                    return Err("O Windows não deixou acertar a hora.".into());
+                }
+                w.ahead += milliseconds;
+                w.walls.push(w.wall());
+                Ok(())
+            })
+        }
+        fn ask_time(&mut self) {
+            self.set(|w| w.asked += 1);
+        }
+    }
+    impl repair::Fixer for Windows {
+        fn state(&mut self) -> Option<repair::State> {
+            self.set(|w| (!w.mute || w.acts == 0).then(|| w.state.clone()))
+        }
+        fn cut_by_private(&mut self) -> Option<Vec<String>> {
+            None
+        }
+        fn act(&mut self, act: &repair::Act) {
+            use repair::Act;
+            self.set(|w| {
+                w.acts += 1;
+                if w.refuses {
+                    return;
+                }
+                if let Act::ZoneAndClock { milliseconds, .. } = act {
+                    w.ahead += milliseconds;
+                }
+                match act {
+                    Act::Zone(zone) | Act::ZoneAndClock { zone, .. } => {
+                        w.state.offset = Some(match zone.as_str() {
+                            "SA Eastern Standard Time" => -180,
+                            "SA Western Standard Time" => -240,
+                            _ => -60,
+                        });
+                        w.state.zone = zone.clone();
+                    }
+                    Act::Time {
+                        source, enabled, ..
+                    } => {
+                        w.state.time_source = source.clone().unwrap_or("NTP".into());
+                        w.state.time_start = Some(if *enabled == Some(false) { 4 } else { 3 });
+                    }
+                    _ => {}
+                }
+                w.walls.push(w.wall());
+            });
+        }
+        fn breath(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    struct Desk {
+        m: Maintenance<Windows>,
+        pc: Windows,
+        at: Instant,
+    }
+    impl Desk {
+        fn new(name: &str, pc: Windows) -> Self {
+            let path = maintenance(name).path;
+            std::fs::remove_file(path.with_file_name("consertos.json")).ok();
+            let m = Maintenance::new(path, pc.clone())
+                .watching(Box::new(Posto(std::env::temp_dir())))
+                .repairing(Box::new(pc.clone()));
+            Self {
+                m,
+                pc,
+                at: Instant::now(),
+            }
+        }
+        /// Tantas voltas, e o que foi contado à API.
+        fn turns(&mut self, count: usize, zone: Value, commands: Value) -> Vec<Value> {
+            let mut first = json!({ "watched": false, "commands": commands, "now": NOW });
+            if !zone.is_null() {
+                first["zone"] = zone;
+            }
+            let mut then = first.clone();
+            then["commands"] = json!([]);
+            let api = Api::new(&[first, then]);
+            for _ in 0..count {
+                self.at += IDLE;
+                self.m.tick(&api, self.at);
+            }
+            api.sent()
+        }
+    }
+    fn told<'a>(sent: &'a [Value], what: &str) -> Vec<&'a Value> {
+        sent.iter().filter_map(|s| s.get(what)).collect()
+    }
+    fn guess() -> Value {
+        json!({ "offset": -180, "sure": false })
+    }
+
+    #[test]
+    fn ponteiro_compensado_a_mao_a_hora_da_parede_nem_muda() {
+        // Windows em -04:00, e alguém adiantou o ponteiro: a parede está certa.
+        let mut desk = Desk::new("parede", Windows::new(-240, HOUR));
+        let sent = desk.turns(5, guess(), json!([]));
+        assert_eq!((desk.pc.offset(), desk.pc.wall()), (-180, -180));
+        desk.pc.set(|w| {
+            assert_eq!(w.walls, [-180], "nunca passou por outra hora");
+            assert!(w.ahead.abs() < 1_000);
+        });
+        let zone = told(&sent, "zone");
+        assert_eq!(zone.len(), 1, "conta uma vez só");
+        assert_eq!(
+            *zone[0],
+            json!({ "from": -240, "to": -180, "automatic": false, "ok": true, "message": "" })
+        );
+        assert!(told(&sent, "clock").is_empty());
+        assert_eq!(sent[4]["hour"], "right");
+    }
+
+    #[test]
+    fn primeira_vez_so_anota_e_resposta_lenta_nao_conta() {
+        let mut desk = Desk::new("lenta", Windows::new(-240, HOUR));
+        desk.turns(1, guess(), json!([]));
+        assert_eq!(desk.pc.set(|w| w.acts), 0);
+        let expected = Some(Expected {
+            offset: Some(-180),
+            sure: true,
+        });
+        let now = desk.at;
+        for _ in 0..3 {
+            desk.m.keep_time(expected, NOW + HOUR, NOW, SLOW * 2, now);
+        }
+        assert_eq!(desk.pc.set(|w| (w.acts, w.walls.len())), (0, 0));
+        desk.turns(1, guess(), json!([]));
+        assert_eq!(desk.pc.offset(), -180);
+    }
+
+    #[test]
+    fn horario_de_verao_velho_sai() {
+        let pc = Windows::new(-120, 0);
+        pc.set(|w| w.state.zone = "E. South America Standard Time".into());
+        let mut desk = Desk::new("verao", pc);
+        desk.turns(3, guess(), json!([]));
+        assert_eq!((desk.pc.offset(), desk.pc.wall()), (-180, -180));
+    }
+
+    #[test]
+    fn posto_em_outro_fuso_nao_e_mexido_sem_alguem_dizer() {
+        let mut desk = Desk::new("cuiaba", Windows::new(-240, 0));
+        let sent = desk.turns(4, guess(), json!([]));
+        assert_eq!(desk.pc.set(|w| w.acts), 0);
+        assert!(sent[1].get("hour").is_none(), "a primeira vez não avisa");
+        assert_eq!(sent[3]["hour"], "doubt");
+        let sure = json!({ "offset": -240, "sure": true });
+        let sent = desk.turns(3, sure, json!([]));
+        assert_eq!(sent[2]["hour"], "right");
+        assert_eq!(desk.pc.set(|w| w.acts), 0);
+        // A hora errada de verdade continua sendo acertada lá.
+        desk.pc.set(|w| w.ahead = -120_000);
+        desk.turns(3, guess(), json!([]));
+        assert!(desk.pc.set(|w| w.ahead).abs() < 1_000);
+    }
+
+    #[test]
+    fn na_duvida_a_hora_da_parede_fica_ate_sem_rede() {
+        let mut desk = Desk::new("duvida", Windows::new(-180, -HOUR));
+        desk.turns(4, guess(), json!([]));
+        assert_eq!(desk.pc.wall(), -240);
+        let api = Api::new(&[Value::Null]);
+        for _ in 0..30 {
+            desk.at += RETRY;
+            desk.m.tick(&api, desk.at);
+        }
+        assert_eq!(desk.pc.set(|w| w.asked), 0);
+    }
+
+    #[test]
+    fn recusado_conta_uma_vez_e_tenta_de_novo_depois_de_uma_hora() {
+        let pc = Windows::new(-240, HOUR);
+        pc.set(|w| w.refuses = true);
+        let mut desk = Desk::new("recusado", pc);
+        let sent = desk.turns(20, guess(), json!([]));
+        assert_eq!(desk.pc.set(|w| w.acts), 1);
+        assert_eq!(desk.pc.wall(), -180, "a parede continua certa");
+        let zone = told(&sent, "zone");
+        assert_eq!((zone.len(), &zone[0]["ok"]), (1, &json!(false)));
+        assert_eq!(sent[19]["hour"], "zone");
+        desk.at += Duration::from_secs(60 * 60);
+        let sent = desk.turns(3, guess(), json!([]));
+        assert_eq!(desk.pc.set(|w| w.acts), 2);
+        assert!(told(&sent, "zone").is_empty(), "não repete no histórico");
+        desk.pc.set(|w| w.refuses = false);
+        desk.at += Duration::from_secs(60 * 60);
+        let sent = desk.turns(4, guess(), json!([]));
+        assert_eq!(desk.pc.offset(), -180);
+        assert_eq!(sent[3]["hour"], "right");
+    }
+
+    #[test]
+    fn com_quem_voltou_nao_se_insiste() {
+        let sure = json!({ "offset": -180, "sure": true });
+        let back = json!([{ "id": "1", "kind": "prepare-fix",
+            "repair": { "fix": "clock", "undo": true, "sure": true } }]);
+        let mut desk = Desk::new("voltou", Windows::new(-240, 0));
+        desk.turns(3, sure.clone(), json!([]));
+        assert_eq!(desk.pc.offset(), -180);
+        desk.turns(1, sure.clone(), back);
+        assert_eq!(desk.pc.set(|w| w.state.zone.clone()), "o de antes");
+        desk.at += Duration::from_secs(3 * 60 * 60);
+        desk.turns(5, sure.clone(), json!([]));
+        assert_eq!(desk.pc.set(|w| w.state.zone.clone()), "o de antes");
+
+        // Pelo próprio Windows, sem passar pelo Preparar.
+        let mut desk = Desk::new("voltou-windows", Windows::new(-240, 0));
+        desk.turns(3, sure.clone(), json!([]));
+        desk.pc.set(|w| {
+            w.state.zone = "Central Brazilian Standard Time".into();
+            w.state.offset = Some(-240);
+        });
+        desk.at += Duration::from_secs(3 * 60 * 60);
+        let sent = desk.turns(5, sure.clone(), json!([]));
+        assert_eq!(desk.pc.offset(), -240);
+        assert_eq!(sent[4]["hour"], "right");
+        // Escolheu de novo no Preparar: volta a valer.
+        let choose = json!([{ "id": "2", "kind": "prepare-fix",
+            "repair": { "fix": "clock", "zone": "brasilia", "sure": true } }]);
+        desk.turns(1, sure, choose);
+        assert_eq!(desk.pc.offset(), -180);
+    }
+
+    #[test]
+    fn windows_que_nao_respondeu_depois_nao_e_gente_voltando() {
+        let pc = Windows::new(-240, HOUR);
+        pc.set(|w| (w.refuses, w.mute) = (true, true));
+        let mut desk = Desk::new("mudo", pc);
+        desk.turns(3, guess(), json!([]));
+        assert_eq!(desk.pc.offset(), -240);
+        desk.pc.set(|w| (w.refuses, w.mute) = (false, false));
+        desk.at += Duration::from_secs(60 * 60);
+        desk.turns(3, guess(), json!([]));
+        assert_eq!((desk.pc.offset(), desk.pc.wall()), (-180, -180));
+    }
+
+    #[test]
+    fn religa_a_hora_automatica_uma_vez_e_respeita_quem_desligou() {
+        let pc = Windows::new(-180, 0);
+        pc.set(|w| w.state.time_start = Some(4));
+        let mut desk = Desk::new("automatica", pc);
+        let sent = desk.turns(4, guess(), json!([]));
+        assert_eq!(desk.pc.is_automatic(), Some(true));
+        let zone = told(&sent, "zone");
+        assert_eq!(
+            (zone.len(), &zone[0]["automatic"], &zone[0]["ok"]),
+            (1, &json!(true), &json!(true))
+        );
+        desk.pc.set(|w| w.state.time_source = "NoSync".into());
+        desk.at += Duration::from_secs(3 * 60 * 60);
+        let sent = desk.turns(4, guess(), json!([]));
+        assert_eq!(desk.pc.is_automatic(), Some(false));
+        assert_eq!(sent[3]["hour"], "right");
+    }
+
+    #[test]
+    fn api_antiga_so_cuida_da_hora() {
+        let pc = Windows::new(-480, -120_000);
+        pc.set(|w| w.state.time_start = Some(4));
+        let mut desk = Desk::new("api-antiga", pc);
+        let sent = desk.turns(5, Value::Null, json!([]));
+        assert_eq!((desk.pc.offset(), desk.pc.set(|w| w.acts)), (-480, 0));
+        assert!(desk.pc.set(|w| w.ahead).abs() < 1_000);
+        assert!(told(&sent, "zone").is_empty() && told(&sent, "hour").is_empty());
     }
 
     #[test]

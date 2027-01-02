@@ -217,6 +217,30 @@ impl Machine for ThisComputer {
     }
 
     #[cfg(windows)]
+    fn zone(&self) -> String {
+        let key = r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation";
+        let name = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+            .open_subkey(key)
+            .and_then(|key| key.get_value::<String, _>("TimeZoneKeyName"))
+            .unwrap_or_default();
+        // O Windows deixa lixo depois do fim do nome.
+        name.split('\0').next().unwrap_or_default().to_owned()
+    }
+
+    #[cfg(windows)]
+    fn is_automatic(&self) -> Option<bool> {
+        let service = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SYSTEM\CurrentControlSet\Services\W32Time")
+            .ok()?;
+        let start: u32 = service.get_value("Start").ok()?;
+        let source: String = service
+            .open_subkey("Parameters")
+            .and_then(|key| key.get_value("Type"))
+            .ok()?;
+        Some(start != 4 && source != "NoSync")
+    }
+
+    #[cfg(windows)]
     fn move_clock(&mut self, milliseconds: i64) -> Result<(), String> {
         // Anda a diferença, em vez de gravar uma hora: o tempo de abrir o programa não atrapalha.
         let script = format!(

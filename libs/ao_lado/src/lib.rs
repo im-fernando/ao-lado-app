@@ -24,3 +24,4 @@ pub mod tune;
 pub mod unzip;
 pub mod update;
 pub mod worker;
+pub mod zone;

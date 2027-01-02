@@ -152,6 +152,8 @@ pub struct Look {
     pub undo: Vec<Undo>,
     /// O fuso que alguém já disse ser o do posto, em minutos.
     pub chosen: Option<i32>,
+    /// Este programa acerta o fuso e a hora sozinho.
+    pub keeps: bool,
 }
 
 /// O Windows por baixo.
@@ -227,6 +229,7 @@ pub fn look(
         server,
         undo: vec![],
         chosen: None,
+        keeps: false,
     })
 }
 

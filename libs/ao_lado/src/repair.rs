@@ -3,9 +3,11 @@
 //! guarda o que havia, muda, e lê de novo: só diz que mudou quando viu mudado.
 
 use crate::{
+    clock::TOLERATED,
     device::{replace, Readers},
     prepare::{Net, NETS, TIME},
     printer::hidden,
+    zone::Known,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -115,6 +117,13 @@ pub struct State {
 pub enum Act {
     Power(Vec<Power>),
     Zone(String),
+    /// Os dois de uma vez, para a hora da parede não passar pela errada no meio. Se a hora não
+    /// mudar, o fuso volta.
+    ZoneAndClock {
+        zone: String,
+        from: String,
+        milliseconds: i64,
+    },
     Time {
         source: Option<String>,
         /// `Some(false)`: desativa o serviço.
@@ -167,6 +176,12 @@ struct Memory {
     time_stopped: bool,
     /// O fuso que a pessoa disse ser o do posto.
     chosen: Option<i32>,
+    /// Alguém voltou o fuso depois de nós, ou o trocou: não se mexe mais sozinho.
+    left: bool,
+    /// Pedimos o fuso de `zone`, e não se viu se mudou: diferente dele não é prova de que foi alguém.
+    unseen: bool,
+    /// O mesmo de `left`, com a hora automática.
+    time_left: bool,
     /// Os roteadores cuja rede passou de pública a particular.
     networks: BTreeMap<String, String>,
 }
@@ -205,11 +220,105 @@ const OTHER_ROUTER: &str = "Não mudei: o roteador não é mais o mesmo. Olhe de
 pub struct Bench {
     fixer: Box<dyn Fixer>,
     memory: PathBuf,
+    /// Quanto a hora daqui está adiantada, na última conversa com a API.
+    ahead: i64,
 }
 
 impl Bench {
     pub fn new(fixer: Box<dyn Fixer>, memory: PathBuf) -> Self {
-        Self { fixer, memory }
+        Self {
+            fixer,
+            memory,
+            ahead: 0,
+        }
+    }
+
+    /// Quem mudar o fuso à mão acerta a hora junto.
+    pub fn measured(&mut self, ahead: i64) {
+        self.ahead = ahead;
+    }
+
+    pub fn known(&self) -> Known {
+        let memory = Memory::load(&self.memory).unwrap_or_default();
+        Known {
+            chosen: memory.chosen,
+            left: memory.left,
+        }
+    }
+
+    /// Acerta o fuso, e a hora com ele, sem ninguém pedir. `false`: já estava certo, ou alguém o
+    /// trocou depois de nós e a escolha é dessa pessoa.
+    pub fn keep_zone(&mut self, offset: i32) -> Result<bool, String> {
+        let mut memory = Memory::load(&self.memory)?;
+        let state = self.fixer.state().ok_or(SILENT)?;
+        let was = state.offset.ok_or(SILENT)?;
+        let (_, id, _) = ZONES.iter().find(|z| z.2 == offset).ok_or(OLD)?;
+        if was == offset {
+            return Ok(false);
+        }
+        let changed = memory.zone.as_ref().is_some_and(|z| z.to != state.zone);
+        if changed && !memory.unseen {
+            memory.left = true;
+            memory.chosen = None;
+            memory.save(&self.memory)?;
+            return Ok(false);
+        }
+        let before = memory.clone();
+        memory.zone = Some(Move {
+            from: state.zone.clone(),
+            to: (*id).to_owned(),
+        });
+        memory.zone_was = was;
+        memory.unseen = true;
+        memory.save(&self.memory)?;
+        self.move_zone(id, &state);
+        match self.until(|s| s.offset == Some(offset)) {
+            Ok(()) => {
+                memory.unseen = false;
+                memory.save(&self.memory)?;
+                Ok(true)
+            }
+            Err(None) => Err(unseen()),
+            Err(Some(_)) => {
+                before.save(&self.memory)?;
+                Err("O Windows não aceitou o fuso.".to_owned())
+            }
+        }
+    }
+
+    /// Liga de novo a hora automática. `false`: alguém a desligou depois de nós, ou é a empresa que
+    /// decide.
+    pub fn keep_automatic(&mut self) -> Result<bool, String> {
+        let mut memory = Memory::load(&self.memory)?;
+        let state = self.fixer.state().ok_or(SILENT)?;
+        if state.time_source.is_empty() {
+            return Err(SILENT.to_owned());
+        }
+        if memory.time_left || state.policies.clock || is_automatic(&state) {
+            return Ok(false);
+        }
+        if memory.has_time() {
+            memory.time_left = true;
+            memory.save(&self.memory)?;
+            return Ok(false);
+        }
+        self.set_clock(&state, memory, &Order::default())?;
+        Ok(true)
+    }
+
+    fn move_zone(&mut self, id: &str, state: &State) -> bool {
+        let ahead = std::mem::take(&mut self.ahead);
+        let both = ahead.abs() >= TOLERATED;
+        self.fixer.act(&if both {
+            Act::ZoneAndClock {
+                zone: id.to_owned(),
+                from: state.zone.clone(),
+                milliseconds: -ahead,
+            }
+        } else {
+            Act::Zone(id.to_owned())
+        });
+        both
     }
 
     /// Sem conserto nenhum feito, nem pergunta ao Windows.
@@ -455,7 +564,12 @@ impl Bench {
         let was = memory.clone();
         if let Some(zone) = zone {
             memory.chosen = Some(zone.2);
+            memory.left = false;
+            memory.unseen = false;
+            // O que alguém já trocou por fora não é mais nosso.
+            memory.zone = memory.zone.filter(|z| z.to == state.zone);
         }
+        memory.time_left = false;
         if let Some((_, id, _)) = to {
             memory.zone = Some(Move {
                 from: state.zone.clone(),
@@ -479,9 +593,7 @@ impl Bench {
         if to.is_none() && !quiet {
             return Ok("Já estava certo".to_owned());
         }
-        if let Some((_, id, _)) = to {
-            self.fixer.act(&Act::Zone((*id).to_owned()));
-        }
+        let both = to.map_or(false, |z| self.move_zone(z.1, state));
         if quiet {
             self.fixer.act(&Act::Time {
                 source,
@@ -500,12 +612,19 @@ impl Bench {
                         offset_text(offset)
                     ));
                 }
+                if both {
+                    said.push("A hora foi acertada junto".to_owned());
+                }
                 if quiet {
                     said.push("A hora passou a se acertar pela internet".to_owned());
                 }
                 return Ok(said.join(". "));
             }
-            Err(None) => return Err(unseen()),
+            Err(None) => {
+                memory.unseen = true;
+                memory.save(&self.memory)?;
+                return Err(unseen());
+            }
             Err(Some(last)) => last,
         };
         // Só fica anotado o que mudou de fato.
@@ -514,6 +633,7 @@ impl Bench {
             memory.zone = was.zone;
             memory.zone_was = was.zone_was;
             memory.chosen = was.chosen;
+            memory.left = was.left;
         }
         if !time_ok && last.time_source == state.time_source && last.time_start == state.time_start
         {
@@ -568,6 +688,8 @@ impl Bench {
                         && (!disabled || state.time_start == Some(4))))
         };
         self.until(right).map_err(|_| unreturned())?;
+        memory.left |= zone.is_some();
+        memory.time_left |= time;
         memory.zone = None;
         memory.chosen = None;
         memory.source = None;
@@ -724,7 +846,7 @@ $kinds=@(@('standby','238c9fa8-0aad-41ed-83f4-97be242c8f20','29f6c1db-86da-48c5-
 $pw=@(foreach($p in $pl){foreach($k in $kinds){$v=@(Pair $p $k[1] $k[2]);if($v.Count -eq 2){[ordered]@{plan=$p;setting=$k[0];battery=$false;value=$v[0]};[ordered]@{plan=$p;setting=$k[0];battery=$true;value=$v[1]}}}});
 @NETS@
 @TIME@
-$tz=Get-TimeZone;
+$tz=[TimeZoneInfo]::Local;
 $pk='HKLM:\SOFTWARE\Policies\Microsoft\';
 function Ruled($setting){[bool](Test-Path -LiteralPath ($pk+'Power\PowerSettings\'+$setting))};
 $pn=[bool]@(Get-ChildItem -LiteralPath ($pk+'Windows NT\CurrentVersion\NetworkList\Signatures')|%{Get-ItemProperty -LiteralPath $_.PSPath}|?{$null -ne $_.Category -or $_.CategoryReadOnly -eq 1}).Count;
@@ -754,6 +876,9 @@ fn plan_id(text: &str) -> Option<&str> {
     (hex && sizes == [8, 4, 4, 4, 12]).then_some(text)
 }
 
+/// O Windows 8 não tem `Set-TimeZone`, e é nele que o horário de verão ficou.
+const SET_ZONE: &str = "function Zone($id){if(Get-Command Set-TimeZone -ErrorAction SilentlyContinue){Set-TimeZone -Id $id}else{tzutil.exe /s $id;if($LASTEXITCODE){throw 'fuso'}}};";
+
 pub fn act_script(act: &Act) -> String {
     let body = match act {
         Act::Power(all) => {
@@ -772,7 +897,17 @@ pub fn act_script(act: &Act) -> String {
             // O plano em uso só relê os valores quando é escolhido de novo. É o mesmo de antes.
             format!("{lines}$a=[regex]::Match((powercfg /getactivescheme|Out-String),'[0-9a-fA-F]{{8}}(?:-[0-9a-fA-F]{{4}}){{3}}-[0-9a-fA-F]{{12}}').Value;if($a){{powercfg /setactive $a}};")
         }
-        Act::Zone(id) => format!("Set-TimeZone -Id {};", hidden(id)),
+        Act::Zone(id) => format!("{SET_ZONE}Zone {};", hidden(id)),
+        // O PowerShell guarda o fuso em que abriu, e contaria a hora por ele.
+        Act::ZoneAndClock {
+            zone,
+            from,
+            milliseconds,
+        } => format!(
+            "{SET_ZONE}$ErrorActionPreference='Stop';Zone {};[TimeZoneInfo]::ClearCachedData();try{{Set-Date -Adjust ([TimeSpan]::FromMilliseconds({milliseconds}))|Out-Null}}catch{{Zone {}}};",
+            hidden(zone),
+            hidden(from)
+        ),
         Act::Time {
             source,
             enabled,
@@ -854,7 +989,7 @@ mod tests {
                         }
                     }
                 }
-                Act::Zone(id) => {
+                Act::Zone(id) | Act::ZoneAndClock { zone: id, .. } => {
                     pc.state.zone = id.clone();
                     pc.state.offset = ZONES.iter().find(|z| z.1 == id).map(|z| z.2);
                 }
@@ -1172,6 +1307,27 @@ mod tests {
     }
 
     #[test]
+    fn quem_muda_o_fuso_a_mao_leva_a_hora_junto() {
+        let (mut bench, pc) = bench("junto", fresh());
+        bench.measured(3_600_000);
+        let mut order = order("clock");
+        order.zone = "brasilia".into();
+        let said = bench.run(&order).unwrap();
+        assert!(said.contains("A hora foi acertada junto"), "{said}");
+        let acts = pc.0.borrow().acts.clone();
+        let both = Act::ZoneAndClock {
+            zone: "SA Eastern Standard Time".into(),
+            from: "Pacific Standard Time".into(),
+            milliseconds: -3_600_000,
+        };
+        assert_eq!(acts[0], both);
+        let script = act_script(&both);
+        let (zone, clock) = (script.find("Zone ("), script.find("Set-Date"));
+        assert!(zone.is_some() && zone < clock, "{script}");
+        assert!(script.contains("ClearCachedData"));
+    }
+
+    #[test]
     fn so_o_que_esta_na_lista() {
         let (mut bench, pc) = bench("lista", fresh());
         assert_eq!(bench.run(&order("firewall")).unwrap_err(), OLD);
@@ -1197,6 +1353,11 @@ mod tests {
         let bad = "x';INVADIU;'";
         let acts = [
             Act::Zone(bad.into()),
+            Act::ZoneAndClock {
+                zone: bad.into(),
+                from: bad.into(),
+                milliseconds: 1,
+            },
             Act::Time {
                 source: Some(bad.into()),
                 enabled: None,

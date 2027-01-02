@@ -23,11 +23,11 @@ impl ServerClock {
 }
 
 /// Menos que isto não atrapalha ninguém, e parte da diferença é a própria rede.
-const TOLERATED: i64 = 20_000;
+pub const TOLERATED: i64 = 20_000;
 /// Resposta mais demorada que isto não serve de relógio.
-const SLOW: Duration = Duration::from_secs(3);
+pub const SLOW: Duration = Duration::from_secs(3);
 /// Não deu para acertar: nova tentativa só depois disto.
-const AGAIN: Duration = Duration::from_secs(60 * 60);
+pub const AGAIN: Duration = Duration::from_secs(60 * 60);
 
 /// A hora errada do computador do posto recusa nota, trava caixa e PIX. Compara com a da API.
 #[derive(Debug, Default)]
@@ -59,6 +59,10 @@ impl Watchmaker {
     pub fn tried(&mut self, ok: bool, now: Instant) {
         self.seen_wrong = false;
         self.failed_at = (!ok).then_some(now);
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.failed_at.is_some()
     }
 }
 
