@@ -13,6 +13,7 @@ pub mod hub_cards;
 pub mod log_files;
 pub mod maintenance;
 pub mod marks;
+pub mod network;
 pub mod pay;
 pub mod pdv_config;
 pub mod prepare;

@@ -8,7 +8,9 @@ use crate::{
     clock::{Watchmaker, SLOW, TOLERATED},
     database::Script,
     device::{self, Enrollment, Registration},
-    files, hub_cards, prepare, printer,
+    files, hub_cards,
+    network::{self, Inspector},
+    prepare, printer,
     protocol::{device_request, Transport},
     repair,
     station::{Orders, Report, Station, Watcher},
@@ -279,6 +281,9 @@ struct Sync<'a> {
     /// A versão da marca que já está aqui.
     #[serde(skip_serializing_if = "Option::is_none")]
     brand: Option<String>,
+    /// Só quando se olhou a rede de novo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<network::Report>,
     results: &'a [Outcome],
 }
 
@@ -402,6 +407,7 @@ pub struct Maintenance<M> {
     /// Quando se anotou a última configuração boa das impressoras.
     printers_at: Option<Instant>,
     brand: Option<Shelf>,
+    network: Option<Inspector>,
     watchmaker: Watchmaker,
     clock: Option<ClockFix>,
     zone: Option<ZoneFix>,
@@ -436,6 +442,7 @@ impl<M: Machine> Maintenance<M> {
             bench: None,
             printers_at: None,
             brand: None,
+            network: None,
             watchmaker: Watchmaker::default(),
             clock: None,
             zone: None,
@@ -458,6 +465,12 @@ impl<M: Machine> Maintenance<M> {
     /// Programa com janela para mostrar a marca da empresa.
     pub fn branded(mut self, path: PathBuf) -> Self {
         self.brand = Some(Shelf::new(path));
+        self
+    }
+
+    /// Sistema em que se sabe o que há com a rede.
+    pub fn inspecting(mut self, wire: Arc<dyn network::Wire>) -> Self {
+        self.network = Some(Inspector::new(wire));
         self
     }
 
@@ -541,6 +554,9 @@ impl<M: Machine> Maintenance<M> {
             .is_some_and(|at| now.duration_since(at) < DETAILS_EVERY);
         let due = !fresh;
         self.collect_reading();
+        if let Some(network) = &mut self.network {
+            network.turn(now);
+        }
         let body = Sync {
             details: due.then(|| self.machine.details()),
             usage: self.watched.then(|| self.machine.usage()),
@@ -554,6 +570,7 @@ impl<M: Machine> Maintenance<M> {
                 .brand
                 .as_mut()
                 .map(|shelf| shelf.version(&registration.computer_id)),
+            network: self.network.as_ref().and_then(|n| n.report(now)),
             results: &self.results,
         };
         let posto = body.station.is_some();
@@ -562,9 +579,15 @@ impl<M: Machine> Maintenance<M> {
             if let Some(watcher) = &mut self.watcher {
                 watcher.unheard();
             }
+            if let Some(network) = &mut self.network {
+                network.unheard(now);
+            }
             return None;
         };
         let took = asked.elapsed();
+        if let Some(network) = &mut self.network {
+            network.heard(now);
+        }
         self.clock = None;
         self.zone = None;
         if let Some(server) = answer.now.filter(|_| posto) {
@@ -1211,6 +1234,48 @@ mod tests {
         let told: Vec<_> = api.sent().iter().map(|s| s["brand"].clone()).collect();
         assert_eq!(told, [json!(""), json!("v1")]);
         assert_eq!(crate::brand::load(&shelf).unwrap().name, "JS System");
+    }
+
+    /// Uma rede em que só a porta da tela está fechada.
+    struct Blocked;
+    impl network::Wire for Blocked {
+        fn cards(&self) -> Option<Vec<network::Card>> {
+            None
+        }
+        fn clashes(&self, _: Duration) -> Vec<network::Clash> {
+            vec![]
+        }
+        fn gateway_answers(&self, _: std::net::Ipv4Addr) -> bool {
+            true
+        }
+        fn web(&self) -> Option<bool> {
+            Some(true)
+        }
+        fn reaches_calls(&self) -> bool {
+            true
+        }
+        fn reaches_screen(&self) -> bool {
+            false
+        }
+        fn registered(&self) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    #[test]
+    fn o_que_ha_com_a_rede_vai_uma_vez_por_olhada() {
+        let api = Api::new(&[quiet(false)]);
+        let mut m = maintenance("rede").inspecting(Arc::new(Blocked));
+        let start = Instant::now();
+        m.tick(&api, start);
+        std::thread::sleep(Duration::from_millis(200));
+        for second in 1..60 {
+            m.tick(&api, start + Duration::from_secs(second));
+        }
+        let sent = api.sent();
+        let told: Vec<_> = sent.iter().filter_map(|s| s.get("network")).collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0]["access"]["screen"], false);
     }
 
     /// Um posto em que nada importa, a não ser que é um posto.
