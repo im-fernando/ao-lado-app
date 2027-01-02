@@ -862,6 +862,7 @@ function leaveSession() {
 
 function ended({ reason, dropped }: End) {
   leaveSession();
+  ahead?.close();
   bar.close();
   if (Date.now() - restartedAt < RESTART_TAKES) {
     restartedAt = 0;
