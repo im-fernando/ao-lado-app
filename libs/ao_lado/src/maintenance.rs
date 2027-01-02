@@ -558,7 +558,12 @@ impl<M: Machine> Maintenance<M> {
         };
         let posto = body.station.is_some();
         let (local, asked) = (self.machine.time(), Instant::now());
-        let answer = self.ask(transport, registration, &body)?;
+        let Some(answer) = self.ask(transport, registration, &body) else {
+            if let Some(watcher) = &mut self.watcher {
+                watcher.unheard();
+            }
+            return None;
+        };
         let took = asked.elapsed();
         self.clock = None;
         self.zone = None;

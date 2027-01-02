@@ -7,6 +7,7 @@ use crate::{
     automation_log,
     database::{self, Postgres, Script},
     files::{shown, Group, Shortcuts},
+    gauge::{Gauge, Gauged},
     pay::{self, Antivirus, Firewall, Listener},
     pdv_config::{self, PdvConfig},
 };
@@ -54,7 +55,11 @@ pub struct Part {
     pub silence: Option<Duration>,
 }
 
-pub const PARTS: [Part; 6] = [
+/// O medidor de tanque. Servidor antigo recusa o relatório inteiro se aparecer uma parte que ele não
+/// conhece: esta só vai depois de ele dizer que a entende.
+pub const GAUGE: &str = "gauge";
+
+pub const PARTS: [Part; 7] = [
     Part {
         key: "pumps",
         programs: &["webpostoleituraautomacao.exe"],
@@ -82,6 +87,14 @@ pub const PARTS: [Part; 6] = [
         log: Log::File(r"LOG\webPostoPayServer\spring.log"),
         guarded: true,
         silence: None,
+    },
+    Part {
+        key: GAUGE,
+        programs: &["pulserweb.exe"],
+        log: Log::File(r"LOG\PulserWeb\PulserWeb.log"),
+        guarded: true,
+        // Escreve a cada segundo no único posto em que se viu, e o intervalo é configurável: folga.
+        silence: Some(Duration::from_secs(10 * 60)),
     },
     Part {
         key: "pdv",
@@ -303,6 +316,9 @@ pub struct Report {
     pub pay_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pdv: Option<PdvConfig>,
+    /// O que o medidor leu nos tanques, quando há um.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gauge: Option<Gauge>,
 }
 
 /// O que a API manda de volta.
@@ -313,6 +329,9 @@ pub struct Orders {
     #[serde(default)]
     pub guard: bool,
     pub follow: Option<String>,
+    /// Este servidor entende o medidor de tanque.
+    #[serde(default)]
+    pub gauge: bool,
 }
 
 #[derive(Default)]
@@ -338,6 +357,9 @@ pub struct Watcher<S> {
     watched: HashMap<&'static str, Watched>,
     /// A versão de cada programa, e a data do arquivo quando foi lida.
     versions: HashMap<PathBuf, (Option<SystemTime>, Option<String>)>,
+    /// O servidor entende o medidor de tanque.
+    gauge: bool,
+    gauged: Gauged,
     /// O que ainda não chegou à API.
     findings: Vec<Finding>,
     actions: Vec<Action>,
@@ -353,6 +375,8 @@ impl<S: Station> Watcher<S> {
             opened: false,
             watched: HashMap::new(),
             versions: HashMap::new(),
+            gauge: false,
+            gauged: Gauged::default(),
             findings: vec![],
             actions: vec![],
         }
@@ -366,6 +390,9 @@ impl<S: Station> Watcher<S> {
         let mut parts = vec![];
         let mut lines = vec![];
         for part in &PARTS {
+            if part.key == GAUGE && !self.gauge {
+                continue;
+            }
             let service = self.station.service(part);
             if service.state == State::Missing {
                 self.watched.remove(part.key);
@@ -392,6 +419,9 @@ impl<S: Station> Watcher<S> {
                 }
                 if let Some(by) = answer(&self.catalog, part.key, &folded) {
                     watched.answered = Some((by.to_owned(), now));
+                }
+                if part.key == GAUGE {
+                    self.gauged.read(&line, stamp(&line), now);
                 }
                 let at = watched.last_line_at.clone().unwrap_or_default();
                 note(
@@ -473,11 +503,22 @@ impl<S: Station> Watcher<S> {
         // As mais novas: quem abre quer o que está acontecendo.
         lines.drain(..lines.len().saturating_sub(MAX_LIVE));
         let pay = parts.iter().any(|p| p.key == "pay");
+        let gauge = parts.iter().any(|p| p.key == GAUGE);
         Some(Report {
             catalog_version: self.catalog.version,
             parts,
-            findings: self.findings.clone(),
-            actions: self.actions.clone(),
+            findings: self
+                .findings
+                .iter()
+                .filter(|found| self.gauge || found.part != GAUGE)
+                .cloned()
+                .collect(),
+            actions: self
+                .actions
+                .iter()
+                .filter(|action| self.gauge || action.part != GAUGE)
+                .cloned()
+                .collect(),
             updating,
             lines,
             pay_port: pay.then(|| pay_port(&root)).flatten(),
@@ -489,7 +530,13 @@ impl<S: Station> Watcher<S> {
                     .or_else(|| self.version_of(&pdv?)),
                 ..config
             }),
+            gauge: gauge.then(|| self.gauged.told(now)),
         })
+    }
+
+    /// O servidor não respondeu: pode ter voltado a um de antes, que não entende o medidor.
+    pub fn unheard(&mut self) {
+        self.gauge = false;
     }
 
     /// Abre o arquivo só quando ele muda: atualizou, a data é outra.
@@ -516,12 +563,15 @@ impl<S: Station> Watcher<S> {
 
     /// A API recebeu a volta anterior e respondeu.
     pub fn delivered(&mut self, orders: Orders) {
-        self.findings.clear();
-        self.actions.clear();
+        // O do medidor pode não ter ido: espera o servidor dizer que o entende.
+        let kept = !self.gauge;
+        self.findings.retain(|found| kept && found.part == GAUGE);
+        self.actions.retain(|action| kept && action.part == GAUGE);
         if let Some(catalog) = orders.catalog {
             self.catalog = catalog;
         }
         self.guard = orders.guard;
+        self.gauge = orders.gauge;
         self.opened = orders.follow.is_some() && orders.follow != self.follow;
         self.follow = orders.follow;
     }
@@ -807,6 +857,7 @@ fn told_version(part: &str, folded: &str) -> Option<String> {
         "pumps" => "versao servico:",
         "fiscal" => "servicoverificaatualizacao - versao atual:",
         "cloud" => "verificaratualizacao - versao:",
+        GAUGE => "versao atual:",
         "pdv" => "<verproc>",
         _ => return None,
     };
@@ -1352,6 +1403,7 @@ mod tests {
                 }],
             }),
             guard: true,
+            gauge: true,
             follow: follow.map(str::to_owned),
         }
     }
@@ -1598,6 +1650,72 @@ mod tests {
             }
             assert!(w.station.calls.is_empty());
         }
+    }
+
+    const PULSER: &str = "LOG/PulserWeb/PulserWeb.log";
+
+    fn with_gauge(name: &str) -> Watcher<Fake> {
+        let mut w = watcher(name);
+        w.station.states.insert(GAUGE, State::Running);
+        let file = w.station.root.join(PULSER);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+        w
+    }
+
+    #[test]
+    fn o_medidor_so_vai_para_servidor_que_o_entende() {
+        let mut w = with_gauge("medidor-antigo");
+        let start = Instant::now();
+        let has = |r: &Report| r.parts.iter().any(|p| p.key == GAUGE) && r.gauge.is_some();
+        assert!(has(&after(&mut w, start, 0)));
+        // Parou, e o vigia religou. Antes de contar, o servidor voltou a um de antes.
+        w.station.states.insert(GAUGE, State::Stopped);
+        after(&mut w, start, 10);
+        let told = w.look(start + Duration::from_secs(80)).unwrap();
+        assert_eq!(told.actions.len(), 1);
+        w.unheard();
+        let old = w.look(start + Duration::from_secs(90)).unwrap();
+        assert!(!has(&old) && old.gauge.is_none() && old.actions.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("gauge"));
+        w.delivered(Orders {
+            gauge: false,
+            ..orders(None)
+        });
+        assert!(!has(&after(&mut w, start, 100)));
+        // Agora entende: o que aconteceu ainda chega.
+        w.delivered(orders(None));
+        let new = w.look(start + Duration::from_secs(110)).unwrap();
+        assert!(has(&new));
+        assert_eq!(new.actions[0].part, GAUGE);
+        // Resposta de servidor antigo não traz o campo.
+        let plain: Orders = serde_json::from_str(r#"{"guard":true}"#).unwrap();
+        assert!(!plain.gauge);
+    }
+
+    #[test]
+    fn o_medidor_conta_os_tanques_e_a_versao() {
+        let mut w = with_gauge("medidor");
+        let start = Instant::now();
+        assert_eq!(after(&mut w, start, 0).gauge.unwrap().ago, None);
+        let line = b"2027-01-01 22:19:01.000 Versao Atual: 26.06.6.3\r\n2027-01-01 22:19:04.000 Tanque: 1, Nome: TQ1 ET, Produto: 3, Capacidade: 10553, GaugeVolume: 1963,2425, GaugeWaterVolume: 144,1595\r\n2027-01-01 22:19:05.000 ERRO->conexao_banco - Remove conexao\r\n";
+        write(&w, PULSER, line);
+        after(&mut w, start, 60);
+        write(
+            &w,
+            PULSER,
+            b"2027-01-01 22:20:05.000 Continuando a Thead\r\n",
+        );
+        let report = after(&mut w, start, 90);
+        let gauge = report.gauge.unwrap();
+        assert_eq!((gauge.ago, gauge.tanks[0].volume), (Some(30), 1963.2425));
+        assert_eq!(gauge.tanks[0].at.as_deref(), Some("2027-01-01 22:19:04"));
+        let part = report.parts.iter().find(|p| p.key == GAUGE).unwrap();
+        assert_eq!(part.version.as_deref(), Some("26.06.6.3"));
+        assert!(!part.silent);
+        // Dez minutos sem escrever nada: travou, e o vigia reinicia.
+        after(&mut w, start, 700);
+        assert_eq!(w.station.calls, ["kill gauge", "start gauge"]);
     }
 
     #[test]

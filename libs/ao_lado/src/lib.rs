@@ -8,6 +8,7 @@ pub mod clock;
 pub mod database;
 pub mod device;
 pub mod files;
+pub mod gauge;
 pub mod hub_cards;
 pub mod maintenance;
 pub mod marks;
