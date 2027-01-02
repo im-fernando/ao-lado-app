@@ -9,6 +9,7 @@ pub mod clock;
 pub mod copies;
 pub mod database;
 pub mod device;
+pub mod emitter;
 pub mod files;
 pub mod gauge;
 pub mod hub_cards;
