@@ -299,6 +299,9 @@ struct Sync<'a> {
     /// Vai com o retrato, e quando se descobre por que tinha desligado.
     #[serde(skip_serializing_if = "Option::is_none")]
     boot: Option<boot::Report>,
+    /// As vezes que ligou antes de o Ao Lado contar. Só quando a API pede.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    past: Option<Vec<boot::Past>>,
     results: &'a [Outcome],
 }
 
@@ -320,6 +323,9 @@ struct Answer {
     zone: Option<Expected>,
     #[serde(default)]
     brand: Option<Brand>,
+    /// Ela ainda não tem o passado deste computador. API antiga não pede.
+    #[serde(default)]
+    past: bool,
 }
 
 #[derive(Deserialize)]
@@ -625,6 +631,10 @@ impl<M: Machine> Maintenance<M> {
                 .map(|shelf| shelf.version(&registration.computer_id)),
             network: self.network.as_ref().and_then(|n| n.report(now)),
             boot: self.boots.as_ref().and_then(|b| b.report(due)),
+            past: self
+                .boots
+                .as_ref()
+                .and_then(|b| b.past(self.machine.time())),
             results: &self.results,
         };
         let posto = body.station.is_some();
@@ -647,6 +657,9 @@ impl<M: Machine> Maintenance<M> {
         }
         if let Some(boots) = &mut self.boots {
             boots.heard();
+            if answer.past {
+                boots.remember(now);
+            }
         }
         self.clock = None;
         self.zone = None;

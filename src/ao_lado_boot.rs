@@ -9,6 +9,8 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 
 const LIMIT: Duration = Duration::from_secs(30);
 
+const MONTH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
 pub struct WindowsLog;
 
 impl BootLog for WindowsLog {
@@ -19,7 +21,9 @@ impl BootLog for WindowsLog {
 
     fn events(&self, within: Duration) -> Option<String> {
         let query = format!("/q:{}", query(within));
-        let args = ["qe", "System", &query, "/c:40", "/rd:true", "/f:xml"];
+        // O mês inteiro só se lê uma vez; o de sempre é o desta partida.
+        let most = if within > MONTH { "/c:1000" } else { "/c:40" };
+        let args = ["qe", "System", &query, most, "/rd:true", "/f:xml"];
         output("wevtutil.exe", &args, LIMIT)
     }
 }

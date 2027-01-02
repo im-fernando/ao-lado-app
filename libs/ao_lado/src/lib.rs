@@ -22,6 +22,7 @@ pub mod prepare;
 pub mod printer;
 pub mod protocol;
 pub mod repair;
+pub mod smart;
 pub mod source;
 pub mod station;
 pub mod system_command;

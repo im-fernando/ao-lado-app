@@ -20,6 +20,10 @@ const TRIES: u32 = 3;
 const BEFORE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A hora em que ligou, pela conta daqui e pelo registro. O relógio pode ter sido acertado entre as duas.
 const NEAR: i64 = 5 * 60;
+/// O passado que se conta uma vez, quando a API pede. A folga é para achar quem desligou antes.
+const PAST: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Passando disto, a mais velha é que fica de fora.
+const MOST: usize = 300;
 
 /// O sistema por baixo.
 pub trait BootLog: Send + Sync {
@@ -84,9 +88,30 @@ pub struct Report {
     why: Option<Why>,
 }
 
+/// Uma vez que ligou, e por que tinha desligado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Start {
+    at: i64,
+    /// Quanto ficou fora, em segundos.
+    away: Option<i64>,
+    why: Why,
+}
+
+/// Contado para trás: a hora do posto pode estar errada, e a distância até agora não muda.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Past {
+    ago: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    away: Option<i64>,
+    #[serde(flatten)]
+    why: Why,
+}
+
 struct Event<'a> {
     id: u32,
     at: i64,
+    /// Só na queda: a última hora em que o Windows estava de pé.
+    stopped: Option<i64>,
     data: Vec<(&'a str, &'a str)>,
 }
 
@@ -122,10 +147,33 @@ fn events(xml: &str) -> Vec<Event<'_>> {
             Some(Event {
                 id: id.split('<').next()?.trim().parse().ok()?,
                 at,
+                stopped: between(event, "<Binary>", "</Binary>").and_then(stopped),
                 data,
             })
         })
         .collect()
+}
+
+/// O 6008 traz a hora da queda duas vezes em binário, na de lá e na de Greenwich. O texto dele muda com
+/// o idioma do Windows.
+fn stopped(hex: &str) -> Option<i64> {
+    let word = |at: usize| {
+        let low = u8::from_str_radix(hex.get(at * 4..at * 4 + 2)?, 16).ok()?;
+        let high = u8::from_str_radix(hex.get(at * 4 + 2..at * 4 + 4)?, 16).ok()?;
+        Some(u16::from_le_bytes([low, high]))
+    };
+    // Ano, mês, dia da semana, dia, hora, minuto, segundo e milésimo.
+    let time = |from: usize| {
+        let (year, month, day) = (word(from)?, word(from + 1)?, word(from + 3)?);
+        let (hour, minute, second) = (word(from + 4)?, word(from + 5)?, word(from + 6)?);
+        epoch(&format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
+        ))
+    };
+    let (there, utc) = (time(0)?, time(8)?);
+    // Nenhum fuso passa de 14 horas, e todos andam de quarto em quarto: fora disto, não é a hora.
+    let zone = there - utc;
+    (zone.abs() <= 14 * 3_600 && zone % 900 == 0).then_some(utc)
 }
 
 /// `boot`: quando ligou, em segundos desde 1970. `None`: o registro não diz.
@@ -136,9 +184,54 @@ pub fn why(xml: &str, boot: i64) -> Option<Why> {
         .filter(|at| (at - boot).abs() <= NEAR)
         .min_by_key(|at| (at - boot).abs())?;
     let previous = boots().filter(|at| *at < start).max().unwrap_or(i64::MIN);
+    explain(&events, previous, start, i64::MAX)
+}
 
-    // O Windows só descobre que caiu quando liga de novo. A folga é a da ordem entre os dois registros.
-    let after = |id: u32| events.iter().find(|e| e.id == id && e.at >= start - 2);
+/// Todas as vezes que ligou, da mais velha para a mais nova. Dormir e acordar não aparece: o Windows
+/// não liga de novo.
+fn starts(xml: &str) -> Vec<Start> {
+    let events = events(xml);
+    let mut boots: Vec<_> = events.iter().filter(|e| e.id == 12).map(|e| e.at).collect();
+    boots.sort_unstable();
+    boots.dedup();
+    boots
+        .iter()
+        .enumerate()
+        .map(|(i, at)| {
+            let previous = if i > 0 { boots[i - 1] } else { i64::MIN };
+            let next = boots.get(i + 1).copied().unwrap_or(i64::MAX);
+            let fell = events
+                .iter()
+                .filter(|e| is_after(e, *at, next))
+                .find_map(|e| e.stopped);
+            let left = events
+                .iter()
+                .filter(|e| e.id == 6006 && e.at > previous && e.at <= *at)
+                .map(|e| e.at)
+                .max();
+            Start {
+                at: *at,
+                away: fell
+                    .or(left)
+                    .filter(|stop| *stop > previous && stop <= at)
+                    .map(|stop| at - stop),
+                why: explain(&events, previous, *at, next).unwrap_or(Reason::Unknown.into()),
+            }
+        })
+        .collect()
+}
+
+/// O Windows só descobre que caiu quando liga de novo. A folga é a da ordem entre os dois registros.
+fn is_after(event: &Event, start: i64, next: i64) -> bool {
+    event.at >= start - 2 && event.at < next.saturating_sub(2)
+}
+
+fn explain(events: &[Event], previous: i64, start: i64, next: i64) -> Option<Why> {
+    let after = |id: u32| {
+        events
+            .iter()
+            .find(|e| e.id == id && is_after(e, start, next))
+    };
     if let Some(fall) = after(41) {
         return Some(
             if fall.has("BugcheckCode") {
@@ -224,6 +317,11 @@ pub struct Boots {
     why: Option<Why>,
     /// Há um motivo que a API ainda não ouviu.
     news: bool,
+    /// Lendo o passado. Dentro, nada quer dizer que o registro não abriu.
+    digging: Option<Receiver<Option<Vec<Start>>>>,
+    digs: u32,
+    dug: Option<Instant>,
+    past: Option<Vec<Start>>,
 }
 
 impl Boots {
@@ -235,11 +333,67 @@ impl Boots {
             tries: 0,
             why: None,
             news: false,
+            digging: None,
+            digs: 0,
+            dug: None,
+            past: None,
         }
+    }
+
+    /// A API ainda não tem o que houve antes de o Ao Lado contar. Ela pede até receber.
+    pub fn remember(&mut self, now: Instant) {
+        let waiting = self
+            .dug
+            .is_some_and(|at| now.saturating_duration_since(at) < AGAIN);
+        if self.digging.is_some() || self.past.is_some() || waiting || self.log.up() < SETTLED {
+            return;
+        }
+        self.dug = Some(now);
+        self.digs += 1;
+        let (send, digging) = channel();
+        let log = self.log.clone();
+        std::thread::Builder::new()
+            .name("partidas".to_owned())
+            .spawn(move || {
+                send.send(log.events(PAST + BEFORE).map(|xml| starts(&xml)))
+                    .ok()
+            })
+            .ok();
+        self.digging = Some(digging);
+    }
+
+    fn collect(&mut self) {
+        let Some(digging) = &self.digging else {
+            return;
+        };
+        let found = match digging.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+            Ok(found) => found,
+        };
+        self.digging = None;
+        // Não abre de jeito nenhum: responde vazio, para a API parar de pedir.
+        self.past = found.or_else(|| (self.digs >= TRIES).then(Vec::new));
+    }
+
+    /// Vai em toda volta, até a API responder. `time`: a hora daqui, em milissegundos.
+    pub fn past(&self, time: i64) -> Option<Vec<Past>> {
+        let now = time / 1_000;
+        let recent = |start: &&Start| (0..=PAST.as_secs() as i64).contains(&(now - start.at));
+        let told = self.past.as_ref()?.iter().rev().filter(recent).take(MOST);
+        Some(
+            told.map(|start| Past {
+                ago: now - start.at,
+                away: start.away,
+                why: start.why.clone(),
+            })
+            .collect(),
+        )
     }
 
     /// Chame a cada volta. `time`: a hora daqui, em milissegundos.
     pub fn turn(&mut self, now: Instant, time: i64) {
+        self.collect();
         if let Some(reading) = &self.reading {
             let found = match reading.try_recv() {
                 Err(TryRecvError::Empty) => return,
@@ -288,6 +442,7 @@ impl Boots {
     /// A API respondeu à volta em que isto foi.
     pub fn heard(&mut self) {
         self.news = false;
+        self.past = None;
     }
 }
 
@@ -413,6 +568,94 @@ mod tests {
         assert_eq!(why(&before.concat(), boot + 3_600), None);
         assert_eq!(why("", boot), None);
         assert_eq!(why("<Event <EventID", boot), None);
+    }
+
+    /// A hora da queda como o Windows a grava: a de lá, a de Greenwich, e números que não interessam.
+    fn binary(day: u16, hour: u16, minute: u16) -> String {
+        let time = |hour| [2027, 1, 4, day, hour, minute, 0, 0];
+        let words = time(hour - 3).into_iter().chain(time(hour)).chain([60, 0]);
+        let hex: String = words
+            .flat_map(u16::to_le_bytes)
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        format!("<Data>17:20:31</Data><Binary>{hex}</Binary>")
+    }
+
+    #[test]
+    fn a_hora_da_queda_vem_em_binario() {
+        // De um Windows de verdade, publicado num fórum: 21/07/2011, 05:47:37 lá, 08:47:37 em Greenwich.
+        let real =
+            "DB0707000400150005002F0025001602DB0707000400150008002F0025001602600900003C000000";
+        assert_eq!(stopped(real), epoch("2011-07-21T08:47:37"));
+        assert_eq!(stopped("DB07"), None);
+        assert_eq!(stopped("não é número"), None);
+        assert_eq!(stopped(&"FF".repeat(40)), None);
+    }
+
+    #[test]
+    fn conta_o_passado_cada_queda_na_sua_vez() {
+        let on = |time: &str| event(12, time, "");
+        let fell = |time: &str| event(41, time, "<Data Name='BugcheckCode'>0</Data>");
+        // Da mais nova para a mais velha, como o Windows entrega.
+        let xml = [
+            fell("2027-01-03T20:26"),
+            event(6008, "2027-01-03T20:26", &binary(3, 19, 51)),
+            on("2027-01-03T20:26"),
+            on("2027-01-02T10:00"),
+            event(6006, "2027-01-02T09:58", ""),
+            fell("2027-01-01T20:26"),
+            on("2027-01-01T20:26"),
+            // Dormiu e acordou: nenhuma partida entre estas.
+        ]
+        .concat();
+        let told: Vec<_> = starts(&xml)
+            .iter()
+            .map(|s| (s.why.reason, s.away))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (Reason::Sudden, None),
+                (Reason::Shutdown, Some(120)),
+                (Reason::Sudden, Some(35 * 60 + 1)),
+            ]
+        );
+        assert!(starts("").is_empty());
+    }
+
+    #[test]
+    fn o_passado_vai_ate_a_api_ouvir_e_so_quando_ela_pede() {
+        let log = Arc::new(Fake {
+            up: Mutex::new(600),
+            answers: Mutex::new(vec![Some(event(12, BOOT, "")), None]),
+        });
+        let mut boots = Boots::new(log);
+        // O motivo desta partida já foi lido.
+        boots.why = Some(Reason::Unknown.into());
+        let start = Instant::now();
+        let time = (epoch("2027-01-01T20:26:01").unwrap() + 600) * 1_000;
+        let turn = |boots: &mut Boots, after: u64| {
+            let now = start + Duration::from_secs(after);
+            for _ in 0..200 {
+                boots.turn(now, time);
+                if boots.digging.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            boots.past(time).map(|p| json!(p))
+        };
+        assert_eq!(turn(&mut boots, 0), None);
+        boots.remember(start);
+        assert_eq!(turn(&mut boots, 1), None, "não abriu");
+        boots.remember(start + Duration::from_secs(10));
+        assert!(boots.digging.is_none(), "espera para tentar de novo");
+        boots.remember(start + Duration::from_secs(61));
+        let told = Some(json!([{"ago": 600, "reason": "unknown"}]));
+        assert_eq!(turn(&mut boots, 62), told);
+        assert_eq!(turn(&mut boots, 70), told);
+        boots.heard();
+        assert_eq!(turn(&mut boots, 80), None);
     }
 
     struct Fake {

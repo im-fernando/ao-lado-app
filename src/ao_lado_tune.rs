@@ -2,17 +2,31 @@
 
 use ao_lado::{
     files::is_windows_path,
+    smart::{nvme, nvme_question, Smart, NVME_BYTES},
     system_command::output,
     tune::{
         approval, drive_from, is_approved, is_ours, person, program_of, starter_id, windows_heaps,
-        Drive, Heap, Shield, Starter, Tuner,
+        Bus, Drive, Heap, Shield, Starter, Tuner,
     },
 };
 use hbb_common::base64::{prelude::BASE64_STANDARD, Engine as _};
 use std::{
     collections::HashMap,
+    fs::{File, OpenOptions},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::channel,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use windows::{
+    core::BOOL,
+    Win32::{
+        Foundation::HANDLE,
+        System::{Power::GetDevicePowerState, IO::DeviceIoControl},
+    },
 };
 use winreg::{
     enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, REG_BINARY},
@@ -29,8 +43,82 @@ const APPROVED: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Star
 const MENU: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
 const SHIELD: &str = r"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';'on='+[int]((Get-MpComputerStatus).RealTimeProtectionEnabled -eq $true);'free='+[int]((Get-MpPreference).ExclusionPath -contains 'C:\Quality');$a=Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct|?{$_.displayName -notmatch 'Defender'}|select -First 1;if($a){'other='+$a.displayName};exit 0";
 
-/// O que `drive_from` lê. Os erros 7 são blocos ruins; 11, 51, 129 e 153, disco que não respondeu.
-const DRIVES: &str = r"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';$sys=(Get-Partition -DriveLetter $env:SystemDrive[0]).DiskNumber;$ev=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='disk','storahci','stornvme';Id=7,11,51,129,153;StartTime=(Get-Date).AddDays(-30)} -MaxEvents 500);$pre=@(Get-CimInstance -Namespace root/wmi -ClassName MSStorageDriver_FailurePredictStatus);foreach($d in Get-PhysicalDisk){$n=$d.DeviceId;$r=$d|Get-StorageReliabilityCounter;$m=@($ev|?{($_.Properties[0].Value -replace '.*Harddisk(\d+).*','$1') -eq $n});$b=@($m|?{$_.Id -eq 7}).Count;$pnp=(Get-CimInstance Win32_DiskDrive -Filter ('Index='+$n)).PNPDeviceID;$f=[int][bool]($pre|?{$pnp -and $_.InstanceName -like ($pnp+'*') -and $_.PredictFailure});($d.FriendlyName -replace '\|',' '),$d.MediaType,$d.HealthStatus,$d.BusType,$d.SpindleSpeed,$d.Size,$r.PowerOnHours,$r.Wear,$f,$b,($m.Count-$b),[int]($n -eq $sys) -join '|'};exit 0";
+/// O que `drive_from` lê. Os erros 7 são blocos ruins; 11, 51, 129 e 153, disco que não respondeu. Os 512
+/// bytes do próprio disco saem do WMI, um disco por vez: perguntar a todos acordaria o que dorme. `$off`
+/// são os que dormem, e deles só vai o que o Windows já sabe.
+const DRIVES: &str = r"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$ErrorActionPreference='SilentlyContinue';$sys=(Get-Partition -DriveLetter $env:SystemDrive[0]).DiskNumber;$ev=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='disk','storahci','stornvme';Id=7,11,51,129,153;StartTime=(Get-Date).AddDays(-30)} -MaxEvents 500);$q={param($c)$o=$null;if(!$pnp -or $z){return};try{$o=[wmi]('root\wmi:'+$c+'.InstanceName='+[char]34+($pnp+'_0').Replace('\','\\')+[char]34)}catch{};if(!$o.InstanceName -and !$off.Count){$o=Get-CimInstance -Namespace root/wmi -ClassName $c|?{$_.InstanceName -like ($pnp+'*')}|select -First 1};$o};foreach($d in Get-PhysicalDisk){$n=$d.DeviceId;$z=($off -contains $n) -or $d.BusType -eq 'USB';$r=$null;if(!$z){$r=$d|Get-StorageReliabilityCounter};$m=@($ev|?{($_.Properties[0].Value -replace '.*Harddisk(\d+).*','$1') -eq $n});$b=@($m|?{$_.Id -eq 7}).Count;$days=@($m|?{$_.Id -ne 7}|%{$_.TimeCreated.ToString('yyyy-MM-dd')}|select -Unique) -join ',';$pnp=(Get-CimInstance Win32_DiskDrive -Filter ('Index='+$n)).PNPDeviceID;$f=[int][bool]((& $q 'MSStorageDriver_FailurePredictStatus').PredictFailure);$s=(& $q 'MSStorageDriver_FailurePredictData').VendorSpecific;$t='';if($s){$t=[Convert]::ToBase64String([byte[]]$s)};($d.FriendlyName -replace '\|',' '),$d.MediaType,$d.HealthStatus,$d.BusType,$d.SpindleSpeed,$d.Size,$r.PowerOnHours,$r.Wear,$f,$b,($m.Count-$b),[int]($n -eq $sys),$n,($d.Model -replace '\|',' '),($d.FirmwareVersion -replace '\|',' '),$t,$days -join '|'};exit 0";
+
+const MOST_DRIVES: u32 = 16;
+const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Sem pedir leitura nem gravação: só o bastante para fazer perguntas ao Windows sobre o disco.
+fn open_drive(number: u32) -> Option<File> {
+    OpenOptions::new()
+        .access_mode(0)
+        .share_mode(7)
+        .open(format!(r"\\.\PhysicalDrive{number}"))
+        .ok()
+}
+
+/// Os que o Windows parou para economizar. Ler deles os faria girar.
+fn sleeping() -> Vec<u32> {
+    (0..MOST_DRIVES)
+        .filter(|number| {
+            open_drive(*number).is_some_and(|drive| {
+                let mut on = BOOL(1);
+                // SAFETY: o disco continua aberto até o fim, e `on` é desta linha.
+                let known = unsafe { GetDevicePowerState(HANDLE(drive.as_raw_handle()), &mut on) };
+                known.as_bool() && !on.as_bool()
+            })
+        })
+        .collect()
+}
+
+fn ask_nvme(number: u32) -> Option<Smart> {
+    /// `IOCTL_STORAGE_QUERY_PROPERTY`, que só pergunta.
+    const QUERY: u32 = 0x002d_1400;
+    let drive = open_drive(number)?;
+    let question = nvme_question();
+    let mut answer = vec![0_u8; NVME_BYTES];
+    let mut got = 0;
+    // SAFETY: os dois tamanhos são os das listas, que vivem mais que a chamada.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(drive.as_raw_handle()),
+            QUERY,
+            Some(question.as_ptr().cast()),
+            question.len() as u32,
+            Some(answer.as_mut_ptr().cast()),
+            answer.len() as u32,
+            Some(&mut got),
+            None,
+        )
+    }
+    .ok()?;
+    answer.truncate(got as usize);
+    nvme(&answer)
+}
+
+/// Numa linha própria: disco morrendo pode nunca responder. Enquanto uma espera, não se abre outra.
+fn nvme_health(number: u32) -> Option<Smart> {
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    if WAITING.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let (send, answer) = channel();
+    let started = std::thread::Builder::new()
+        .name("disco".to_owned())
+        .spawn(move || {
+            let found = ask_nvme(number);
+            WAITING.store(false, Ordering::SeqCst);
+            send.send(found).ok();
+        });
+    if started.is_err() {
+        WAITING.store(false, Ordering::SeqCst);
+        return None;
+    }
+    answer.recv_timeout(ANSWERS_WITHIN).ok().flatten()
+}
 
 pub struct WindowsTuner;
 
@@ -248,11 +336,19 @@ fn label(name: &str) -> String {
 
 impl Tuner for WindowsTuner {
     fn drives(&mut self) -> Vec<Drive> {
-        powershell(DRIVES)
+        let off: Vec<_> = sleeping().iter().map(u32::to_string).collect();
+        let script = format!("$off=@({});{DRIVES}", off.join(","));
+        let mut drives: Vec<_> = powershell(&script)
             .unwrap_or_default()
             .lines()
             .filter_map(drive_from)
-            .collect()
+            .collect();
+        for drive in drives.iter_mut().filter(|d| d.bus == Bus::Nvme) {
+            if let Some(smart) = drive.number.and_then(nvme_health) {
+                drive.learn(smart);
+            }
+        }
+        drives
     }
 
     fn heaps(&mut self) -> Vec<Heap> {
