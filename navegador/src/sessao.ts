@@ -1,6 +1,6 @@
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
-import { connect, type Link, type Server, VERSION } from './conexao';
+import { type Backup, connect, type Link, type Server, VERSION } from './conexao';
 import {
   type AudioFormat,
   AudioFormatSchema,
@@ -31,8 +31,14 @@ import { position } from './teclas';
 import { copiedText } from './texto';
 import { type Area, around, Screen } from './video';
 
-export type Entry = { engineId: string; ticket: string; person: string };
-export type End = { reason: string; /** Caiu sozinho: vale tentar de novo sem perguntar. */ dropped: boolean };
+export type Entry = { engineId: string; ticket: string; person: string; backup?: Backup };
+export type End = {
+  reason: string;
+  /** Caiu sozinho: vale tentar de novo sem perguntar. */
+  dropped: boolean;
+  /** Nem chegou a falar com o computador. */
+  unreached?: boolean;
+};
 export type SessionEvents = {
   onReady: () => void;
   onDisplays: () => void;
@@ -89,7 +95,7 @@ export class Session {
 
   async open(server: Server, entry: Entry) {
     try {
-      const link = await connect(server, entry.engineId);
+      const link = await connect(server, entry.engineId, undefined, entry.backup);
       // Fecharam a página enquanto conectava.
       if (this.ended) return link.close();
       this.link = link;
@@ -105,7 +111,7 @@ export class Session {
         () => this.end('A conexão caiu.', true),
       );
     } catch (error) {
-      this.end((error as Error).message, false);
+      this.end((error as Error).message, false, true);
     }
   }
 
@@ -432,11 +438,11 @@ export class Session {
     this.link?.send({ case: 'multiClipboards', value: { clipboards: [clipboard] } });
   }
 
-  private end(reason: string, dropped: boolean) {
+  private end(reason: string, dropped: boolean, unreached = false) {
     if (this.ended) return;
     const wasReady = this.ready;
     this.close();
-    this.events.onEnd({ reason, dropped: dropped && wasReady });
+    this.events.onEnd({ reason, dropped: dropped && wasReady, unreached });
   }
 
   close() {

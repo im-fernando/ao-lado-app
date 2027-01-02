@@ -5,8 +5,8 @@ mesma origem do site, que a abre dentro da página dele. As duas só trocam mens
 
 | De | Mensagem | Quando |
 |---|---|---|
-| daqui | `{ type: 'ask', purpose }` | precisa de um passe: ao abrir, ao entrar de novo e quando a conexão cai |
-| do site | `{ type: 'enter', purpose, engineId, ticket, person, computer, capabilities }` | o passe, que vale por segundos |
+| daqui | `{ type: 'ask', purpose, backup? }` | precisa de um passe: ao abrir, ao entrar de novo e quando a conexão cai. `backup`: o caminho normal acabou de falhar |
+| do site | `{ type: 'enter', purpose, engineId, ticket, person, computer, capabilities, backup? }` | o passe, que vale por segundos. `backup` traz `{ code, identity }`: onde encontrar o computador no repasse, e a chave com que ele assina quem é |
 | do site | `{ type: 'refused', purpose, message }` | a API não deixou |
 | daqui | `{ type: 'leave' }` | a pessoa clicou em Sair |
 
