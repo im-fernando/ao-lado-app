@@ -390,7 +390,7 @@ pub fn clashes_from_log(xml: &str, now: i64) -> Vec<Clash> {
         .collect()
 }
 
-fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+pub(crate) fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
     text.split_once(start)?.1.split(end).next()
 }
 
@@ -404,7 +404,7 @@ fn device(text: &str) -> Option<String> {
 }
 
 /// `2027-01-01T22:19:04.1234567Z` em segundos desde 1970.
-fn epoch(text: &str) -> Option<i64> {
+pub(crate) fn epoch(text: &str) -> Option<i64> {
     let part = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
     let (year, month, day) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);
     let seconds = part(11, 13)? * 3_600 + part(14, 16)? * 60 + part(17, 19)?;

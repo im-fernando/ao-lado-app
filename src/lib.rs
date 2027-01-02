@@ -17,6 +17,8 @@ mod ao_lado;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod ao_lado_machine;
 #[cfg(windows)]
+mod ao_lado_boot;
+#[cfg(windows)]
 mod ao_lado_network;
 #[cfg(windows)]
 mod ao_lado_prepare;

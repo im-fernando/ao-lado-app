@@ -4,6 +4,7 @@
 
 use crate::{
     automation_log::{self, Ask, Clock, Limits},
+    boot::{self, Boots},
     brand::{Brand, Shelf},
     clock::{Watchmaker, SLOW, TOLERATED},
     database::Script,
@@ -284,6 +285,9 @@ struct Sync<'a> {
     /// Só quando se olhou a rede de novo.
     #[serde(skip_serializing_if = "Option::is_none")]
     network: Option<network::Report>,
+    /// Vai com o retrato, e quando se descobre por que tinha desligado.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot: Option<boot::Report>,
     results: &'a [Outcome],
 }
 
@@ -408,6 +412,7 @@ pub struct Maintenance<M> {
     printers_at: Option<Instant>,
     brand: Option<Shelf>,
     network: Option<Inspector>,
+    boots: Option<Boots>,
     watchmaker: Watchmaker,
     clock: Option<ClockFix>,
     zone: Option<ZoneFix>,
@@ -443,6 +448,7 @@ impl<M: Machine> Maintenance<M> {
             printers_at: None,
             brand: None,
             network: None,
+            boots: None,
             watchmaker: Watchmaker::default(),
             clock: None,
             zone: None,
@@ -471,6 +477,12 @@ impl<M: Machine> Maintenance<M> {
     /// Sistema em que se sabe o que há com a rede.
     pub fn inspecting(mut self, wire: Arc<dyn network::Wire>) -> Self {
         self.network = Some(Inspector::new(wire));
+        self
+    }
+
+    /// Sistema que guarda por que desligou.
+    pub fn explaining(mut self, log: Arc<dyn boot::BootLog>) -> Self {
+        self.boots = Some(Boots::new(log));
         self
     }
 
@@ -557,6 +569,9 @@ impl<M: Machine> Maintenance<M> {
         if let Some(network) = &mut self.network {
             network.turn(now);
         }
+        if let Some(boots) = &mut self.boots {
+            boots.turn(now, self.machine.time());
+        }
         let body = Sync {
             details: due.then(|| self.machine.details()),
             usage: self.watched.then(|| self.machine.usage()),
@@ -571,6 +586,7 @@ impl<M: Machine> Maintenance<M> {
                 .as_mut()
                 .map(|shelf| shelf.version(&registration.computer_id)),
             network: self.network.as_ref().and_then(|n| n.report(now)),
+            boot: self.boots.as_ref().and_then(|b| b.report(due)),
             results: &self.results,
         };
         let posto = body.station.is_some();
@@ -587,6 +603,9 @@ impl<M: Machine> Maintenance<M> {
         let took = asked.elapsed();
         if let Some(network) = &mut self.network {
             network.heard(now);
+        }
+        if let Some(boots) = &mut self.boots {
+            boots.heard();
         }
         self.clock = None;
         self.zone = None;
@@ -1276,6 +1295,32 @@ mod tests {
         let told: Vec<_> = sent.iter().filter_map(|s| s.get("network")).collect();
         assert_eq!(told.len(), 1, "{told:?}");
         assert_eq!(told[0]["access"]["screen"], false);
+    }
+
+    /// Ligado há uma hora, e com o registro fechado.
+    struct Closed;
+    impl boot::BootLog for Closed {
+        fn up(&self) -> Duration {
+            Duration::from_secs(3_600)
+        }
+        fn events(&self, _: Duration) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn ha_quanto_tempo_esta_ligado_vai_com_o_retrato() {
+        let api = Api::new(&[quiet(false)]);
+        let mut m = maintenance("partida").explaining(Arc::new(Closed));
+        let start = Instant::now();
+        for second in 0..60 {
+            m.tick(&api, start + Duration::from_secs(second));
+        }
+        let sent = api.sent();
+        assert!(sent.len() > 2);
+        let told: Vec<_> = sent.iter().filter_map(|s| s.get("boot")).collect();
+        assert_eq!(told, [&serde_json::json!({ "up": 3_600 })]);
+        assert!(sent[0].get("details").is_some());
     }
 
     /// Um posto em que nada importa, a não ser que é um posto.
