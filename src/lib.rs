@@ -21,6 +21,8 @@ mod ao_lado_machine;
 #[cfg(windows)]
 mod ao_lado_boot;
 #[cfg(windows)]
+mod ao_lado_copies;
+#[cfg(windows)]
 mod ao_lado_network;
 #[cfg(windows)]
 mod ao_lado_prepare;

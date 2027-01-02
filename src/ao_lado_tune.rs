@@ -70,6 +70,10 @@ fn profiles() -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+pub fn people() -> Vec<PathBuf> {
+    profiles().into_iter().map(|(_, folder)| folder).collect()
+}
+
 /// Só os que são do computador: o `%LOCALAPPDATA%` daqui é o do serviço, e não o da pessoa.
 fn expand(text: &str) -> String {
     let names = [
