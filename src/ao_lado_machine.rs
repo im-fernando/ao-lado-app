@@ -1,7 +1,7 @@
 //! O sistema por baixo de `ao_lado::maintenance`: o que se lê e o que se encerra de verdade.
 
 use ao_lado::maintenance::{
-    is_protected, program_key, programs, Details, Disk, Machine, Process, Usage,
+    is_protected, program_key, programs, Details, Disk, Machine, Process, Usage, WindowsBuild,
 };
 #[cfg(windows)]
 use ao_lado::system_command::output;
@@ -150,6 +150,7 @@ impl Machine for ThisComputer {
                     })
                 })
                 .collect(),
+            windows: system::build(),
         }
     }
 
@@ -289,6 +290,17 @@ mod system {
         })
     }
 
+    pub fn build() -> Option<super::WindowsBuild> {
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+            .ok()?;
+        let build: String = key.get_value("CurrentBuild").ok()?;
+        Some(super::WindowsBuild {
+            build: build.trim().parse().ok()?,
+            revision: key.get_value("UBR").ok()?,
+        })
+    }
+
     pub fn model() -> Option<String> {
         const PATH: &str = r"HARDWARE\DESCRIPTION\System\BIOS";
         let maker = read(PATH, "SystemManufacturer").unwrap_or_default();
@@ -424,6 +436,10 @@ mod system {
     }
 
     pub fn name() -> Option<String> {
+        None
+    }
+
+    pub fn build() -> Option<super::WindowsBuild> {
         None
     }
 

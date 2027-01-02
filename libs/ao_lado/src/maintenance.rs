@@ -71,6 +71,15 @@ pub struct Details {
     pub addresses: Vec<String>,
     pub app_version: String,
     pub disks: Vec<Disk>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<WindowsBuild>,
+}
+
+/// `26200.9711`. O servidor é que sabe o que cada uma tem de errado.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct WindowsBuild {
+    pub build: u32,
+    pub revision: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1181,6 +1190,7 @@ mod tests {
                 addresses: vec![],
                 app_version: "1".into(),
                 disks: vec![],
+                windows: None,
             }
         }
         fn time(&self) -> i64 {
