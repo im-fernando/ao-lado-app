@@ -4,6 +4,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc::{channel, RecvTimeoutError, Sender},
     time::{Duration, Instant},
 };
 
@@ -109,15 +110,52 @@ fn may_be_home(error: &str) -> bool {
 }
 
 /// Respondeu, e não tem o banco ou o usuário do webPosto.
-fn is_other(error: &str) -> bool {
+pub(crate) fn is_other(error: &str) -> bool {
     let low = error.to_lowercase();
     ["does not exist", "não existe", "nao existe"]
         .iter()
         .any(|w| low.contains(w))
 }
 
+/// O banco respondeu, e não deixa entrar assim.
+pub(crate) fn refuses(error: &str) -> bool {
+    may_be_home(error) || error.contains("pg_hba.conf")
+}
+
+pub(crate) fn name_of<'a>(script: &Script<'a>) -> &'a str {
+    match script.database {
+        "" => DATABASE,
+        name => name,
+    }
+}
+
 /// `Ok` leva o que o banco respondeu; `Err`, a frase que a pessoa vai ler. Falhou, nada muda.
 pub fn run(psql: &Path, port: u16, script: &Script) -> Result<String, String> {
+    talk(psql, port, script, None)
+}
+
+/// Chama `inside` assim que entra, e só depois manda o script. Não entrou: nada foi mandado.
+pub(crate) fn run_inside(
+    psql: &Path,
+    port: u16,
+    script: &Script,
+    inside: &mut dyn FnMut(),
+) -> Result<String, String> {
+    talk(psql, port, script, Some(inside))
+}
+
+/// O `-1` já abriu uma transação: o banco avisa que esta sobra, e o aviso prova que se entrou.
+const HELLO: &[u8] = b"BEGIN;\n";
+const ANSWERED: &str = "psql:<stdin>:1:";
+/// Para entrar. O `PGCONNECT_TIMEOUT` é de 10.
+const ENTERS: Duration = Duration::from_secs(15);
+
+fn talk(
+    psql: &Path,
+    port: u16,
+    script: &Script,
+    inside: Option<&mut dyn FnMut()>,
+) -> Result<String, String> {
     if !USERS.contains(&script.user) {
         return Err("Usuário do banco desconhecido.".to_owned());
     }
@@ -163,16 +201,43 @@ pub fn run(psql: &Path, port: u16, script: &Script) -> Result<String, String> {
     let mut child = command
         .spawn()
         .map_err(|e| format!("Não deu para abrir o psql: {e}"))?;
+    let limit = if script.rows { MAX_ROWS } else { MAX_TEXT };
+    let out = child.stdout.take().map(|pipe| read(pipe, limit));
+    let (heard, answer) = channel();
+    let err = child.stderr.take().map(|pipe| {
+        let pipe = Listening {
+            pipe,
+            start: vec![],
+            heard: Some(heard),
+        };
+        read(pipe, MAX_TEXT)
+    });
+    let mut stdin = child.stdin.take();
+    let greeted = inside.is_some();
+    if let Some(inside) = inside {
+        let said = stdin
+            .as_mut()
+            .map(|pipe| pipe.write_all(HELLO).and(pipe.flush()));
+        // Sem resposta, o psql já saiu dizendo por quê.
+        match answer.recv_timeout(ENTERS) {
+            Ok(()) if said.is_some() => inside(),
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(
+                    "O banco demorou demais para deixar entrar. Nada foi mudado.".to_owned(),
+                );
+            }
+            _ => stdin = None,
+        }
+    }
     // Cada ponta numa linha própria: cano cheio de um lado travaria o outro.
-    let input = child.stdin.take().map(|mut pipe| {
+    let input = stdin.map(|mut pipe| {
         let sql = script.sql.to_owned();
         std::thread::spawn(move || {
             let _ = pipe.write_all(sql.as_bytes());
         })
     });
-    let limit = if script.rows { MAX_ROWS } else { MAX_TEXT };
-    let out = child.stdout.take().map(|pipe| read(pipe, limit));
-    let err = child.stderr.take().map(|pipe| read(pipe, MAX_TEXT));
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -191,7 +256,12 @@ pub fn run(psql: &Path, port: u16, script: &Script) -> Result<String, String> {
     if let Some(input) = input {
         let _ = input.join();
     }
-    let (out, err) = (text(out), text(err));
+    let (out, mut err) = (text(out), text(err));
+    if greeted {
+        // O aviso da nossa própria pergunta.
+        let rest = err.lines().filter(|line| !line.starts_with(ANSWERED));
+        err = rest.collect::<Vec<_>>().join("\n");
+    }
     match status {
         // Os avisos do banco sujariam a tabela, e quem a lê não os espera.
         Some(status) if status.success() && script.rows => Ok(out),
@@ -206,6 +276,30 @@ pub fn run(psql: &Path, port: u16, script: &Script) -> Result<String, String> {
         }
         Some(_) => Err(explain(&err, script.user)),
         None => Err("O banco demorou demais. O script foi desfeito.".to_owned()),
+    }
+}
+
+/// Avisa quando passa a resposta da pergunta, e deixa o texto seguir.
+struct Listening<R> {
+    pipe: R,
+    start: Vec<u8>,
+    heard: Option<Sender<()>>,
+}
+
+impl<R: Read> Read for Listening<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let size = self.pipe.read(buffer)?;
+        if size == 0 {
+            self.heard = None;
+        } else if self.heard.is_some() {
+            self.start.extend_from_slice(&buffer[..size]);
+            if String::from_utf8_lossy(&self.start).contains(ANSWERED) {
+                if let Some(heard) = self.heard.take() {
+                    heard.send(()).ok();
+                }
+            }
+        }
+        Ok(size)
     }
 }
 
@@ -287,6 +381,27 @@ fn explain(error: &str, user: &str) -> String {
         .collect();
     let all = [known, &detail.join(" ")].join(" ").trim().to_owned();
     all.chars().take(290).collect()
+}
+
+/// Um valor do `postgresql.conf`: `hba_file = 'C:/x/pg_hba.conf'`. Vale a última vez que aparece.
+pub(crate) fn setting(config: &str, key: &str) -> Option<String> {
+    config
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix(key)?;
+            let value = rest.trim_start();
+            let value = match value.strip_prefix('=') {
+                Some(value) => value.trim_start(),
+                None if value.len() < rest.len() => value,
+                None => return None,
+            };
+            let value = match value.strip_prefix('\'') {
+                Some(quoted) => quoted.split('\'').next()?,
+                None => value.split(['#', ' ', '\t']).next()?,
+            };
+            (!value.is_empty()).then(|| value.to_owned())
+        })
+        .next_back()
 }
 
 /// `port = 5433  # comentário` do `postgresql.conf`. Sem a linha, a de sempre.

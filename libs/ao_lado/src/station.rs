@@ -9,6 +9,7 @@ use crate::{
     command::{self, Command},
     copies,
     database::{self, Postgres, Script},
+    door::{Doors, Opening},
     emitter::{Emitter, Emitters},
     files::{shown, Group, Shortcuts},
     gauge::{Gauge, Gauged},
@@ -181,6 +182,11 @@ pub trait Station {
     fn databases(&mut self) -> Vec<Postgres>;
     /// Relê os arquivos de configuração. Ninguém é desconectado.
     fn reload_database(&mut self, database: &Postgres) -> Result<(), String>;
+    /// Põe `new` no lugar de `file` de uma vez, com as permissões que `file` tinha.
+    fn replace_file(&mut self, new: &Path, file: &Path) -> std::io::Result<()> {
+        std::fs::set_permissions(new, std::fs::metadata(file)?.permissions())?;
+        std::fs::rename(new, file)
+    }
     /// Quem atende nesta porta.
     fn listener(&mut self, port: u16) -> Option<Listener>;
     fn end_process(&mut self, pid: u32) -> Result<(), String>;
@@ -234,6 +240,9 @@ impl Station for Box<dyn Station> {
     }
     fn reload_database(&mut self, database: &Postgres) -> Result<(), String> {
         (**self).reload_database(database)
+    }
+    fn replace_file(&mut self, new: &Path, file: &Path) -> std::io::Result<()> {
+        (**self).replace_file(new, file)
     }
     fn listener(&mut self, port: u16) -> Option<Listener> {
         (**self).listener(port)
@@ -419,6 +428,7 @@ pub struct Watcher<S> {
     opened: bool,
     watched: HashMap<&'static str, Watched>,
     emitters: Emitters,
+    doors: Doors,
     /// A versão de cada programa, e a data do arquivo quando foi lida.
     versions: HashMap<PathBuf, (Option<SystemTime>, Option<String>)>,
     /// O servidor entende o medidor de tanque.
@@ -445,6 +455,7 @@ impl<S: Station> Watcher<S> {
             opened: false,
             watched: HashMap::new(),
             emitters: Emitters::default(),
+            doors: Doors::default(),
             versions: HashMap::new(),
             gauge: false,
             gauged: Gauged::default(),
@@ -774,18 +785,76 @@ impl<S: Station> Watcher<S> {
             return Err("Não achei o PostgreSQL neste computador.".to_owned());
         };
         if !pause {
-            return database::run(psql, *port, script);
+            let done = database::run(psql, *port, script);
+            if done.is_ok() {
+                self.doors.is_home(*port);
+            }
+            return done;
         }
         // Senha errada não pode parar o posto.
         database::knock(psql, *port, script)?;
-        self.paused(script.rows, || database::run(psql, *port, script))
+        self.paused(script.rows, |_| database::run(psql, *port, script))
+    }
+
+    /// Onde guardar o bilhete de quem abriu o banco sem senha.
+    pub fn keeping_ticket(mut self, place: PathBuf) -> Self {
+        self.doors = Doors::new(place);
+        self
+    }
+
+    /// Uma pessoa pediu como `postgres` e não sabe a senha.
+    pub fn run_sql_without_password(
+        &mut self,
+        script: &Script,
+        pause: bool,
+        command_id: &str,
+        clock: &dyn Fn() -> i64,
+    ) -> Result<String, String> {
+        let found = self.station.databases();
+        if found.is_empty() {
+            return Err("Não achei o PostgreSQL neste computador.".to_owned());
+        }
+        let mut doors = std::mem::take(&mut self.doors);
+        let done = if pause {
+            let ask = Script {
+                sql: "SELECT 1;",
+                rows: false,
+                ..*script
+            };
+            // Entra uma vez antes: se não der, o posto não para.
+            doors
+                .pick(&mut self.station, &found, script, command_id, clock)
+                .and_then(|home| {
+                    doors.enter(&mut self.station, &home, &ask, command_id, clock)?;
+                    self.paused(script.rows, |station| {
+                        doors.enter(station, &home, script, command_id, clock)
+                    })
+                })
+        } else {
+            doors.run(&mut self.station, &found, script, command_id, clock)
+        };
+        self.doors = doors;
+        done
+    }
+
+    /// Fecha o que tiver ficado aberto. Chame sempre, mesmo sem rede.
+    pub fn watch_doors(&mut self, now: Instant, clock: &dyn Fn() -> i64) {
+        self.doors.watch(&mut self.station, now, clock);
+    }
+
+    pub fn doors(&self) -> &[Opening] {
+        self.doors.told()
+    }
+
+    pub fn doors_heard(&mut self, count: usize) {
+        self.doors.heard(count);
     }
 
     /// Para os serviços que estiverem ligados, faz, e liga de volta os mesmos, dê certo ou não.
     fn paused(
         &mut self,
         rows: bool,
-        work: impl FnOnce() -> Result<String, String>,
+        work: impl FnOnce(&mut S) -> Result<String, String>,
     ) -> Result<String, String> {
         if self.station.updating() {
             return Err("O webPosto está sendo atualizado. Tente quando terminar.".to_owned());
@@ -805,7 +874,10 @@ impl<S: Station> Watcher<S> {
                 break;
             }
         }
-        let done = refused.map_or_else(work, Err);
+        let done = match refused {
+            Some(error) => Err(error),
+            None => work(&mut self.station),
+        };
         let mut silent = vec![];
         for part in stopped {
             if let Some(watched) = self.watched.get_mut(part.key) {
@@ -2938,18 +3010,18 @@ mod tests {
             ("pdv", State::Running),
             ("database", State::Running),
         ]);
-        let done = w.paused(false, || Ok("Criada".to_owned()));
+        let done = w.paused(false, |_| Ok("Criada".to_owned()));
         assert_eq!(done.unwrap(), "Criada");
         let all = ["kill pumps", "kill fiscal", "start pumps", "start fiscal"];
         assert_eq!(w.station.calls, all);
         // Deu errado no banco: liga do mesmo jeito, e o erro é o do banco.
         w.station.calls.clear();
-        let done = w.paused(false, || Err("Falhou.".to_owned()));
+        let done = w.paused(false, |_| Err("Falhou.".to_owned()));
         assert_eq!(done.unwrap_err(), "Falhou.");
         assert_eq!(w.station.calls, all);
         w.station.updating = true;
         w.station.calls.clear();
-        assert!(w.paused(false, || panic!("rodou")).is_err());
+        assert!(w.paused(false, |_| panic!("rodou")).is_err());
         assert!(w.station.calls.is_empty());
     }
 

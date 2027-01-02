@@ -384,6 +384,28 @@ impl Station for WebPosto {
             .ok_or_else(|| refused.to_owned())
     }
 
+    /// O `rename` do Windows daria ao arquivo as permissões da pasta, e o PostgreSQL poderia não o ler.
+    fn replace_file(&mut self, new: &Path, file: &Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide =
+            |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() };
+        let (new, file) = (wide(new), wide(file));
+        let done = unsafe {
+            winapi::um::winbase::ReplaceFileW(
+                file.as_ptr(),
+                new.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if done == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn listener(&mut self, port: u16) -> Option<Listener> {
         let pid = listening_pid(&output("netstat.exe", &["-ano", "-p", "TCP"], LIMIT)?, port)?;
         let service = ao_lado::station::part("pay")

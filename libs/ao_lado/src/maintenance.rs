@@ -12,6 +12,7 @@ use crate::{
     copies,
     database::Script,
     device::{self, Enrollment, Registration},
+    door::Opening,
     evidence::{self, Witness},
     files, hub_cards,
     network::{self, Inspector},
@@ -310,6 +311,9 @@ struct Sync<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     past: Option<Vec<boot::Past>>,
     results: &'a [Outcome],
+    /// O banco que se abriu sem senha, e se já fechou.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    doors: Vec<Opening>,
     /// Lê a resposta: a próxima ordem pode vir nela. API antiga não conhece, e não manda.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     takes: bool,
@@ -357,6 +361,12 @@ struct Command {
     database: String,
     #[serde(default)]
     rows: bool,
+    /// Uma pessoa pediu, e sem senha o banco pode ser aberto só para isto.
+    #[serde(default)]
+    opens: bool,
+    /// Ninguém pediu: nunca abre, diga o que disser a linha de cima.
+    #[serde(default)]
+    auto: bool,
     #[serde(default)]
     step: String,
     #[serde(default)]
@@ -405,6 +415,13 @@ struct Command {
     day: String,
     #[serde(default)]
     pump: String,
+}
+
+impl Command {
+    /// Uma pessoa pediu como `postgres` e não sabe a senha. Ordem sem pessoa nunca abre nada.
+    fn may_open(&self) -> bool {
+        self.opens && !self.auto && self.user == "postgres" && self.password.is_empty()
+    }
 }
 
 /// O registro da automação, ou a procura de cópias, na linha dela: leva até um minuto, e o vigia não
@@ -519,7 +536,8 @@ impl<M: Machine> Maintenance<M> {
 
     /// Posto com webPosto: o vigia dá uma volta junto com cada conversa com a API.
     pub fn watching(mut self, station: Box<dyn Station>) -> Self {
-        self.watcher = Some(Watcher::new(station));
+        let place = self.path.with_file_name("banco-aberto.json");
+        self.watcher = Some(Watcher::new(station).keeping_ticket(place));
         self
     }
 
@@ -594,6 +612,10 @@ impl<M: Machine> Maintenance<M> {
     /// Chame a cada segundo, e na hora em que a campainha tocar, numa linha só para isto: medir e esperar
     /// a rede demoram.
     pub fn tick(&mut self, transport: &impl Transport, now: Instant) {
+        // Antes de tudo: não depende de rede, nem de este computador ainda estar registrado.
+        if let Some(watcher) = &mut self.watcher {
+            watcher.watch_doors(now, &|| self.machine.time());
+        }
         let called = self.bell.hear();
         let useful = self.turn(transport, now, called);
         if called {
@@ -695,9 +717,11 @@ impl<M: Machine> Maintenance<M> {
                 .as_ref()
                 .and_then(|b| b.past(self.machine.time())),
             results: &self.results,
+            doors: self.watcher.as_ref().map_or(vec![], |w| w.doors().to_vec()),
             takes: false,
         };
         let posto = body.station.is_some();
+        let doors = body.doors.len();
         let (local, asked) = (self.machine.time(), Instant::now());
         let Some(answer) = self.ask(transport, registration, &body) else {
             if let Some(watcher) = &mut self.watcher {
@@ -735,6 +759,7 @@ impl<M: Machine> Maintenance<M> {
         }
         if let Some((watcher, orders)) = self.watcher.as_mut().zip(answer.station) {
             watcher.delivered(orders);
+            watcher.doors_heard(doors);
         }
         if due {
             self.details_at = Some(now);
@@ -878,18 +903,27 @@ impl<M: Machine> Maintenance<M> {
                 None
             }),
             "run-sql" => match &mut self.watcher {
-                Some(watcher) => watcher
-                    .run_sql(
-                        &Script {
-                            sql: &command.sql,
-                            user: &command.user,
-                            password: &command.password,
-                            database: &command.database,
-                            rows: command.rows,
-                        },
-                        command.pause,
-                    )
-                    .map(Some),
+                Some(watcher) => {
+                    let script = Script {
+                        sql: &command.sql,
+                        user: &command.user,
+                        password: &command.password,
+                        database: &command.database,
+                        rows: command.rows,
+                    };
+                    if command.may_open() {
+                        let clock = || self.machine.time();
+                        watcher.run_sql_without_password(
+                            &script,
+                            command.pause,
+                            &command.id,
+                            &clock,
+                        )
+                    } else {
+                        watcher.run_sql(&script, command.pause)
+                    }
+                    .map(Some)
+                }
                 None => Err("Este computador não tem webPosto.".to_owned()),
             },
             "list-files" | "read-file" | "write-file" => self.file(&command).map(Some),
@@ -1373,6 +1407,23 @@ mod tests {
     }
 
     const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+
+    #[test]
+    fn so_abre_o_banco_para_uma_pessoa_sem_a_senha_do_postgres() {
+        let order = |user: &str, password: &str, more: &str| -> bool {
+            let text = format!(
+                r#"{{"id":"1","kind":"run-sql","sql":"SELECT 1","user":"{user}","password":"{password}"{more}}}"#
+            );
+            serde_json::from_str::<Command>(&text).unwrap().may_open()
+        };
+        const OPENS: &str = r#","opens":true"#;
+        assert!(order("postgres", "", OPENS));
+        // Servidor antigo não manda a marca.
+        assert!(!order("postgres", "", ""));
+        assert!(!order("postgres", "", r#","opens":true,"auto":true"#));
+        assert!(!order("postgres", "x", OPENS));
+        assert!(!order("suporte", "", OPENS));
+    }
 
     #[test]
     fn junta_os_processos_do_mesmo_programa() {

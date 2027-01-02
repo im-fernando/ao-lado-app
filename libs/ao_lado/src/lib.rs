@@ -12,6 +12,7 @@ pub mod command;
 pub mod copies;
 pub mod database;
 pub mod device;
+pub mod door;
 pub mod emitter;
 pub mod evidence;
 pub mod files;
