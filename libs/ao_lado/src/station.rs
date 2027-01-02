@@ -467,14 +467,18 @@ impl<S: Station> Watcher<S> {
                 continue;
             }
             let service = self.station.service(part);
-            if service.state == State::Missing {
+            // Há posto em que o programa veio na pasta e ninguém o instalou no Windows.
+            let loose = (part.key == AUTOSALE)
+                .then(|| loose_program(&root, part))
+                .flatten();
+            if service.state == State::Missing && loose.is_none() {
                 self.watched.remove(part.key);
                 continue;
             }
             let file = match part.key {
                 "database" => None,
                 "pdv" => pdv.clone(),
-                _ => self.station.program(part),
+                _ => self.station.program(part).or(loose),
             };
             let wrote = match &file {
                 Some(file) if part.key == AUTOSALE => self.last_written(&root, file),
@@ -1624,6 +1628,40 @@ fn pdv_program(root: &Path) -> Option<PathBuf> {
         .find(|file| file.is_file())
 }
 
+/// O arquivo de um programa na pasta `Services`, esteja ele instalado no Windows ou não.
+fn loose_program(root: &Path, part: &Part) -> Option<PathBuf> {
+    let wanted = |path: &PathBuf| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| part.programs.iter().any(|p| name.eq_ignore_ascii_case(p)))
+    };
+    let inside = |folder: &Path| {
+        std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>()
+    };
+    let first = inside(&root.join("Services"));
+    first
+        .iter()
+        // A pasta com o nome dele é o costume da Quality. As outras não se abrem: têm arquivo demais.
+        .filter(|folder| {
+            folder
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    part.programs
+                        .iter()
+                        .any(|p| p.trim_end_matches(".exe").eq_ignore_ascii_case(name))
+                })
+        })
+        .flat_map(|folder| inside(folder))
+        .chain(first.iter().cloned())
+        .find(|path| wanted(path) && path.is_file())
+}
+
 fn configs_in(folder: &Path) -> Vec<String> {
     let mut found: Vec<_> = std::fs::read_dir(folder)
         .into_iter()
@@ -2648,6 +2686,37 @@ mod tests {
         assert!(seen(&after(&mut w, start, 5_010)).is_none());
         let plain: Orders = serde_json::from_str(r#"{"guard":true,"gauge":true}"#).unwrap();
         assert!(!plain.autosale);
+    }
+
+    #[test]
+    fn a_baixa_que_ninguem_instalou_no_windows_tambem_aparece() {
+        let mut w = watcher("baixa-solta");
+        let start = Instant::now();
+        let seen = |r: &Report| r.parts.iter().find(|p| p.key == AUTOSALE).cloned();
+        let folder = w.station.root.join("Services/webPostoBaixaAutomatica");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(seen(&after(&mut w, start, 0)).is_none(), "só a pasta");
+        // O Windows não diferencia maiúsculas.
+        std::fs::write(folder.join("WebPostoBaixaAutomatica.exe"), "26.06.7.5").unwrap();
+        let log = w
+            .station
+            .root
+            .join("LOG/WebPostoBaixaAutomatica/2026/02/06");
+        std::fs::create_dir_all(&log).unwrap();
+        std::fs::write(log.join("x.txt"), "2026-02-06 09:23:32.413 fim\r\n").unwrap();
+        for seconds in [10, 5_000] {
+            let report = after(&mut w, start, seconds);
+            let part = seen(&report).unwrap();
+            assert_eq!(part.state, State::Missing);
+            assert_eq!(part.version.as_deref(), Some("26.06.7.5"));
+            assert_eq!(part.last_line_at.as_deref(), Some("2026-02-06 09:23:32"));
+            assert!(!part.silent && !part.gave_up && !part.handling);
+            assert!(report.actions.is_empty());
+        }
+        assert!(w.restart(AUTOSALE).is_err());
+        assert!(w.station.calls.is_empty());
+        w.unheard();
+        assert!(seen(&after(&mut w, start, 5_010)).is_none());
     }
 
     #[test]
