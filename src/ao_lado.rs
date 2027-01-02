@@ -120,10 +120,11 @@ impl Transport for Http {
 
 #[cfg(not(target_os = "ios"))]
 /// O trabalho de fundo, no mesmo processo que recebe as conexões.
-pub fn start() {
+pub fn start(server: crate::server::ServerPtr) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        std::thread::spawn(|| {
+        let runtime = hbb_common::tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
             let http = loop {
                 match Http::new() {
                     Ok(http) => break http,
@@ -134,7 +135,10 @@ pub fn start() {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             maintain();
             loop {
-                HOST.tick(&http);
+                let identity = crate::encode64(Config::get_key_pair().1);
+                for meeting in HOST.tick(&http, &identity) {
+                    runtime.spawn(crate::ao_lado_backup::attend(server.clone(), meeting));
+                }
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
