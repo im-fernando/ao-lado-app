@@ -52,20 +52,23 @@ jobs:
           git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow RustDeskTempTopMostWindow
 
       - name: Build the project
-        shell: bash
-        # No PowerShell o passo seguia depois de um erro, e a tela escondida saiu com a imagem do RustDesk.
+        # Sem a segunda linha o passo segue depois de um erro. A tela escondida já saiu com a
+        # imagem do RustDesk por isso.
         run: |
-          set -euo pipefail
-          cd RustDeskTempTopMostWindow && git checkout ecd8d6a139eee76845ea66423fb739af450fda90
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cd RustDeskTempTopMostWindow
+          git checkout ecd8d6a139eee76845ea66423fb739af450fda90
           python ../ao-lado/res/ao-lado/imagem-para-cpp.py ../ao-lado/res/ao-lado/tela-escondida.png WindowInjection/img.cpp
           msbuild ${{ env.project_path }} -p:Configuration=${{ inputs.configuration }} -p:Platform=${{ inputs.platform }} -p:TargetVersion=${{ inputs.target_version }}
-          python - <<'FIM'
-          import glob, sys
-          ours = open("../ao-lado/res/ao-lado/tela-escondida.png", "rb").read()
-          built = glob.glob("WindowInjection/**/WindowInjection.dll", recursive=True)
-          if not built or any(ours not in open(path, "rb").read() for path in built):
+
+      - name: Conferir a imagem
+        shell: python
+        run: |
+          import sys
+          ours = open("ao-lado/res/ao-lado/tela-escondida.png", "rb").read()
+          if ours not in open("${{ env.build_output_dir }}/WindowInjection.dll", "rb").read():
               sys.exit("::error::a tela escondida saiu sem a nossa imagem")
-          FIM
 
       - name: Archive build artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
