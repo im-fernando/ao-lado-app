@@ -591,18 +591,9 @@ impl<S: Station> Watcher<S> {
     /// `pause` para o webPosto enquanto o script roda, para ninguém gravar no meio.
     pub fn run_sql(&mut self, script: &Script, pause: bool) -> Result<String, String> {
         let found = self.station.databases();
-        if found.is_empty() {
+        let Some(Postgres { psql, port, .. }) = database::home(&found, script) else {
             return Err("Não achei o PostgreSQL neste computador.".to_owned());
-        }
-        let home = if found.len() == 1 {
-            None
-        } else {
-            found
-                .iter()
-                .find(|d| database::is_home(&d.psql, d.port, script))
         };
-        // Nenhum respondeu que é o do webPosto: o erro do primeiro ainda diz alguma coisa.
-        let Postgres { psql, port, .. } = home.unwrap_or(&found[0]);
         if !pause {
             return database::run(psql, *port, script);
         }

@@ -65,19 +65,32 @@ fn is_name(database: &str) -> bool {
     database.chars().count() <= 63 && !database.starts_with('-') && database.chars().all(ok)
 }
 
-/// Com dois PostgreSQL no computador: é neste que está o banco do webPosto? Só pergunta, não muda.
-pub fn is_home(psql: &Path, port: u16, script: &Script) -> bool {
-    match knock(
-        psql,
-        port,
-        &Script {
-            database: "",
-            ..*script
-        },
-    ) {
-        Ok(()) => true,
-        Err(error) => may_be_home(&error),
+/// Com mais de um PostgreSQL no computador: em qual está o banco do webPosto? Só pergunta, não muda.
+pub fn home<'a>(found: &'a [Postgres], script: &Script) -> Option<&'a Postgres> {
+    if found.len() < 2 {
+        return found.first();
     }
+    let script = Script {
+        database: "",
+        ..*script
+    };
+    let answers: Vec<_> = found
+        .iter()
+        .map(|d| knock(&d.psql, d.port, &script))
+        .collect();
+    choose(&answers).map(|i| &found[i])
+}
+
+/// Quem deixou entrar ganha de quem recusou a senha: cada um tem a sua. Ninguém deixando, o erro que
+/// a pessoa lê é o de quem pode ser o do webPosto, e por último o de quem com certeza não é.
+fn choose(answers: &[Result<(), String>]) -> Option<usize> {
+    let rank = |answer: &Result<(), String>| match answer {
+        Ok(()) => 0,
+        Err(error) if may_be_home(error) => 1,
+        Err(error) if !is_other(error) => 2,
+        Err(_) => 3,
+    };
+    (0..answers.len()).min_by_key(|&i| rank(&answers[i]))
 }
 
 /// O banco deixa entrar? `Err` é a frase que a pessoa vai ler.
@@ -93,6 +106,14 @@ pub fn knock(psql: &Path, port: u16, script: &Script) -> Result<(), String> {
 /// Senha errada pode ser dele, e a pessoa precisa saber. Sem o usuário ou sem o banco, é outro.
 fn may_be_home(error: &str) -> bool {
     error.starts_with("Senha errada") || error.starts_with("O banco pediu a senha")
+}
+
+/// Respondeu, e não tem o banco ou o usuário do webPosto.
+fn is_other(error: &str) -> bool {
+    let low = error.to_lowercase();
+    ["does not exist", "não existe", "nao existe"]
+        .iter()
+        .any(|w| low.contains(w))
 }
 
 /// `Ok` leva o que o banco respondeu; `Err`, a frase que a pessoa vai ler. Falhou, nada muda.
@@ -378,6 +399,21 @@ mod tests {
         assert!(!may_be_home(&none) && none.contains("precisa do postgres"));
         let wrong = "psql: FATAL:  password authentication failed for user \"suporte\"";
         assert!(may_be_home(&explain(wrong, "suporte")));
+    }
+
+    #[test]
+    fn quem_deixa_entrar_ganha_e_o_erro_e_do_que_pode_ser() {
+        let err = |text: &str| Err(explain(text, "suporte"));
+        let other = || err("psql: error: FATAL:  role \"suporte\" does not exist");
+        let wrong = || err("psql: FATAL:  password authentication failed for user \"suporte\"");
+        let silent = || err("psql: error: could not connect to server: Connection refused");
+        // O do outro programa também recusa a senha, e vinha primeiro.
+        assert_eq!(choose(&[wrong(), Ok(())]), Some(1));
+        assert_eq!(choose(&[other(), wrong()]), Some(1));
+        // O computador acabou de ligar: a culpa não é do usuário que falta no outro.
+        assert_eq!(choose(&[other(), silent()]), Some(1));
+        assert_eq!(choose(&[other(), other()]), Some(0));
+        assert_eq!(choose(&[]), None);
     }
 
     /// Com `AO_LADO_PSQL` e `AO_LADO_PSQL_PORT`, contra um banco de verdade.
