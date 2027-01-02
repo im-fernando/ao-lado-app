@@ -23,6 +23,20 @@ export function note(text: string): HTMLElement {
   return element;
 }
 
+const REPOSITORY = 'https://github.com/im-fernando/ao-lado-app';
+
+/** A licença (AGPL) pede que quem usa pela rede ache o código da versão que está no ar. */
+export function about(commit: string | undefined): HTMLElement {
+  const line = make('p', 'about');
+  const link = document.createElement('a');
+  link.href = commit ? `${REPOSITORY}/tree/${commit}` : REPOSITORY;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.textContent = 'Ver o código';
+  line.append('Programa livre (AGPL-3.0), feito a partir do RustDesk. ', link);
+  return line;
+}
+
 export function actionRow(
   label: string,
   name: IconName,
@@ -36,6 +50,26 @@ export function actionRow(
   button.append(icon(name), words(label, detail));
   if (onTap) button.onclick = onTap;
   return button;
+}
+
+export type Shortcut = [
+  label: string,
+  what: string,
+  onTap: ((event: MouseEvent) => void) | undefined,
+];
+
+/** Teclas prontas, duas por linha. O nome de cada uma já diz o que ela faz lá. */
+export function keyGrid(keys: Shortcut[]): HTMLElement {
+  const grid = make('div', 'keys');
+  for (const [label, what, onTap] of keys) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.disabled = onTap === undefined;
+    button.append(words(label, what));
+    if (onTap) button.onclick = onTap;
+    grid.append(button);
+  }
+  return grid;
 }
 
 export function switchRow(
@@ -84,7 +118,8 @@ type Box = { x: number; y: number; width: number; height: number };
 /** Os monitores de lá, na posição em que estão na mesa. */
 export function monitorMap(
   monitors: Box[],
-  current: number,
+  /** Sem nenhum: todos juntos. */
+  current: number | undefined,
   onTap: (index: number) => void,
 ): HTMLElement {
   const map = make('div', 'monitors');
@@ -99,7 +134,7 @@ export function monitorMap(
     button.type = 'button';
     button.textContent = String(i + 1);
     button.ariaLabel = `Monitor ${i + 1}`;
-    button.ariaPressed = String(i === current);
+    button.ariaPressed = String(current === undefined || i === current);
     Object.assign(button.style, {
       left: `${((m.x - left) / width) * 100}%`,
       top: `${((m.y - top) / height) * 100}%`,
@@ -114,7 +149,13 @@ export function monitorMap(
 
 export type ChatLine = { mine: boolean; text: string };
 
-export function chat(lines: ChatLine[], there: string, onSend: (text: string) => void) {
+export function chat(
+  lines: ChatLine[],
+  there: string,
+  onSend: (text: string) => void,
+  /** A chamada de voz, em cima das mensagens. */
+  ...call: HTMLElement[]
+) {
   const list = make('ol', 'chat');
   for (const { mine, text } of lines) {
     const line = make('li', mine ? 'mine' : 'theirs');
@@ -142,7 +183,7 @@ export function chat(lines: ChatLine[], there: string, onSend: (text: string) =>
   queueMicrotask(() => {
     list.scrollTop = list.scrollHeight;
   });
-  return panel('Conversa', list, form);
+  return panel('Conversa', ...call, list, form);
 }
 
 /** "Conexão boa" em vez de milissegundos. */

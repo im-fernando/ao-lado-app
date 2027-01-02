@@ -21,6 +21,12 @@ Remotos: `origin` é o nosso; `upstream` é o RustDesk.
 
 # RustDesk Guide
 
+
+## Este repositório é público
+
+A AGPL pede o código de cada versão, e qualquer pessoa lê isto. Nem no código, nem em teste, nem em mensagem de commit entram
+nome de posto ou de pessoa, endereço de servidor, senha ou print de cliente. "Visto num posto" basta.
+
 ## Project Layout
 
 ### Directory Structure

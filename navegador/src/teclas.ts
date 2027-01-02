@@ -49,3 +49,21 @@ for (const [code, windows, linux] of [
 export function position(code: string, platform: string): number | undefined {
   return POSITIONS.get(code)?.[platform === 'Windows' ? 0 : 1];
 }
+
+/** Os que o navegador ou o sistema daqui costumam segurar. */
+export const SHORTCUTS: [label: string, codes: string[], what: string][] = [
+  ['Windows', ['MetaLeft'], 'Menu Iniciar'],
+  ['Alt + Tab', ['AltLeft', 'Tab'], 'Janela anterior'],
+  ['Windows + R', ['MetaLeft', 'KeyR'], 'Executar'],
+  ['Windows + E', ['MetaLeft', 'KeyE'], 'Pastas'],
+  ['Windows + D', ['MetaLeft', 'KeyD'], 'Área de trabalho'],
+  ['Alt + F4', ['AltLeft', 'F4'], 'Fechar a janela'],
+  ['Ctrl + Shift + Esc', ['ControlLeft', 'ShiftLeft', 'Escape'], 'Gerenciador de Tarefas'],
+];
+
+/** O que vai como letra. O resto, e o teclado numérico, vai como tecla. */
+export function isText(code: string, key: string, accent: boolean): boolean {
+  // Botão e caixinha do Windows só atendem o espaço de verdade.
+  if (code === 'Space' && !accent) return false;
+  return /^.$/u.test(key) && !/^Numpad(?!Comma)/.test(code);
+}

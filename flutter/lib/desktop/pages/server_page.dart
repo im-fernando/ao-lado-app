@@ -28,6 +28,12 @@ import '../../models/server_model.dart';
 /// are different widgets.
 bool _cmClosedByOperator = false;
 
+/// O fechar da faixa da marca (`ao_lado/brand.dart`), que substitui o da barra de título.
+void closeByOperator() {
+  _cmClosedByOperator = true;
+  windowManager.close();
+}
+
 class DesktopServerPage extends StatefulWidget {
   const DesktopServerPage({Key? key}) : super(key: key);
 
@@ -222,7 +228,8 @@ class ConnectionManagerState extends State<ConnectionManager>
                   ],
                 );
               },
-              pageViewBuilder: (pageView) => LayoutBuilder(
+              pageViewBuilder: (pageView) => GuestWindow(
+                  child: LayoutBuilder(
                 builder: (context, constrains) {
                   var borderWidth = 0.0;
                   if (constrains.maxWidth >
@@ -271,7 +278,7 @@ class ConnectionManagerState extends State<ConnectionManager>
                     child: row,
                   );
                 },
-              ),
+              )),
             ),
           );
   }

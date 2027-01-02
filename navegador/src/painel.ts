@@ -5,6 +5,7 @@ import { type FileEntry, FileType } from './gerado/message_pb';
 import { type IconName, icon } from './icones';
 import { type Folder, Folders, isFolder } from './pastas';
 import type { Entry } from './sessao';
+import { SecondTry } from './reserva';
 import { type Batch, dropped, together } from './soltar';
 import type { Answer, Transfer } from './transferencia';
 
@@ -26,6 +27,7 @@ export type Rights = { send: boolean; take: boolean };
 /** Os arquivos de lá, ao lado da tela. Daqui se arrasta para dentro, porque o navegador não lista o disco. */
 export class FilePanel {
   private folders?: Folders;
+  private readonly way: SecondTry<string>;
   private rights: Rights = { send: false, take: false };
   private readonly list = make('ul', 'files');
   private readonly title = make('h2');
@@ -42,13 +44,14 @@ export class FilePanel {
   constructor(
     private readonly root: HTMLElement,
     /** Outro passe, para esta conexão. */
-    private readonly ask: () => void,
+    ask: (backup: boolean) => void,
     private readonly onClose?: () => void,
     /** Mudou o que se diz com o painel fechado. */
     private readonly onProgress?: () => void,
     /** Terminou com o painel fechado. */
     private readonly onNews?: (text: string) => void,
   ) {
+    this.way = new SecondTry(ask);
     this.up = action('Voltar uma pasta', 'up', () => {
       const folder = this.folders?.folder;
       const parent = folder && this.folders?.paths.parent(folder.path);
@@ -99,11 +102,14 @@ export class FilePanel {
     this.root.hidden = false;
     if (this.folders) return;
     this.say('Abrindo a pasta…');
-    this.ask();
+    this.way.start();
   }
 
   /** Chegou o passe. */
   enter(server: Server, entry: Entry) {
+    const failure = this.way.granted(entry.backup !== undefined);
+    if (failure) return this.offer(failure);
+    if (entry.backup) this.say('Abrindo pelo caminho de reserva…');
     this.folders?.close();
     const opened = new Folders({
       onReady: () => this.say(),
@@ -116,15 +122,14 @@ export class FilePanel {
           this.paintTransfers();
         });
       },
-      onEnd: (reason) => {
+      onEnd: (reason, unreached) => {
         if (this.folders !== opened) return;
+        const shown = unreached ? this.way.missed(reason) : reason;
+        if (!shown) return;
         this.keep();
         this.folders = undefined;
         this.list.replaceChildren();
-        this.say(reason, () => {
-          this.say('Abrindo a pasta…');
-          this.ask();
-        });
+        this.offer(shown);
       },
     });
     this.keep();
@@ -139,9 +144,14 @@ export class FilePanel {
   }
 
   refused(message: string) {
+    this.offer(this.way.refused() ?? message);
+  }
+
+  /** Diz o que houve, e deixa tentar de novo. */
+  private offer(message: string) {
     this.say(message, () => {
       this.say('Abrindo a pasta…');
-      this.ask();
+      this.way.start();
     });
   }
 

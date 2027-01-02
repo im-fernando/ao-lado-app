@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'brand.dart';
 import 'colors.dart';
 import 'session_panels.dart';
 import 'widgets.dart';
@@ -48,6 +49,8 @@ class GuestCard extends StatefulWidget {
     required this.permissions,
     this.actions = const [],
     this.waitsPassword = false,
+    this.brand,
+    this.hasBand = true,
     required this.onAccept,
     required this.onRefuse,
     required this.onRemove,
@@ -61,6 +64,12 @@ class GuestCard extends StatefulWidget {
 
   /// Este computador só deixa entrar com senha: não há o que aceitar aqui.
   final bool waitsPassword;
+
+  /// Sem marca cadastrada, a janela é a do Ao Lado.
+  final CompanyBrand? brand;
+
+  /// Falso quando a janela já tem a faixa da marca como barra de título.
+  final bool hasBand;
   final VoidCallback onAccept, onRefuse, onRemove, onClose;
 
   @override
@@ -105,14 +114,26 @@ class _GuestCardState extends State<GuestCard> {
 
   String get _name => widget.name.trim().isEmpty ? 'Alguém' : widget.name;
 
+  /// De onde vem quem entrou, do jeito que a pessoa de lá entende.
+  String get _origin {
+    // É assim que o acesso pelo site se apresenta: ali não há código de computador.
+    final byBrowser = widget.code == 'navegador';
+    final how = byBrowser ? 'pelo navegador' : 'código ${widget.code}';
+    final company = widget.brand?.name;
+    if (company != null) return 'Da $company, $how';
+    return how[0].toUpperCase() + how.substring(1);
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = AoLadoColors.of(context);
+    final brand = widget.brand;
     return ColoredBox(
       color: c.surface,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (brand != null && widget.hasBand) BrandBand(brand),
           Expanded(
             child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
@@ -171,7 +192,7 @@ class _GuestCardState extends State<GuestCard> {
 
   List<Widget> _asking(AoLadoColors c) => [
         _title(c, '$_name ${widget.kind.asks}'),
-        _sub(c, 'Código ${widget.code}'),
+        _sub(c, _origin),
         const SizedBox(height: 16),
         Container(
           padding: const EdgeInsets.all(14),
@@ -224,7 +245,7 @@ class _GuestCardState extends State<GuestCard> {
       ),
       const SizedBox(height: 10),
       _title(c, '$_name ${widget.kind.uses}'),
-      _sub(c, 'Código ${widget.code}'),
+      _sub(c, _origin),
       if (widget.actions.isNotEmpty) ...[
         const SizedBox(height: 12),
         Wrap(spacing: 8, runSpacing: 8, children: [
@@ -251,12 +272,15 @@ class _GuestCardState extends State<GuestCard> {
     return [
       Align(
         alignment: Alignment.centerLeft,
-        child: Container(
-          width: 48,
-          height: 48,
-          decoration: BoxDecoration(color: c.hereSoft, shape: BoxShape.circle),
-          child: Icon(Icons.verified_user_outlined, color: c.here),
-        ),
+        child: widget.brand != null
+            ? CompanyLogo(widget.brand!, size: 64)
+            : Container(
+                width: 48,
+                height: 48,
+                decoration:
+                    BoxDecoration(color: c.hereSoft, shape: BoxShape.circle),
+                child: Icon(Icons.verified_user_outlined, color: c.here),
+              ),
       ),
       const SizedBox(height: 14),
       _title(c, '$_name saiu'),

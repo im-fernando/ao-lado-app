@@ -37,6 +37,8 @@ jobs:
       AO_LADO_KEY: ${{ vars.AO_LADO_KEY }}
       # Só cresce. É por ele que o computador sabe que há versão mais nova (libs/ao_lado/src/update.rs).
       AO_LADO_BUILD: ${{ github.run_number }}
+      # A tela Sobre leva ao código desta versão (libs/ao_lado/src/source.rs).
+      AO_LADO_COMMIT: ${{ github.sha }}
     runs-on: windows-2022
     timeout-minutes: 150
     steps:

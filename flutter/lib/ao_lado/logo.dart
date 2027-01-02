@@ -4,8 +4,11 @@ import 'colors.dart';
 
 /// Dois lados, um ao lado do outro: o verde é este, o amarelo é o outro.
 class AoLadoLogo extends StatelessWidget {
-  const AoLadoLogo({super.key, this.size = 28});
+  const AoLadoLogo({super.key, this.size = 28, this.mark = false});
   final double size;
+
+  /// Só o símbolo, onde o nome não cabe.
+  final bool mark;
 
   @override
   Widget build(BuildContext context) {
@@ -30,10 +33,12 @@ class AoLadoLogo extends StatelessWidget {
           side(20, 4, AoLadoColors.there),
         ]),
       ),
-      const SizedBox(width: 8),
-      Text('Ao Lado',
-          style: TextStyle(
-              color: c.ink, fontSize: 18, fontWeight: FontWeight.w600)),
+      if (!mark) ...[
+        const SizedBox(width: 8),
+        Text('Ao Lado',
+            style: TextStyle(
+                color: c.ink, fontSize: 18, fontWeight: FontWeight.w600)),
+      ],
     ]);
   }
 }

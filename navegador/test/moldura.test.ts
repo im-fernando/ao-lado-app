@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { type Action, Bar } from '../src/barra';
-import { chat, connectionQuality, elapsed } from '../src/paineis';
+import { about, chat, connectionQuality, elapsed } from '../src/paineis';
 import { fitted } from '../src/quadro';
 
 describe('moldura', () => {
@@ -13,6 +13,12 @@ describe('moldura', () => {
     // Tela de lá menor que a daqui: cresce até caber.
     expect(fitted({ width: 800, height: 600 }, { width: 1600, height: 1200 }).width).toBe(1600);
     expect(fitted(image, { width: 100, height: 100 }, 1)).toEqual(image);
+  });
+
+  it('leva ao código da versão que está no ar', () => {
+    const link = (commit?: string) => about(commit).querySelector('a')?.href;
+    expect(link('abc123')).toBe('https://github.com/im-fernando/ao-lado-app/tree/abc123');
+    expect(link()).toBe('https://github.com/im-fernando/ao-lado-app');
   });
 
   it('fala da conexão como gente', () => {

@@ -3,6 +3,7 @@
 use ao_lado::{
     access::{Grant, Switches},
     account::{Account, Saved, Way},
+    bell::{Bell, Doorman, WAIT_LIMIT},
     device,
     maintenance::Maintenance,
     protocol::{self, EnrollError, Reply, Request, Transport},
@@ -31,10 +32,21 @@ lazy_static::lazy_static! {
 pub const DISPLAY_NAME: &str = "Ao Lado";
 /// O nome do programa, do serviço e das pastas. O instalador do RustDesk não aceita espaço.
 const APP_NAME: &str = "AoLado";
+/// De quanto em quanto tempo este computador se anuncia ao servidor de conexão, em ms. É o anúncio que mantém
+/// aberta, no roteador, a volta por onde chega o chamado de quem quer entrar. Há roteador que a fecha antes dos
+/// 15 s do motor, e até o anúncio seguinte o chamado se perde.
+pub const REGISTER_EVERY: i64 = 5_000;
+
 /// Vêm da geração do programa (`.github/workflows/windows.yml`). Vazios, valem os do RustDesk.
 const DEFAULT_API: Option<&str> = option_env!("AO_LADO_API");
 const DEFAULT_RENDEZVOUS: Option<&str> = option_env!("AO_LADO_RENDEZVOUS");
 const DEFAULT_KEY: Option<&str> = option_env!("AO_LADO_KEY");
+const COMMIT: Option<&str> = option_env!("AO_LADO_COMMIT");
+
+/// O código desta versão, para a tela Sobre.
+pub fn source_url() -> String {
+    ao_lado::source::url(COMMIT)
+}
 
 /// Chamado antes de qualquer leitura de configuração: a pasta e o serviço saem do nome.
 pub fn brand() {
@@ -134,7 +146,10 @@ pub fn start() {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             maintain();
             loop {
-                HOST.tick(&http);
+                let identity = crate::encode64(Config::get_key_pair().1);
+                for meeting in HOST.tick(&http, &identity) {
+                    crate::ao_lado_backup::attend(meeting);
+                }
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
@@ -180,19 +195,71 @@ fn maintain() {
                 .collect::<Vec<_>>()
                 .join("/"),
         };
-        let mut maintenance = Maintenance::new(device::default_path(), ThisComputer::new(about));
+        let bell = Bell::default();
+        await_orders(bell.clone());
+        let mut maintenance = Maintenance::new(device::default_path(), ThisComputer::new(about))
+            .branded(::ao_lado::brand::default_path())
+            .called_by(bell.clone());
         #[cfg(windows)]
         {
             let station = Box::new(crate::ao_lado_station::WebPosto::new());
+            let wire = crate::ao_lado_network::WindowsWire {
+                calls: Config::get_rendezvous_server,
+                screen: relay_server,
+                registered: is_registered,
+            };
             maintenance = maintenance
+                .inspecting(std::sync::Arc::new(wire))
+                .explaining(std::sync::Arc::new(crate::ao_lado_boot::WindowsLog))
+                .witnessing(std::sync::Arc::new(crate::ao_lado_boot::WindowsLog))
                 .watching(station)
+                .tuning(Box::new(crate::ao_lado_tune::WindowsTuner))
+                .keeping(std::sync::Arc::new(crate::ao_lado_copies::WindowsShelves))
+                .printing(Box::new(crate::ao_lado_printer::WindowsPrinters))
+                .restarting(std::sync::Arc::new(crate::ao_lado_weekly::WindowsRestarter))
+                .surveying(Box::new(crate::ao_lado_prepare::WindowsSurveyor))
+                .repairing(Box::new(crate::ao_lado_prepare::WindowsFixer))
                 .updating(Box::new(crate::ao_lado_update::WindowsInstaller));
         }
         loop {
             maintenance.tick(&http, std::time::Instant::now());
-            std::thread::sleep(Duration::from_secs(1));
+            bell.rest(Duration::from_secs(1));
         }
     });
+}
+
+/// Numa linha própria: passa quase o tempo todo esperando o servidor dizer que há ordem. Sem ela, a ordem
+/// chega na próxima volta da manutenção.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn await_orders(bell: Bell) {
+    std::thread::spawn(move || {
+        let http = match Http::with_timeout(WAIT_LIMIT) {
+            Ok(http) => http,
+            Err(e) => return log::error!("Ao Lado: sem cliente HTTP para a espera: {}", e),
+        };
+        let mut doorman = Doorman::new(device::default_path(), bell);
+        loop {
+            std::thread::sleep(doorman.turn(&http));
+        }
+    });
+}
+
+/// O mesmo caminho que o motor escolhe: o repasse escrito, ou a porta seguinte à do servidor.
+#[cfg(windows)]
+fn relay_server() -> String {
+    match Config::get_option("relay-server") {
+        relay if relay.is_empty() => crate::increase_port(Config::get_rendezvous_server(), 1),
+        relay => crate::check_port(relay, config::RELAY_PORT),
+    }
+}
+
+/// O servidor de conexão responde a este computador. Zero é ainda não saber.
+#[cfg(windows)]
+fn is_registered() -> Option<bool> {
+    match config::get_online_state() {
+        0 => None,
+        state => Some(state > 0),
+    }
 }
 
 /// Os endereços que levam a algum lugar: placa virtual sem saída só confunde.
@@ -371,11 +438,16 @@ pub fn ask(request: &str) -> String {
         })
         .to_string(),
     };
+    let request: Value = serde_json::from_str(request).unwrap_or_default();
+    // Antes da conta: a janela de quem recebe não tem conta nenhuma.
+    if request["do"] == "brand" {
+        let path = ::ao_lado::brand::default_path();
+        return json!({ "ok": ::ao_lado::brand::load(&path) }).to_string();
+    }
     let account = match account() {
         Ok(account) => account,
         Err(e) => return json!({ "error": e, "signedOut": false }).to_string(),
     };
-    let request: Value = serde_json::from_str(request).unwrap_or_default();
     let text = |key: &str| request[key].as_str().unwrap_or_default();
     match text("do") {
         "state" => reply(Ok(json!({ "signedIn": account.signed_in() }))),

@@ -82,7 +82,7 @@ describe('painel de arquivos', () => {
     const { transfers, events } = last();
     transfers.list = [job({ state: 'failed', error: 'A conexão caiu.' })];
     events.onTransfers();
-    events.onEnd('A conexão caiu.');
+    events.onEnd('A conexão caiu.', false);
     panel.enter({} as Server, {} as Entry);
     last().events.onTransfers();
     await painted();

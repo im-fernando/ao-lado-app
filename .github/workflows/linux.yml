@@ -29,6 +29,7 @@ jobs:
       AO_LADO_API: ${{ vars.AO_LADO_API }}
       AO_LADO_RENDEZVOUS: ${{ vars.AO_LADO_RENDEZVOUS }}
       AO_LADO_KEY: ${{ vars.AO_LADO_KEY }}
+      AO_LADO_COMMIT: ${{ github.sha }}
     steps:
     - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       with:

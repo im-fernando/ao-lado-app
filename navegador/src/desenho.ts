@@ -1,6 +1,7 @@
 import { type IconName, icon } from './icones';
 import { type Ink, type Mark, Marks, type Point, type Tool } from './marcas';
 import type { Session } from './sessao';
+import { moment } from './texto';
 
 const TOOLS: [Tool, string, IconName][] = [
   ['pen', 'Caneta', 'pen'],
@@ -372,10 +373,7 @@ export function savePicture(canvas: HTMLCanvasElement) {
     if (!blob) return;
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
-    const now = new Date();
-    const two = (n: number) => String(n).padStart(2, '0');
-    const day = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
-    link.download = `Tela ${day} ${two(now.getHours())}h${two(now.getMinutes())}.png`;
+    link.download = `Tela ${moment(new Date())}.png`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
   });

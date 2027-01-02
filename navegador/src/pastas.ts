@@ -16,7 +16,8 @@ export type FolderEvents = {
   /** Não deu para abrir, ou para criar. A pasta de antes continua. */
   onRefused: (message: string) => void;
   onTransfers: () => void;
-  onEnd: (reason: string) => void;
+  /** `unreached`: nem chegou a falar com o computador. */
+  onEnd: (reason: string, unreached: boolean) => void;
 };
 
 export const isFolder = (entry: FileEntry) =>
@@ -51,7 +52,7 @@ export class Folders {
 
   async open(server: Server, entry: Entry) {
     try {
-      const link = await connect(server, entry.engineId, ConnType.FILE_TRANSFER);
+      const link = await connect(server, entry.engineId, ConnType.FILE_TRANSFER, entry.backup);
       if (this.ended) return link.close();
       this.link = link;
       this.heardAt = performance.now();
@@ -66,7 +67,7 @@ export class Folders {
         () => this.end('A conexão caiu.'),
       );
     } catch (error) {
-      this.end((error as Error).message);
+      this.end((error as Error).message, true);
     }
   }
 
@@ -152,10 +153,10 @@ export class Folders {
     });
   }
 
-  private end(reason: string) {
+  private end(reason: string, unreached = false) {
     if (this.ended) return;
     this.close(reasonInPortuguese(reason));
-    this.events.onEnd(reasonInPortuguese(reason));
+    this.events.onEnd(reasonInPortuguese(reason), unreached);
   }
 
   close(reason = 'Você saiu antes de terminar.') {

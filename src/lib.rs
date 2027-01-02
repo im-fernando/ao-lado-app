@@ -14,12 +14,30 @@ mod server;
 #[cfg(not(any(target_os = "ios")))]
 pub use self::server::*;
 mod ao_lado;
+#[cfg(not(target_os = "ios"))]
+mod ao_lado_backup;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod ao_lado_machine;
 #[cfg(windows)]
+mod ao_lado_boot;
+#[cfg(windows)]
+mod ao_lado_copies;
+#[cfg(windows)]
+mod ao_lado_network;
+#[cfg(windows)]
+mod ao_lado_pdv;
+#[cfg(windows)]
+mod ao_lado_prepare;
+#[cfg(windows)]
+mod ao_lado_printer;
+#[cfg(windows)]
 mod ao_lado_station;
 #[cfg(windows)]
+mod ao_lado_tune;
+#[cfg(windows)]
 mod ao_lado_update;
+#[cfg(windows)]
+mod ao_lado_weekly;
 mod client;
 mod lan;
 #[cfg(not(any(target_os = "ios")))]

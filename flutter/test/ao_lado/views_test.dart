@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/ao_lado/brand.dart';
 import 'package:flutter_hbb/ao_lado/code_view.dart';
 import 'package:flutter_hbb/ao_lado/enter_steps.dart';
 import 'package:flutter_hbb/ao_lado/files_view.dart';
@@ -18,10 +19,15 @@ Widget app(Widget child, {Brightness brightness = Brightness.light}) =>
 GuestCard guest(GuestStage stage,
         {bool waitsPassword = false,
         List<String>? log,
+        CompanyBrand? brand,
+        bool hasBand = true,
+        String code = '309371631',
         String name = 'Marina Duarte'}) =>
     GuestCard(
       name: name,
-      code: '309371631',
+      code: code,
+      brand: brand,
+      hasBand: hasBand,
       kind: GuestKind.screen,
       stage: stage,
       waitsPassword: waitsPassword,
@@ -146,6 +152,54 @@ void main() {
       expect(find.text('Marina Duarte saiu'), findsOneWidget);
       expect(find.textContaining('menos de 1 minuto'), findsOneWidget);
       expect(find.text('Mexer no mouse e no teclado'), findsNothing);
+    });
+
+    testWidgets('com a marca, a janela é da empresa', (t) async {
+      size(t, 360, 600);
+      final brand = CompanyBrand.fromJson(
+          {'version': 'v', 'name': 'JS System', 'color': '#0024a8'})!;
+      await t.pumpWidget(
+          app(guest(GuestStage.inside, brand: brand, code: 'navegador')));
+      expect(find.text('JS System'), findsOneWidget);
+      expect(find.text('Da JS System, pelo navegador'), findsOneWidget);
+      // Com a faixa na janela, a ficha não repete.
+      await t.pumpWidget(app(guest(GuestStage.inside,
+          brand: brand, code: 'navegador', hasBand: false)));
+      expect(find.byType(BrandBand), findsNothing);
+      expect(find.text('Da JS System, pelo navegador'), findsOneWidget);
+      // Sem marca cadastrada, nada de "navegador" como se fosse código.
+      await t.pumpWidget(app(guest(GuestStage.inside, code: 'navegador')));
+      expect(find.text('Pelo navegador'), findsOneWidget);
+      expect(find.byType(BrandBand), findsNothing);
+    });
+
+    testWidgets('a faixa responde mesmo com a ficha trancada', (t) async {
+      size(t, 360, 600);
+      final brand =
+          CompanyBrand.fromJson({'name': 'JS System', 'color': '#0024a8'})!;
+      final done = <String>[];
+      await t.pumpWidget(app(Column(children: [
+        BrandBand(brand,
+            onMinimize: () => done.add('minimizou'),
+            onClose: () => done.add('fechou')),
+        Expanded(
+            child: AbsorbPointer(
+                child: guest(GuestStage.inside, brand: brand, hasBand: false))),
+      ])));
+      await t.tap(find.byTooltip('Minimizar'));
+      await t.tap(find.byTooltip('Fechar'));
+      expect(done, ['minimizou', 'fechou']);
+    });
+
+    test('marca estragada é o mesmo que não ter, e a cor sempre se lê', () {
+      expect(CompanyBrand.fromJson(null), isNull);
+      expect(CompanyBrand.fromJson({'name': 'X', 'color': 'azul'}), isNull);
+      final bad = CompanyBrand.fromJson(
+          {'name': 'X', 'color': '#f5b52e', 'logo': '???'})!;
+      expect(bad.logo, isNull);
+      expect(bad.onColor, const Color(0xFF13201D));
+      expect(CompanyBrand.fromJson({'name': 'X', 'color': '#0024a8'})!.onColor,
+          const Color(0xFFFFFFFF));
     });
 
     testWidgets('sem nome ainda é alguém', (t) async {

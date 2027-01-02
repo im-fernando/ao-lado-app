@@ -2412,7 +2412,9 @@ class _AboutState extends State<_About> {
       final buildDate = await bind.mainGetBuildDate();
       final fingerprint = await bind.mainGetFingerprint();
       final myId = await bind.mainGetMyId();
+      final source = await bind.mainGetCommon(key: 'ao-lado-source-url');
       return {
+        'source': source,
         'license': license,
         'version': version,
         'buildDate': buildDate,
@@ -2457,6 +2459,7 @@ class _AboutState extends State<_About> {
                     'O Ao Lado é uma versão modificada do RustDesk 1.5.5, programa livre sob a licença AGPL-3.0.',
                     style: TextStyle(color: c.ink)),
                 Wrap(spacing: 16, children: [
+                  link('Ver o código desta versão', data['source'].toString()),
                   link('Ler a licença',
                       'https://www.gnu.org/licenses/agpl-3.0.html'),
                   link(

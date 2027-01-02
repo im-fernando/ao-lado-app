@@ -324,6 +324,7 @@ impl RendezvousMediator {
         // Sem atualização automática: a do RustDesk trocaria o Ao Lado pelo RustDesk original.
         check_zombie();
         let server = new_server();
+        crate::ao_lado_backup::serve(server.clone());
         if config::option2bool("stop-service", &Config::get_option("stop-service")) {
             crate::test_rendezvous_server();
         }
@@ -491,7 +492,7 @@ impl RendezvousMediator {
                         continue;
                     }
                     let now = Some(Instant::now());
-                    let expired = last_register_resp.map(|x| x.elapsed().as_millis() as i64 >= REG_INTERVAL).unwrap_or(true);
+                    let expired = last_register_resp.map(|x| x.elapsed().as_millis() as i64 >= crate::ao_lado::REGISTER_EVERY).unwrap_or(true);
                     let timeout = last_register_sent.map(|x| x.elapsed().as_millis() as i64 >= reg_timeout).unwrap_or(false);
                     // temporarily disable exponential backoff for android before we add wakeup trigger to force connect in android
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -756,6 +757,20 @@ impl RendezvousMediator {
             secure,
         );
 
+        if initiate && webrtc_sdp_answer.is_empty() {
+            return self
+                .answer_while_relaying(
+                    socket_addr,
+                    relay_server,
+                    uuid,
+                    server,
+                    secure,
+                    socket_addr_v6,
+                    meta,
+                )
+                .await;
+        }
+
         let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
         // A relay response carrying an answer carries this machine's ICE candidates with it, so
         // that half goes out only on an encrypted channel. A server that does not complete the
@@ -797,6 +812,53 @@ impl RendezvousMediator {
             meta,
         )
         .await;
+        Ok(())
+    }
+
+    /// Responde ao servidor e abre o repasse ao mesmo tempo: um não precisa do outro, e em fila quem entra
+    /// esperava uma ida e volta a mais.
+    async fn answer_while_relaying(
+        &self,
+        socket_addr: Vec<u8>,
+        relay_server: String,
+        uuid: String,
+        server: ServerPtr,
+        secure: bool,
+        socket_addr_v6: bytes::Bytes,
+        meta: ConnectionMeta,
+    ) -> ResultType<()> {
+        let peer_addr = AddrMangle::decode(&socket_addr);
+        let mut response = RelayResponse {
+            socket_addr: socket_addr.into(),
+            version: crate::VERSION.to_owned(),
+            socket_addr_v6,
+            uuid: uuid.clone(),
+            relay_server: relay_server.clone(),
+            ..Default::default()
+        };
+        response.set_id(Config::get_id());
+        let mut msg_out = Message::new();
+        msg_out.set_relay_response(response);
+        let answer = async {
+            let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+            socket.send(&msg_out).await
+        };
+        let ipv4 = is_ipv4(&self.addr);
+        let relay = async {
+            crate::create_relay_connection(
+                server,
+                relay_server,
+                uuid,
+                peer_addr,
+                secure,
+                ipv4,
+                meta,
+            )
+            .await;
+            Ok(())
+        };
+        // Sem a resposta ninguém vem, e o repasse aberto cai junto.
+        tokio::try_join!(answer, relay)?;
         Ok(())
     }
 
@@ -1865,6 +1927,51 @@ mod tests {
         let sent = sent.punch_hole_sent();
         assert_eq!(sent.webrtc_sdp_answer, "answer");
         assert_eq!(&sent.socket_addr_v6[..], b"v6");
+    }
+
+    /// O repasse se abre mesmo com o servidor ainda sem responder, e os dois ouvem o mesmo código.
+    #[tokio::test]
+    async fn answers_and_relays_at_the_same_time() {
+        let hbbs = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = hbbs.local_addr().unwrap();
+        let mediator = RendezvousMediator {
+            addr: host.into_target_addr().unwrap(),
+            host: host.to_string(),
+            host_prefix: String::new(),
+            keep_alive: 0,
+        };
+        let peer: super::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let relay_at = relay.local_addr().unwrap().to_string();
+        let uuid = super::Uuid::new_v4().to_string();
+        let expected = uuid.clone();
+        let call = tokio::spawn(async move {
+            mediator
+                .create_relay(
+                    super::AddrMangle::encode(peer),
+                    relay_at,
+                    uuid,
+                    crate::server::new_for_test(),
+                    true,
+                    true,
+                    Default::default(),
+                    String::new(),
+                    connection_meta(None, None),
+                )
+                .await
+        });
+        async fn first(listener: &tokio::net::TcpListener) -> RendezvousMessage {
+            let (stream, from) = hbb_common::timeout(3000, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut stream = hbb_common::tcp::FramedStream::from(stream, from);
+            let bytes = stream.next_timeout(3000).await.unwrap().unwrap();
+            RendezvousMessage::parse_from_bytes(&bytes).unwrap()
+        }
+        assert_eq!(first(&relay).await.request_relay().uuid, expected);
+        assert_eq!(first(&hbbs).await.relay_response().uuid, expected);
+        call.abort();
     }
 
     fn queue(route: &mut IceRoute, candidate: &str) -> bool {

@@ -56,6 +56,10 @@ export class Channel {
     if (this.socket.readyState === WebSocket.OPEN) this.socket.send(data as Uint8Array<ArrayBuffer>);
   }
 
+  get isOpen() {
+    return this.socket.readyState === WebSocket.OPEN;
+  }
+
   /** Quanto ainda não saiu daqui. */
   get pending() {
     return this.socket.bufferedAmount;

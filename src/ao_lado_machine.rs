@@ -1,8 +1,10 @@
 //! O sistema por baixo de `ao_lado::maintenance`: o que se lê e o que se encerra de verdade.
 
 use ao_lado::maintenance::{
-    is_protected, program_key, programs, Details, Disk, Machine, Process, Usage,
+    is_protected, program_key, programs, Details, Disk, Machine, Process, Usage, WindowsBuild,
 };
+#[cfg(windows)]
+use ao_lado::system_command::output;
 use hbb_common::sysinfo::{Disks, Networks, Pid, System};
 use std::{
     collections::HashMap,
@@ -13,6 +15,9 @@ use std::{
 const SAMPLE: Duration = Duration::from_millis(600);
 /// Depois disto a medida anterior já não diz nada sobre agora.
 const STALE: Duration = Duration::from_secs(6);
+
+#[cfg(windows)]
+const CLOCK_LIMIT: Duration = Duration::from_secs(30);
 
 /// O que só o resto do programa sabe.
 pub struct About {
@@ -145,6 +150,7 @@ impl Machine for ThisComputer {
                     })
                 })
                 .collect(),
+            windows: system::build(),
         }
     }
 
@@ -206,6 +212,59 @@ impl Machine for ThisComputer {
         }
         Err("O sistema não deixou encerrar.".to_owned())
     }
+
+    fn utc_offset(&self) -> i64 {
+        chrono::Local::now().offset().local_minus_utc().into()
+    }
+
+    #[cfg(windows)]
+    fn zone(&self) -> String {
+        let key = r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation";
+        let name = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+            .open_subkey(key)
+            .and_then(|key| key.get_value::<String, _>("TimeZoneKeyName"))
+            .unwrap_or_default();
+        // O Windows deixa lixo depois do fim do nome.
+        name.split('\0').next().unwrap_or_default().to_owned()
+    }
+
+    #[cfg(windows)]
+    fn is_automatic(&self) -> Option<bool> {
+        let service = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SYSTEM\CurrentControlSet\Services\W32Time")
+            .ok()?;
+        let start: u32 = service.get_value("Start").ok()?;
+        let source: String = service
+            .open_subkey("Parameters")
+            .and_then(|key| key.get_value("Type"))
+            .ok()?;
+        Some(start != 4 && source != "NoSync")
+    }
+
+    #[cfg(windows)]
+    fn move_clock(&mut self, milliseconds: i64) -> Result<(), String> {
+        // Anda a diferença, em vez de gravar uma hora: o tempo de abrir o programa não atrapalha.
+        let script = format!(
+            "$ErrorActionPreference='Stop';Set-Date -Adjust ([TimeSpan]::FromMilliseconds({milliseconds}))|Out-Null"
+        );
+        let args = ["-NoProfile", "-NonInteractive", "-Command", &script];
+        output("powershell.exe", &args, CLOCK_LIMIT)
+            .map(|_| ())
+            .ok_or_else(|| "O Windows não deixou acertar a hora.".to_owned())
+    }
+    #[cfg(not(windows))]
+    fn move_clock(&mut self, _: i64) -> Result<(), String> {
+        Err("Só se acerta a hora no Windows.".to_owned())
+    }
+
+    fn ask_time(&mut self) {
+        #[cfg(windows)]
+        {
+            // Desligado, o serviço de hora recusa o pedido. Já ligado, este comando só reclama.
+            let _ = output("net.exe", &["start", "w32time"], CLOCK_LIMIT);
+            let _ = output("w32tm.exe", &["/resync", "/force"], CLOCK_LIMIT);
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -228,6 +287,17 @@ mod system {
         Some(match read(PATH, "DisplayVersion") {
             Some(version) => format!("{name} {version}"),
             None => name,
+        })
+    }
+
+    pub fn build() -> Option<super::WindowsBuild> {
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+            .ok()?;
+        let build: String = key.get_value("CurrentBuild").ok()?;
+        Some(super::WindowsBuild {
+            build: build.trim().parse().ok()?,
+            revision: key.get_value("UBR").ok()?,
         })
     }
 
@@ -275,48 +345,88 @@ mod system {
         place.to_lowercase().starts_with(&drive.to_lowercase())
     }
 
-    /// O nome do programa como o fabricante escreveu: "Google Chrome", e não "chrome.exe".
-    pub fn title(path: &str) -> Option<String> {
-        use windows::{
-            core::HSTRING,
-            Win32::Storage::FileSystem::{
-                GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
-            },
-        };
-        let path = HSTRING::from(path);
-        // SAFETY: `block` tem o tamanho que o Windows pediu, e os ponteiros que ele devolve
-        // apontam para dentro dele, que vive até o fim da função.
-        unsafe {
-            let size = GetFileVersionInfoSizeW(&path, None);
-            if size == 0 {
-                return None;
+    /// O que o fabricante gravou dentro do arquivo do programa.
+    struct About(Vec<u8>);
+
+    impl About {
+        fn of(path: &str) -> Option<Self> {
+            use windows::{
+                core::HSTRING,
+                Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW},
+            };
+            let path = HSTRING::from(path);
+            // SAFETY: `block` tem o tamanho que o Windows pediu.
+            unsafe {
+                let size = GetFileVersionInfoSizeW(&path, None);
+                if size == 0 {
+                    return None;
+                }
+                let mut block = vec![0u8; size as usize];
+                GetFileVersionInfoW(&path, None, size, block.as_mut_ptr().cast()).ok()?;
+                Some(Self(block))
             }
-            let mut block = vec![0u8; size as usize];
-            GetFileVersionInfoW(&path, None, size, block.as_mut_ptr().cast()).ok()?;
-            let query = |name: &str| -> Option<(*const u16, usize)> {
-                let mut found = std::ptr::null_mut();
-                let mut length = 0u32;
-                let ok = VerQueryValueW(
-                    block.as_ptr().cast(),
+        }
+
+        /// O ponteiro aponta para dentro de `self`, e o tamanho é o que o Windows disse.
+        fn query(&self, name: &str) -> Option<(*const u16, usize)> {
+            use windows::{core::HSTRING, Win32::Storage::FileSystem::VerQueryValueW};
+            let mut found = std::ptr::null_mut();
+            let mut length = 0u32;
+            // SAFETY: o bloco foi preenchido pelo Windows, e vive enquanto `self`.
+            let ok = unsafe {
+                VerQueryValueW(
+                    self.0.as_ptr().cast(),
                     &HSTRING::from(name),
                     &mut found,
                     &mut length,
-                );
-                (ok.as_bool() && !found.is_null() && length > 0)
-                    .then_some((found as *const u16, length as usize))
+                )
             };
-            let (languages, bytes) = query(r"\VarFileInfo\Translation")?;
-            if bytes < 4 {
-                return None;
-            }
-            let (language, page) = (*languages, *languages.add(1));
-            let (text, letters) = query(&format!(
-                "\\StringFileInfo\\{language:04x}{page:04x}\\FileDescription"
-            ))?;
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(text, letters));
-            super::filled(text.trim_end_matches('\0').to_owned())
+            (ok.as_bool() && !found.is_null() && length > 0)
+                .then_some((found as *const u16, length as usize))
         }
     }
+
+    /// O nome do programa como o fabricante escreveu: "Google Chrome", e não "chrome.exe".
+    pub fn title(path: &str) -> Option<String> {
+        let about = About::of(path)?;
+        let (languages, bytes) = about.query(r"\VarFileInfo\Translation")?;
+        if bytes < 4 {
+            return None;
+        }
+        // SAFETY: conferido acima que há dois números de 16 bits.
+        let (language, page) = unsafe { (*languages, *languages.add(1)) };
+        let (text, letters) = about.query(&format!(
+            "\\StringFileInfo\\{language:04x}{page:04x}\\FileDescription"
+        ))?;
+        // SAFETY: o tamanho é o que o Windows disse, em letras.
+        let text = unsafe { std::slice::from_raw_parts(text, letters) };
+        let text = String::from_utf16_lossy(text);
+        super::filled(text.trim_end_matches('\0').to_owned())
+    }
+
+    /// "26.12.2.0", a das propriedades do arquivo. Sem nenhuma gravada, nada.
+    pub fn version(path: &str) -> Option<String> {
+        let about = About::of(path)?;
+        let (fixed, bytes) = about.query("\\")?;
+        // `VS_FIXEDFILEINFO`: a versão está no terceiro e no quarto número de 32 bits, e cada um
+        // guarda dois pedaços, o mais importante na metade de cima.
+        if bytes < 16 {
+            return None;
+        }
+        // SAFETY: conferido acima que há oito números de 16 bits.
+        let half = |at: usize| unsafe { *fixed.add(at) };
+        let pieces = [half(5), half(4), half(7), half(6)];
+        pieces
+            .iter()
+            .any(|piece| *piece != 0)
+            .then(|| pieces.map(|piece| piece.to_string()).join("."))
+    }
+}
+
+/// A versão que o Windows mostra nas propriedades do arquivo.
+#[cfg(windows)]
+pub fn file_version(file: &std::path::Path) -> Option<String> {
+    system::version(&file.to_string_lossy())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -326,6 +436,10 @@ mod system {
     }
 
     pub fn name() -> Option<String> {
+        None
+    }
+
+    pub fn build() -> Option<super::WindowsBuild> {
         None
     }
 

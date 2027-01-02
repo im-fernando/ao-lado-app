@@ -57,12 +57,28 @@ pub fn load(path: &Path) -> Enrollment {
 }
 
 pub fn save(path: &Path, registration: &Registration) -> io::Result<()> {
+    replace(
+        path,
+        &serde_json::to_vec_pretty(registration)?,
+        Readers::Administrators,
+    )
+}
+
+/// Quem pode ler o que fica na pasta. Escrever, só administrador.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Readers {
+    Administrators,
+    Everyone,
+}
+
+/// Troca o arquivo de uma vez: quem lê no meio vê o antigo ou o novo, nunca um pedaço.
+pub(crate) fn replace(path: &Path, content: &[u8], readers: Readers) -> io::Result<()> {
     let folder = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pasta do registro"))?;
     fs::create_dir_all(folder)?;
     // Antes de escrever: o arquivo já nasce fechado, sem um instante legível por qualquer um.
-    restrict(folder)?;
+    restrict(folder, readers)?;
     let draft = path.with_extension("novo");
     match fs::remove_file(&draft) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -72,7 +88,7 @@ pub fn save(path: &Path, registration: &Registration) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open(&draft)?;
-    file.write_all(&serde_json::to_vec_pretty(registration)?)?;
+    file.write_all(content)?;
     file.sync_all()?;
     drop(file);
     fs::rename(draft, path)
@@ -80,7 +96,7 @@ pub fn save(path: &Path, registration: &Registration) -> io::Result<()> {
 
 /// Quem troca a chave pública daqui passa a fabricar passe, então só administrador mexe.
 #[cfg(windows)]
-fn restrict(folder: &Path) -> io::Result<()> {
+fn restrict(folder: &Path, readers: Readers) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     // Pelos números, porque o nome dos grupos muda com o idioma do Windows.
@@ -90,11 +106,17 @@ fn restrict(folder: &Path) -> io::Result<()> {
         PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
             .join("System32")
             .join("icacls.exe");
+    const USERS: &str = "*S-1-5-32-545:(OI)(CI)RX";
+    let mut access = vec!["/inheritance:r", "/grant:r", SYSTEM, ADMINISTRATORS];
+    if readers == Readers::Everyone {
+        access.push(USERS);
+    }
+    access.push("/Q");
     let steps: [&[&str]; 3] = [
         // Um usuário comum pode ter criado a pasta antes, e dono de pasta muda a permissão dela.
         &["/setowner", "*S-1-5-32-544", "/T", "/Q"],
         &["/reset", "/T", "/Q"],
-        &["/inheritance:r", "/grant:r", SYSTEM, ADMINISTRATORS, "/Q"],
+        &access,
     ];
     for args in steps {
         let done = std::process::Command::new(&icacls)
@@ -113,9 +135,13 @@ fn restrict(folder: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn restrict(folder: &Path) -> io::Result<()> {
+fn restrict(folder: &Path, readers: Readers) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
+    let mode = match readers {
+        Readers::Administrators => 0o700,
+        Readers::Everyone => 0o755,
+    };
+    fs::set_permissions(folder, fs::Permissions::from_mode(mode))
 }
 
 #[cfg(test)]

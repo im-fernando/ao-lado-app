@@ -29,3 +29,10 @@ export function copiedText(clipboards: Clipboard[]): string | undefined {
   if (!text) return undefined;
   return new TextDecoder().decode(text.compress ? inflate(text.content) : text.content);
 }
+
+/** O dia e a hora no nome de um arquivo: "2026-12-31 14h05". */
+export function moment(date: Date): string {
+  const two = (n: number) => String(n).padStart(2, '0');
+  const day = `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
+  return `${day} ${two(date.getHours())}h${two(date.getMinutes())}`;
+}
