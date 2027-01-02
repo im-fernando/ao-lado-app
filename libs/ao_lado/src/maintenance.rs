@@ -777,6 +777,7 @@ impl<M: Machine> Maintenance<M> {
             look.undo = bench.undoable();
             look.chosen = bench.chosen_offset();
             look.keeps = true;
+            look.doubt = self.hour == Some(Hour::Doubt);
         }
         serde_json::to_string(&look).map_err(|e| e.to_string())
     }

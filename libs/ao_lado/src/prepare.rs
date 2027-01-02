@@ -154,6 +154,8 @@ pub struct Look {
     pub chosen: Option<i32>,
     /// Este programa acerta o fuso e a hora sozinho.
     pub keeps: bool,
+    /// E aqui não mexeu: não dá para saber qual é o fuso certo.
+    pub doubt: bool,
 }
 
 /// O Windows por baixo.
@@ -230,6 +232,7 @@ pub fn look(
         undo: vec![],
         chosen: None,
         keeps: false,
+        doubt: false,
     })
 }
 
