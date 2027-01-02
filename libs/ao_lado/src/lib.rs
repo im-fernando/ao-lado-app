@@ -13,6 +13,8 @@ pub mod copies;
 pub mod database;
 pub mod device;
 pub mod door;
+#[cfg(windows)]
+pub mod door_windows;
 pub mod emitter;
 pub mod evidence;
 pub mod files;

@@ -256,11 +256,18 @@ fn talk(
     if let Some(input) = input {
         let _ = input.join();
     }
-    let (out, mut err) = (text(out), text(err));
+    let (mut out, mut err) = (text(out), text(err));
     if greeted {
         // O aviso da nossa própria pergunta.
         let rest = err.lines().filter(|line| !line.starts_with(ANSWERED));
         err = rest.collect::<Vec<_>>().join("\n");
+        // E a resposta dela, que só a tabela mostra.
+        let after = out
+            .strip_prefix("BEGIN")
+            .map(|rest| rest.trim_start_matches(['\r', '\n']));
+        if let Some(after) = after.filter(|_| script.rows) {
+            out = after.to_owned();
+        }
     }
     match status {
         // Os avisos do banco sujariam a tabela, e quem a lê não os espera.

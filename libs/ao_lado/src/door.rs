@@ -844,6 +844,10 @@ mod tests {
                 )
                 .unwrap();
             assert!(saw.contains("postgres\u{1f}f"), "{saw}");
+            assert!(
+                !saw.contains("BEGIN"),
+                "a pergunta é nossa, e não da ordem: {saw}"
+            );
             assert_eq!(std::fs::read(lab.file()).unwrap(), before);
             assert!(!lab.place().exists() && lab.is_shut());
             let told = Opening {
@@ -1042,6 +1046,397 @@ mod tests {
             lab.alive();
             doors.watch(&mut lab, start + AGAIN, NOW);
             assert!(lab.is_shut() && !lab.place().exists());
+        }
+    }
+
+    /// Num Windows de verdade, com o PostgreSQL como serviço: `AO_LADO_WIN=serviço|porta|dados|psql`.
+    /// A senha do `postgres` e do `suporte` de prova é `segredo`.
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+        use crate::{
+            door_windows,
+            pay::{Antivirus, Firewall, Listener},
+            station::{Part, Service, State},
+        };
+        use std::{
+            os::windows::fs::OpenOptionsExt,
+            process::{Command, Stdio},
+            thread::JoinHandle,
+        };
+
+        struct Lab {
+            service: String,
+            home: Postgres,
+            /// Morre logo depois desta troca de arquivo.
+            dies: Option<usize>,
+            /// Outro programa abre o arquivo logo depois de a linha entrar, e o solta mais tarde.
+            held: Option<Duration>,
+            holder: Option<JoinHandle<()>>,
+            replaced: Vec<Instant>,
+            reloads: Vec<bool>,
+        }
+        impl Station for Lab {
+            fn databases(&mut self) -> Vec<Postgres> {
+                vec![self.home.clone()]
+            }
+            fn reload_database(&mut self, home: &Postgres) -> Result<(), String> {
+                let done = door_windows::reload_database(home);
+                self.reloads.push(done.is_ok());
+                done
+            }
+            fn replace_file(&mut self, new: &Path, file: &Path) -> std::io::Result<()> {
+                door_windows::replace_file(new, file)?;
+                self.replaced.push(Instant::now());
+                if self.dies == Some(self.replaced.len()) {
+                    std::process::abort();
+                }
+                if let Some(time) = self.held.take() {
+                    let handle = hold(file);
+                    self.holder = Some(std::thread::spawn(move || {
+                        std::thread::sleep(time);
+                        drop(handle);
+                    }));
+                }
+                Ok(())
+            }
+            fn root(&self) -> Option<PathBuf> {
+                None
+            }
+            fn service(&mut self, _: &Part) -> Service {
+                Service {
+                    state: State::Missing,
+                    automatic: false,
+                }
+            }
+            fn start(&mut self, _: &Part) -> Result<(), String> {
+                Ok(())
+            }
+            fn kill(&mut self, _: &Part) -> Result<(), String> {
+                Ok(())
+            }
+            fn updating(&mut self) -> bool {
+                false
+            }
+            fn program(&mut self, _: &Part) -> Option<PathBuf> {
+                None
+            }
+            fn file_version(&self, _: &Path) -> Option<String> {
+                None
+            }
+            fn listener(&mut self, _: u16) -> Option<Listener> {
+                None
+            }
+            fn end_process(&mut self, _: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn firewall(&mut self) -> Firewall {
+                Firewall::default()
+            }
+            fn open_port(&mut self, _: u16) -> Result<(), String> {
+                Ok(())
+            }
+            fn antivirus(&mut self) -> Antivirus {
+                Antivirus::default()
+            }
+            fn trust_services(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        /// Aberto para ler, sem deixar trocar: como faz um editor que segura o arquivo.
+        fn hold(file: &Path) -> File {
+            const READ_AND_WRITE: u32 = 1 | 2;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(READ_AND_WRITE)
+                .open(file)
+                .unwrap()
+        }
+        fn powershell(script: &str) -> String {
+            let done = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                // O do PowerShell 7, que chamou o teste, não serve ao que vem no Windows.
+                .env_remove("PSModulePath")
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+            String::from_utf8_lossy(&done.stdout).trim().to_owned()
+        }
+        fn lab() -> Option<Lab> {
+            let told = std::env::var("AO_LADO_WIN").ok()?;
+            let parts: Vec<_> = told.split('|').collect();
+            Some(Lab {
+                service: parts[0].to_owned(),
+                home: Postgres {
+                    psql: PathBuf::from(parts[3]),
+                    port: parts[1].parse().unwrap(),
+                    data: Some(PathBuf::from(parts[2])),
+                },
+                dies: None,
+                held: None,
+                holder: None,
+                replaced: vec![],
+                reloads: vec![],
+            })
+        }
+        impl Lab {
+            fn file(&self) -> PathBuf {
+                self.home.data.as_ref().unwrap().join("pg_hba.conf")
+            }
+            fn bytes(&self) -> Vec<u8> {
+                std::fs::read(self.file()).unwrap()
+            }
+            /// Dono, grupo e permissões.
+            fn acl(&self) -> String {
+                powershell(&format!("(Get-Acl '{}').Sddl", self.file().display()))
+            }
+            fn command(&self, host: &str, user: &str, database: &str, password: &str) -> Command {
+                let mut psql = Command::new(&self.home.psql);
+                psql.args(["-X", "-w", "-A", "-t", "-h", host, "-p"])
+                    .arg(self.home.port.to_string())
+                    .args(["-U", user, "-d", database])
+                    .env("PGPASSWORD", password)
+                    .env("PGCONNECT_TIMEOUT", "10");
+                psql
+            }
+            fn ask(
+                &self,
+                host: &str,
+                user: &str,
+                database: &str,
+                password: &str,
+                sql: &str,
+            ) -> String {
+                let mut psql = self.command(host, user, database, password);
+                let done = psql.args(["-c", sql]).output().unwrap();
+                String::from_utf8_lossy(&[done.stdout, done.stderr].concat())
+                    .trim()
+                    .to_owned()
+            }
+            fn is_shut(&self) -> bool {
+                self.ask("127.0.0.1", "postgres", "posto", "", "SELECT 'entrou'") != "entrou"
+            }
+            fn loaded_at(&self) -> String {
+                let sql = "SELECT extract(epoch FROM pg_conf_load_time())";
+                self.ask("127.0.0.1", "postgres", "posto", "segredo", sql)
+            }
+            fn restart(&self) {
+                powershell(&format!("Restart-Service -Force '{}'", self.service));
+                let start = Instant::now();
+                while self.ask("127.0.0.1", "suporte", "posto", "segredo", "SELECT 7") != "7" {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(60),
+                        "o banco não voltou"
+                    );
+                    std::thread::sleep(STEP);
+                }
+            }
+        }
+        fn place(name: &str) -> PathBuf {
+            std::env::temp_dir().join(format!("banco-aberto-{name}.json"))
+        }
+        fn script(sql: &str) -> Script<'_> {
+            Script {
+                sql,
+                user: "postgres",
+                password: "",
+                database: "posto",
+                rows: true,
+            }
+        }
+        const NOW: &dyn Fn() -> i64 = &|| 7;
+
+        #[test]
+        fn a_conserta_e_deixa_tudo_como_era() {
+            let Some(mut lab) = lab() else { return };
+            let (before, acl, home) = (lab.bytes(), lab.acl(), [lab.home.clone()]);
+            assert!(before.windows(2).any(|two| two == b"\r\n"));
+            assert!(lab.is_shut(), "o banco de prova precisa pedir senha");
+            let mut old = lab
+                .command("127.0.0.1", "suporte", "posto", "segredo")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = old.stdin.take().unwrap();
+            input.write_all(b"SELECT 'antes';\n").unwrap();
+            input.flush().unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+
+            let mut doors = Doors::new(place("a"));
+            let loaded = lab.loaded_at();
+            let fix = script(
+                "CREATE TABLE IF NOT EXISTS prova(x int);\n\
+                 SELECT current_user AS quem, position('Ao Lado'::bytea in pg_read_binary_file('pg_hba.conf')) > 0 AS aberto;",
+            );
+            let saw = doors.run(&mut lab, &home, &fix, "c1", NOW).unwrap();
+            assert!(saw.contains("postgres\u{1f}f"), "{saw}");
+            assert!(
+                !saw.contains("BEGIN"),
+                "a pergunta é nossa, e não da ordem: {saw}"
+            );
+            assert_eq!(
+                lab.reloads,
+                [true, true],
+                "o pg_ctl precisa funcionar na ida e na volta"
+            );
+            assert_ne!(lab.loaded_at(), loaded, "o banco não releu");
+            assert_eq!(lab.bytes(), before);
+            assert_eq!(lab.acl(), acl, "dono ou permissão mudou");
+            assert!(lab.is_shut() && !place("a").exists());
+            assert!(doors.told()[0].closed_at.is_some() && !doors.told()[0].changed);
+
+            let wrong = script("CREATE TABLE metade(x int); SELECT nada FROM nenhuma;");
+            let error = doors.run(&mut lab, &home, &wrong, "c1", NOW).unwrap_err();
+            assert!(error.contains("nenhuma"), "{error}");
+            let count = "SELECT count(*) FROM pg_class WHERE relname = 'metade'";
+            assert_eq!(
+                lab.ask("127.0.0.1", "postgres", "posto", "segredo", count),
+                "0"
+            );
+            assert_eq!((lab.bytes(), lab.acl()), (before.clone(), acl.clone()));
+            assert!(lab.is_shut());
+
+            input.write_all(b"SELECT 'depois';\n").unwrap();
+            drop(input);
+            let heard = old.wait_with_output().unwrap();
+            let heard = String::from_utf8_lossy(&heard.stdout).replace('\r', "");
+            assert_eq!(heard, "antes\ndepois\n", "a conexão antiga caiu");
+
+            // O serviço do banco, com a conta dele, ainda lê o arquivo.
+            lab.restart();
+            assert!(lab.is_shut());
+        }
+
+        #[test]
+        fn b_os_outros_continuam_barrados_com_a_linha_no_arquivo() {
+            let Some(mut lab) = lab() else { return };
+            let before = lab.bytes();
+            let mut doors = Doors::new(place("b"));
+            doors
+                .keep(prepare(&lab.home.clone(), &script(""), "c2", 7).unwrap())
+                .unwrap();
+            doors.open(&mut lab, &script("")).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!lab.is_shut());
+            let ip = powershell(
+                "(Get-NetIPAddress -AddressFamily IPv4 | ? { $_.IPAddress -notmatch '^(127|169)\\.' } | select -First 1).IPAddress",
+            );
+            let same = lab.ask(&ip, "suporte", "posto", "segredo", "SELECT 7");
+            assert_eq!(same, "7", "a prova só vale se o banco atende neste IP");
+            for (host, user, database) in [
+                (&*ip, "postgres", "posto"),
+                ("127.0.0.1", "suporte", "posto"),
+                ("127.0.0.1", "postgres", "postgres"),
+            ] {
+                let told = lab.ask(host, user, database, "", "SELECT 'entrou'");
+                assert_ne!(told, "entrou", "{user} {database}");
+            }
+            doors.shut(&mut lab, NOW);
+            assert!(lab.is_shut());
+            assert_eq!(lab.bytes(), before);
+        }
+
+        #[test]
+        fn c_o_processo_que_morre() {
+            let Ok(time) = std::env::var("AO_LADO_DIES") else {
+                return;
+            };
+            let mut lab = lab().unwrap();
+            lab.dies = Some(time.parse().unwrap());
+            let home = [lab.home.clone()];
+            let mut doors = Doors::new(place("d"));
+            let _ = doors.run(&mut lab, &home, &script("SELECT 1"), "c3", NOW);
+            unreachable!("era para ter morrido");
+        }
+
+        #[test]
+        fn d_quem_morre_com_a_linha_no_arquivo_fecha_ao_voltar() {
+            let Some(mut lab) = lab() else { return };
+            let (before, acl) = (lab.bytes(), lab.acl());
+            for restarts in [false, true] {
+                let done = Command::new(std::env::current_exe().unwrap())
+                    .args(["door::tests::windows::c_o_processo_que_morre", "--exact"])
+                    .env("AO_LADO_DIES", "1")
+                    .output()
+                    .unwrap();
+                assert!(!done.status.success());
+                assert!(place("d").exists() && lab.bytes() != before);
+                if restarts {
+                    lab.restart();
+                }
+                assert!(!lab.is_shut(), "a prova só vale se ficou aberto");
+                let mut doors = Doors::new(place("d"));
+                doors.watch(&mut lab, Instant::now(), NOW);
+                assert_eq!((lab.bytes(), lab.acl()), (before.clone(), acl.clone()));
+                assert!(lab.is_shut() && !place("d").exists());
+                assert_eq!(doors.told()[0].command_id.as_deref(), Some("c3"));
+            }
+        }
+
+        #[test]
+        fn e_o_arquivo_preso_por_outro_programa() {
+            let Some(mut lab) = lab() else { return };
+            let (before, acl, home) = (lab.bytes(), lab.acl(), [lab.home.clone()]);
+            // Preso antes: não abre, e nada muda.
+            let handle = hold(&lab.file());
+            let mut doors = Doors::new(place("e"));
+            let error = doors
+                .run(&mut lab, &home, &script("SELECT 1"), "c4", NOW)
+                .unwrap_err();
+            println!("PRESO ANTES: {error}");
+            assert!(error.contains("Nada foi mudado"), "{error}");
+            drop(handle);
+            doors.watch(&mut lab, Instant::now(), NOW);
+            assert_eq!(lab.bytes(), before);
+            assert!(lab.is_shut() && !place("e").exists());
+
+            // Preso por um instante, com a linha dentro: insiste, e fecha na mesma vez.
+            lab.held = Some(Duration::from_millis(500));
+            let mut doors = Doors::new(place("e"));
+            doors
+                .run(&mut lab, &home, &script("SELECT 1"), "c5", NOW)
+                .unwrap();
+            assert!(doors.told()[0].closed_at.is_some());
+            assert_eq!(lab.bytes(), before);
+
+            // Preso por mais tempo: a ordem roda, avisa que ficou aberto, e fecha quando soltam.
+            lab.held = Some(Duration::from_secs(20));
+            let mut doors = Doors::new(place("e"));
+            let ran = doors.run(&mut lab, &home, &script("SELECT 1"), "c6", NOW);
+            println!("PRESO DEPOIS: {ran:?}");
+            assert_eq!(doors.told()[0].closed_at, None);
+            assert!(!lab.is_shut() && place("e").exists());
+            lab.holder.take().unwrap().join().unwrap();
+            doors.watch(&mut lab, Instant::now() + AGAIN_LATER, NOW);
+            assert!(doors.told()[1].closed_at.is_some());
+            assert_eq!((lab.bytes(), lab.acl()), (before, acl));
+            assert!(lab.is_shut() && !place("e").exists());
+        }
+
+        #[test]
+        fn f_quanto_tempo_a_linha_fica_no_arquivo() {
+            let Some(mut lab) = lab() else { return };
+            let home = [lab.home.clone()];
+            let (mut open, mut whole) = (vec![], vec![]);
+            for _ in 0..15 {
+                lab.replaced.clear();
+                let start = Instant::now();
+                let mut doors = Doors::new(place("f"));
+                doors
+                    .run(&mut lab, &home, &script("SELECT pg_sleep(1)"), "c7", NOW)
+                    .unwrap();
+                whole.push(start.elapsed().as_millis());
+                open.push((lab.replaced[1] - lab.replaced[0]).as_millis());
+            }
+            open.sort_unstable();
+            whole.sort_unstable();
+            println!(
+                "TEMPO ABERTO ms: menor {}, do meio {}, maior {}. ORDEM INTEIRA (com 1 s de trabalho): do meio {}, maior {}",
+                open[0], open[7], open[14], whole[7], whole[14]
+            );
+            assert!(open[14] < 10_000);
         }
     }
 }

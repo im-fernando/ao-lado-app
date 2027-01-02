@@ -375,35 +375,11 @@ impl Station for WebPosto {
     }
 
     fn reload_database(&mut self, database: &Postgres) -> Result<(), String> {
-        let refused = "O banco não releu o arquivo. Ele vale quando o banco reiniciar.";
-        let data = database.data.as_ref().ok_or(refused)?;
-        let program = database.psql.with_file_name("pg_ctl.exe");
-        let (program, data) = (program.to_string_lossy(), data.to_string_lossy());
-        output(&program, &["reload", "-D", &data], LIMIT)
-            .map(|_| ())
-            .ok_or_else(|| refused.to_owned())
+        ao_lado::door_windows::reload_database(database)
     }
 
-    /// O `rename` do Windows daria ao arquivo as permissões da pasta, e o PostgreSQL poderia não o ler.
     fn replace_file(&mut self, new: &Path, file: &Path) -> std::io::Result<()> {
-        use std::os::windows::ffi::OsStrExt;
-        let wide =
-            |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() };
-        let (new, file) = (wide(new), wide(file));
-        let done = unsafe {
-            winapi::um::winbase::ReplaceFileW(
-                file.as_ptr(),
-                new.as_ptr(),
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if done == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        ao_lado::door_windows::replace_file(new, file)
     }
 
     fn listener(&mut self, port: u16) -> Option<Listener> {
