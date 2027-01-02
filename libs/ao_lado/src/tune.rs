@@ -1,7 +1,11 @@
 //! Deixar o computador mais leve: o que sobra no disco, o que liga junto com o Windows, e o antivírus
 //! olhando a pasta do webPosto. O posto está vendendo: na dúvida, não mexe.
 
-use crate::files::shown;
+use crate::{
+    files::shown,
+    smart::{self, Smart},
+};
+use base64::{prelude::BASE64_STANDARD, Engine as _};
 use ring::digest;
 use serde::Serialize;
 use std::{
@@ -81,6 +85,15 @@ pub enum Health {
     Failing,
 }
 
+/// Por onde ele fala com a placa: é o que se manda conferir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Bus {
+    Sata,
+    Nvme,
+    Other,
+}
+
 /// Um disco de verdade, e não a letra dele.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Drive {
@@ -94,15 +107,47 @@ pub struct Drive {
     pub wear: Option<u64>,
     /// Quantas vezes o Windows não conseguiu ler ou gravar nele, no último mês.
     pub errors: u64,
+    /// Dos erros, os que são bloco ruim: a culpa é do disco.
+    pub blocks: u64,
+    /// E os que são falta de resposta: pode ser o cabo, a porta ou a energia.
+    pub stalls: u64,
+    /// Em que dias foram essas faltas, na data de lá. Uma rajada num dia só não é defeito.
+    #[serde(rename = "stallDays", skip_serializing_if = "Option::is_none")]
+    pub stall_days: Option<Vec<String>>,
     /// O do Windows, e quase sempre o do banco.
     pub system: bool,
+    pub bus: Bus,
+    /// O que o próprio disco conta. Sem isto, não se sabe ler este modelo, ou ele não respondeu.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smart: Option<Smart>,
+    /// O número dele no Windows.
+    #[serde(skip)]
+    pub number: Option<u32>,
+}
+
+const WORN_OUT: u64 = 90;
+
+impl Drive {
+    /// O que o disco conta de si vale mais que o resumo do Windows.
+    pub fn learn(&mut self, smart: Smart) {
+        self.wear = smart.life.map(|left| 100 - left).or(self.wear);
+        self.hours = self.hours.or(smart.hours);
+        if self.wear.map_or(false, |wear| wear >= WORN_OUT) {
+            self.health = self.health.max(Health::Worn);
+        }
+        if smart.dying {
+            self.health = Health::Failing;
+        }
+        self.smart = Some(smart);
+    }
 }
 
 /// Uma linha do que o Windows conta: `nome|tipo|saúde|ligação|rotação|tamanho|horas|desgaste|vai
-/// falhar|blocos ruins|outros erros|do sistema`. O que ele não sabe vem vazio.
+/// falhar|blocos ruins|outros erros|do sistema|número|modelo|firmware|os 512 bytes dele|dias sem
+/// resposta`. O que ele não sabe vem vazio.
 pub fn drive_from(line: &str) -> Option<Drive> {
     let pieces: Vec<_> = line.split('|').map(str::trim).collect();
-    let [name, media, health, bus, spin, bytes, hours, wear, predicts, bad, slow, system] =
+    let [name, media, health, bus, spin, bytes, hours, wear, predicts, bad, slow, system, ref rest @ ..] =
         pieces[..]
     else {
         return None;
@@ -120,7 +165,17 @@ pub fn drive_from(line: &str) -> Option<Drive> {
         _ => Kind::Unknown,
     };
     let (bad, slow) = (number(bad).unwrap_or(0), number(slow).unwrap_or(0));
-    let wear = number(wear).filter(|_| kind != Kind::Hdd);
+    let more = |at: usize| rest.get(at).copied().unwrap_or_default();
+    let smart = BASE64_STANDARD
+        .decode(more(3))
+        .ok()
+        .and_then(|data| smart::ata(more(1), more(2), kind, &data));
+    let wear = smart
+        .as_ref()
+        .and_then(|smart| smart.life)
+        .map(|left| 100 - left)
+        .or_else(|| number(wear))
+        .filter(|_| kind != Kind::Hdd);
     let told = match health {
         "Healthy" => Health::Good,
         "Warning" => Health::Worn,
@@ -128,14 +183,24 @@ pub fn drive_from(line: &str) -> Option<Drive> {
         _ => Health::Unknown,
     };
     // O próprio Windows costuma dizer que está tudo bem até o fim: os sinais valem mais.
+    // Falta de resposta não é desgaste. Quem junta os dias e as quedas de energia é a API.
+    let stall_days = rest.get(4).map(|days| {
+        days.split(',')
+            .filter(|day| !day.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
     let signs = if predicts == "1" || bad >= 10 {
         Health::Failing
-    } else if bad > 0 || slow >= 5 || wear.map_or(false, |w| w >= 90) {
+    } else if bad > 0
+        || (stall_days.is_none() && slow >= 5)
+        || wear.map_or(false, |w| w >= WORN_OUT)
+    {
         Health::Worn
     } else {
         Health::Unknown
     };
-    Some(Drive {
+    let mut drive = Drive {
         name: name.to_owned(),
         kind,
         health: told.max(signs),
@@ -144,8 +209,22 @@ pub fn drive_from(line: &str) -> Option<Drive> {
         hours: number(hours).filter(|h| *h > 0),
         wear,
         errors: bad + slow,
+        blocks: bad,
+        stalls: slow,
+        stall_days,
         system: system == "1",
-    })
+        bus: match bus {
+            "SATA" | "ATA" => Bus::Sata,
+            "NVMe" => Bus::Nvme,
+            _ => Bus::Other,
+        },
+        smart: None,
+        number: more(0).parse().ok(),
+    };
+    if let Some(smart) = smart {
+        drive.learn(smart);
+    }
+    Some(drive)
 }
 
 #[derive(Debug, Serialize)]
@@ -414,6 +493,7 @@ pub fn person(profile: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::smart::tests::{a400, nvme_log};
 
     struct Fake(PathBuf);
     impl Tuner for Fake {
@@ -569,6 +649,48 @@ mod tests {
         assert_eq!(of("X|Unspecified|Healthy|NVMe||1||||||").0, Kind::Ssd);
         assert!(drive_from("PEN|Unspecified|Healthy|USB||1||||||").is_none());
         assert!(drive_from("lixo").is_none());
+    }
+
+    #[test]
+    fn separa_bloco_ruim_de_falta_de_resposta() {
+        let of = |tail: &str| {
+            let line = format!("KINGSTON SA400S37240G|SSD|Healthy|SATA|0|240057409536|||0|{tail}");
+            drive_from(&line).unwrap()
+        };
+        let data = BASE64_STANDARD.encode(a400());
+        let found = of(&format!(
+            "0|39|1|0|KINGSTON SA400S37240G|SAI20103|{data}|2026-12-23"
+        ));
+        assert_eq!((found.errors, found.blocks, found.stalls), (39, 0, 39));
+        assert_eq!(found.health, Health::Good, "uma rajada não gasta o disco");
+        assert_eq!((found.bus, found.number), (Bus::Sata, Some(0)));
+        assert_eq!((found.wear, found.hours), (Some(18), Some(23_532)));
+        let told = serde_json::json!(found);
+        assert_eq!(told["bus"], "sata");
+        assert_eq!(told["stallDays"], serde_json::json!(["2026-12-23"]));
+        assert_eq!(told["smart"]["phy"], 145);
+        assert!(told.get("number").is_none());
+        // Calado, ou programa do Windows que não deixa ler: fica o que já se sabia.
+        let quiet = of("2|3|1|0|KINGSTON SA400S37240G|SAI20103||");
+        assert_eq!(quiet.stall_days, Some(vec![]));
+        assert_eq!(
+            (quiet.smart, quiet.blocks, quiet.health),
+            (None, 2, Health::Worn)
+        );
+        assert_eq!(of("0|0|1|0|X|1|%%%").smart, None);
+    }
+
+    #[test]
+    fn nvme_no_fim_da_vida_e_dito_por_ele() {
+        let line = "WD SN350|SSD|Healthy|NVMe|0|1||3|0|0|0|1|2|WD SN350|1|";
+        let mut drive = drive_from(line).unwrap();
+        assert_eq!((drive.bus, drive.number), (Bus::Nvme, Some(2)));
+        drive.learn(smart::nvme(&nvme_log(0, 7, &[])).unwrap());
+        assert_eq!((drive.health, drive.wear), (Health::Good, Some(7)));
+        drive.learn(smart::nvme(&nvme_log(0, 91, &[])).unwrap());
+        assert_eq!(drive.health, Health::Worn);
+        drive.learn(smart::nvme(&nvme_log(0b1000, 91, &[])).unwrap());
+        assert_eq!(drive.health, Health::Failing);
     }
 
     #[test]
