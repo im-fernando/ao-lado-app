@@ -1,7 +1,7 @@
 //! O vigia do webPosto: o que roda, o que os registros dizem, e quando ligar de novo.
 //!
 //! Os registros têm nota e dado de cliente. São lidos aqui, e só sai o que o catálogo reconhece.
-//! Quem acompanha ao vivo recebe a linha com os números longos cobertos.
+//! Quem acompanha ao vivo recebe a linha com senha, certificado, CPF e cartão cobertos.
 
 use crate::{
     automation_log, copies,
@@ -275,6 +275,9 @@ pub struct Finding {
     pub rule: String,
     /// De que tabela, ou o texto do desconhecido.
     pub subject: String,
+    /// A última linha do desconhecido, como saiu: sem o número, o código de um erro não diz nada.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample: Option<String>,
     pub count: u32,
     /// No relógio do posto, como o registro escreve.
     pub first_at: String,
@@ -911,17 +914,25 @@ fn note(
     let rule = catalog.rules.iter().find(|r| matches(r, part, folded));
     // A regra vem antes do ruído: o banco avisa de coisa grave em linha que parece rotina.
     let already = ["already exist"].iter().any(|w| folded.contains(w));
-    let (rule, subject) = match rule {
-        Some(rule) if !already => (rule.id.clone(), quoted(line)),
-        _ if already || has(&catalog.ignore) || stamp(line).is_none() || !has(&catalog.suspect) => {
+    let routine = is_routine(part, folded);
+    let (rule, subject, sample) = match rule {
+        Some(rule) if !already && routine => (rule.id.clone(), String::new(), None),
+        Some(rule) if !already => (rule.id.clone(), quoted(line), None),
+        _ if already
+            || routine
+            || has(&catalog.ignore)
+            || stamp(line).is_none()
+            || !has(&catalog.suspect) =>
+        {
             return
         }
-        _ => ("unknown".to_owned(), shape(line)),
+        _ => ("unknown".to_owned(), shape(line), Some(sample(line))),
     };
     if let Some(found) = findings
         .iter_mut()
         .find(|f| f.part == part && f.rule == rule && f.subject == subject)
     {
+        found.sample = sample;
         // O mesmo erro sai em duas ou três linhas no mesmo segundo.
         if found.last_at != at {
             found.count += 1;
@@ -932,11 +943,17 @@ fn note(
             part,
             rule,
             subject,
+            sample,
             count: 1,
             first_at: at.to_owned(),
             last_at: at.to_owned(),
         });
     }
+}
+
+/// O Pay escreve nestas linhas tudo o que entra e sai, com dado de gente. Delas só sai o nome da regra.
+fn is_routine(part: &str, folded: &str) -> bool {
+    part == "pay" && matches!(folded.split_whitespace().nth(1), Some("debug" | "trace"))
 }
 
 /// `2026-12-30 18:00:30`, no começo da linha.
@@ -1028,16 +1045,25 @@ fn quoted(line: &str) -> String {
     }
 }
 
+/// O que a linha diz, sem a hora e sem o corpo da mensagem, que pode ter dado de cliente.
+fn told(line: &str) -> &str {
+    let text = line
+        .get(19..)
+        .unwrap_or("")
+        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ':' | '-' | ' '));
+    let body = ["{", "[\"", "<?xml", "<NFe"]
+        .iter()
+        .filter_map(|start| text.find(start))
+        .min();
+    // A chave fica, para se ver que havia mais.
+    body.map_or(text, |at| &text[..=at])
+}
+
 /// O desconhecido, sem o que muda de uma vez para outra: números e o que está entre aspas simples.
 fn shape(line: &str) -> String {
     let mut out = String::new();
     let mut inside = false;
-    for c in line
-        .get(19..)
-        .unwrap_or("")
-        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ':' | '-' | ' '))
-        .chars()
-    {
+    for c in told(line).chars() {
         if c == '\'' {
             inside = !inside;
             out.push('\'');
@@ -1056,6 +1082,17 @@ fn shape(line: &str) -> String {
     secrets(&out).trim().to_owned()
 }
 
+/// A mesma linha como saiu. Cobre antes de cortar: um segredo pela metade não se reconhece.
+fn sample(line: &str) -> String {
+    let covered = personal(&secrets(told(line)));
+    covered
+        .chars()
+        .take(300)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 /// Os instaladores da Quality. Enquanto um roda, serviço parado é o esperado, e ninguém o religa.
 pub fn is_installer(program: &str) -> bool {
     let name: String = program
@@ -1068,7 +1105,8 @@ pub fn is_installer(program: &str) -> bool {
         .any(|start| name.starts_with(start))
 }
 
-/// Para acompanhar ao vivo: CPF, cartão, chave de nota e senha ficam cobertos.
+/// Para acompanhar ao vivo. Número comum passa: código de erro, endereço, nota, IP e valor são o que
+/// explica o problema. Ficam cobertos segredo, certificado, CPF e cartão.
 fn cover(line: &str) -> String {
     let (when, rest) = match stamp(line) {
         Some(when) => (when, &line[19..]),
@@ -1076,31 +1114,105 @@ fn cover(line: &str) -> String {
     };
     let rest = match rest.find("<?xml").or_else(|| rest.find("<NFe")) {
         Some(at) => format!("{}[nota]", &rest[..at]),
-        None => rest.chars().take(600).collect(),
+        None => rest.to_owned(),
     };
-    let rest = hide_code(&rest);
-    let mut out = String::with_capacity(rest.len());
-    let mut digits = String::new();
-    let flush = |digits: &mut String, out: &mut String| {
-        let n = digits.bytes().filter(u8::is_ascii_digit).count();
-        if n >= 6 {
-            out.push_str("######");
-        } else {
-            out.push_str(digits);
-        }
-        digits.clear();
-    };
-    for c in rest.chars() {
-        // CPF e CNPJ vêm com ponto, traço e barra no meio.
-        if c.is_ascii_digit() || (!digits.is_empty() && matches!(c, '.' | '-' | '/')) {
-            digits.push(c);
-        } else {
-            flush(&mut digits, &mut out);
-            out.push(c);
-        }
+    let covered = personal(&secrets(&rest));
+    format!("{when}{}", covered.chars().take(600).collect::<String>())
+}
+
+/// CPF e cartão, pelo nome que vem antes ou pelo próprio formato.
+fn personal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        let (before, from) = rest.split_at(start);
+        out.push_str(before);
+        let end = number_end(from);
+        let (number, after) = from.split_at(end);
+        // Grudado em letra é código, como C0000006.
+        let glued = out.ends_with(|c: char| c.is_alphanumeric())
+            || after.starts_with(|c: char| c.is_alphanumeric());
+        let hide = !glued && is_personal(&out, number);
+        out.push_str(if hide { "######" } else { number });
+        rest = after;
     }
-    flush(&mut digits, &mut out);
-    format!("{when}{}", secrets(&out))
+    out.push_str(rest);
+    out
+}
+
+/// Até onde vai o número, com o ponto, o traço ou o espaço de quem escreve CPF e cartão.
+fn number_end(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let run = |from: usize| {
+        bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
+    // 000.000.000-00
+    if bytes.len() >= 14
+        && [run(0), run(4), run(8), run(12)] == [3, 3, 3, 2]
+        && (bytes[3], bytes[7], bytes[11]) == (b'.', b'.', b'-')
+    {
+        return 14;
+    }
+    // 0000 0000 0000 0000
+    if bytes.len() >= 19
+        && [0, 5, 10, 15].iter().all(|at| run(*at) == 4)
+        && matches!(bytes[4], b' ' | b'-')
+        && bytes[9] == bytes[4]
+        && bytes[14] == bytes[4]
+    {
+        return 19;
+    }
+    run(0)
+}
+
+fn is_personal(before: &str, number: &str) -> bool {
+    let digits: Vec<u32> = number.chars().filter_map(|c| c.to_digit(10)).collect();
+    if number.len() == 14 && number.contains('.') {
+        return true;
+    }
+    // O nome do campo, colado no valor.
+    let name =
+        before.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '=' | ':' | '>' | ' ' | '['));
+    let last = name.char_indices().rev().nth(5).map_or(0, |(at, _)| at);
+    let named = name[last..].to_lowercase();
+    match digits.len() {
+        1..=5 => false,
+        // CNPJ, de empresa, tem 14.
+        n if n <= 11 && named.ends_with("cpf") => true,
+        n if n <= 19 && (named.ends_with("cartao") || named.ends_with("cartão")) => true,
+        11 => is_cpf(&digits),
+        15..=19 => matches!(digits[0], 2..=6) && luhn(&digits),
+        _ => false,
+    }
+}
+
+fn is_cpf(digits: &[u32]) -> bool {
+    let check = |n: usize| {
+        let sum: u32 = digits[..n]
+            .iter()
+            .zip((2..=n as u32 + 1).rev())
+            .map(|(d, weight)| d * weight)
+            .sum();
+        sum * 10 % 11 % 10
+    };
+    digits.iter().any(|d| *d != digits[0]) && check(9) == digits[9] && check(10) == digits[10]
+}
+
+/// A conta que todo número de cartão fecha.
+fn luhn(digits: &[u32]) -> bool {
+    let sum: u32 = digits
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, d)| match d * (1 + i as u32 % 2) {
+            twice if twice > 9 => twice - 9,
+            value => value,
+        })
+        .sum();
+    sum % 10 == 0
 }
 
 const HIDDEN: &str = "[código escondido]";
@@ -1118,7 +1230,9 @@ fn hide_code(text: &str) -> String {
             run.push(c);
             continue;
         }
-        out.push_str(if run.len() >= 48 { HIDDEN } else { &run });
+        // Só algarismo é número comum, como a linha de um boleto.
+        let code = run.len() >= 48 && !run.bytes().all(|b| b.is_ascii_digit());
+        out.push_str(if code { HIDDEN } else { &run });
         run.clear();
         out.push(c);
     }
@@ -1148,7 +1262,7 @@ fn secrets(text: &str) -> String {
         .and_then(|_| folded.find("values"))
     {
         let columns = &folded[..at];
-        if ["senha", "password", "token", "secret"]
+        if ["senha", "password", "token", "secret", "_csc"]
             .iter()
             .any(|word| columns.contains(word))
         {
@@ -1156,14 +1270,24 @@ fn secrets(text: &str) -> String {
             out.push_str(" ***");
         }
     }
+    // `bearer` antes de `authorization`: senão o que se cobre é a palavra, e a chave fica à vista.
     for word in [
         "senha",
         "password",
         "passwd",
+        "bearer",
+        "basic",
         "token",
         "secret",
         "authorization",
-        "bearer",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "csc",
+        // Como a chave se chama no cadastro do PDV, com ou sem cedilha.
+        "a do contribuinte",
     ] {
         let mut from = 0;
         while let Some(found) = out
@@ -1172,9 +1296,13 @@ fn secrets(text: &str) -> String {
         {
             let start = from + found + word.len();
             let value = out[start..]
-                .find(|c: char| !matches!(c, '"' | '\'' | '=' | ':' | ' ' | '>'))
+                .find(|c: char| !matches!(c, '"' | '\'' | '=' | ':' | ' ' | '>' | ')' | ']'))
                 .map(|i| start + i);
-            let Some(value) = value.filter(|v| *v > start) else {
+            // "CSC não configurado" é o erro, e não o valor.
+            let loose = matches!(word, "csc" | "basic" | "a do contribuinte")
+                && out[start..value.unwrap_or(start)].trim().is_empty()
+                && !(word == "basic" && is_credential(&out[value.unwrap_or(start)..]));
+            let Some(value) = value.filter(|v| *v > start && !loose) else {
                 from = start;
                 continue;
             };
@@ -1196,6 +1324,13 @@ fn secrets(text: &str) -> String {
         }
     }
     out
+}
+
+/// Usuário e senha em base64, como vão em `Authorization: Basic`.
+fn is_credential(text: &str) -> bool {
+    let run = text.chars().take_while(|c| is_code(*c)).count();
+    run >= 8
+        && text[..run].contains(|c: char| c.is_ascii_digit() || c.is_ascii_uppercase() || c == '=')
 }
 
 /// Os lugares em que um programa pode gravar, cada um lido de onde parou. Lugar que não cresce não diz
@@ -1694,6 +1829,114 @@ mod tests {
             report.findings[0].subject,
             "Falha nova do cliente '' cpf # senha=***"
         );
+        assert_eq!(
+            report.findings[0].sample.as_deref(),
+            Some("Falha nova do cliente 'MARIA' cpf ###### senha=***")
+        );
+    }
+
+    #[test]
+    fn o_desconhecido_leva_a_ultima_linha_com_os_numeros_e_sem_o_corpo() {
+        let mut w = watcher("exemplo");
+        let now = Instant::now();
+        w.look(now);
+        for line in [
+            "2026-12-30 18:00:01.000 Excecao: External exception C0000005",
+            "2026-12-30 18:00:02.000 Excecao: External exception C0000006",
+            "2026-12-30 18:00:03.000 Erro novo 7:{\"nome\":\"MARIA\"}",
+        ] {
+            write(&w, LOG, format!("{line}\r\n").as_bytes());
+        }
+        let found = w.look(now).unwrap().findings;
+        let told: Vec<_> = found
+            .iter()
+            .map(|f| (f.subject.as_str(), f.sample.as_deref().unwrap(), f.count))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (
+                    "Excecao: External exception C#",
+                    "Excecao: External exception C0000006",
+                    2
+                ),
+                ("Erro novo #:{", "Erro novo 7:{", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn linha_de_rotina_do_pay_so_diz_o_nome_da_regra() {
+        let note = |line: &str| {
+            let mut findings = vec![];
+            let catalog = Catalog {
+                rules: vec![Rule {
+                    id: "card".into(),
+                    parts: vec![],
+                    all: vec!["nao.encontrada".into()],
+                    none: vec![],
+                }],
+                suspect: vec!["exception".into()],
+                ..Catalog::default()
+            };
+            note(&mut findings, &catalog, "pay", line, &fold(line), "");
+            findings.pop()
+        };
+        let at = "2026-12-30T18:00:01.000-03:00";
+        assert!(note(&format!("{at} TRACE 1 --- Exception [\"MARIA\"]")).is_none());
+        assert!(note(&format!("{at} DEBUG 1 --- Exception")).is_none());
+        let known = note(&format!("{at} DEBUG 1 --- \"a_b\" nao.encontrada")).unwrap();
+        assert_eq!((known.rule.as_str(), known.subject.as_str()), ("card", ""));
+        let error = note(&format!("{at} ERROR 1 --- Exception em DEBUG")).unwrap();
+        assert_eq!(error.rule, "unknown");
+    }
+
+    #[test]
+    fn numero_comum_aparece() {
+        for line in [
+            "External exception C0000006",
+            "External exception C000001D",
+            "External exception C0000005",
+            "Access violation at address 00C40912. Read of address 00000000",
+            "Nota 000123456 serie 12 valor 1234567,89",
+            "Chave 26270112345678000199650010001234561001234567",
+            "Servidor 192.168.100.200:5432, erro 12002",
+            "CNPJ 12.345.678/0001-95 e 12345678000195",
+            "Boleto 846700000017435900240209024050002435842210108119",
+            "CSC nao configurado!",
+            "codcartao_nao_cadastrado 1234567",
+        ] {
+            assert_eq!(cover(line), line);
+        }
+    }
+
+    #[test]
+    fn cpf_cartao_e_chave_de_servico_ficam_cobertos() {
+        for (line, covered) in [
+            ("cliente 529.982.247-25 pagou", "cliente ###### pagou"),
+            ("cliente 52998224725 pagou", "cliente ###### pagou"),
+            (
+                "\"cli_ds_cpf\":\"11122233344\"",
+                "\"cli_ds_cpf\":\"######\"",
+            ),
+            ("<CPF>11122233344</CPF>", "<CPF>######</CPF>"),
+            ("lido 4111111111111111.", "lido ######."),
+            ("lido 4111 1111 1111 1111 ok", "lido ###### ok"),
+            ("CSC: ABC-123", "CSC: ***"),
+            (
+                "[NFCE - CSC(Codigo de Seguranca do Contribuinte)] = ABC123",
+                "[NFCE - CSC(Codigo de Seguranca do Contribuinte)] = ***",
+            ),
+            ("api_key=abc123 fim", "api_key=*** fim"),
+            ("Authorization: Bearer abc.def", "Authorization: *** ***"),
+            (
+                "Authorization: Basic dXN1YXJpbw==",
+                "Authorization: *** ***",
+            ),
+        ] {
+            assert_eq!(cover(line), covered);
+            assert!(!sample(&format!("2026-12-30 18:00:00.000 {line}")).contains("1122233"));
+        }
     }
 
     #[test]
