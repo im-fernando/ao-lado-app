@@ -185,7 +185,13 @@ fn maintain() {
         #[cfg(windows)]
         {
             let station = Box::new(crate::ao_lado_station::WebPosto::new());
+            let wire = crate::ao_lado_network::WindowsWire {
+                calls: Config::get_rendezvous_server,
+                screen: relay_server,
+                registered: is_registered,
+            };
             maintenance = maintenance
+                .inspecting(std::sync::Arc::new(wire))
                 .watching(station)
                 .tuning(Box::new(crate::ao_lado_tune::WindowsTuner))
                 .printing(Box::new(crate::ao_lado_printer::WindowsPrinters))
@@ -198,6 +204,24 @@ fn maintain() {
             std::thread::sleep(Duration::from_secs(1));
         }
     });
+}
+
+/// O mesmo caminho que o motor escolhe: o repasse escrito, ou a porta seguinte à do servidor.
+#[cfg(windows)]
+fn relay_server() -> String {
+    match Config::get_option("relay-server") {
+        relay if relay.is_empty() => crate::increase_port(Config::get_rendezvous_server(), 1),
+        relay => crate::check_port(relay, config::RELAY_PORT),
+    }
+}
+
+/// O servidor de conexão responde a este computador. Zero é ainda não saber.
+#[cfg(windows)]
+fn is_registered() -> Option<bool> {
+    match config::get_online_state() {
+        0 => None,
+        state => Some(state > 0),
+    }
 }
 
 /// Os endereços que levam a algum lugar: placa virtual sem saída só confunde.
