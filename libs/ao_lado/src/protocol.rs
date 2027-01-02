@@ -182,6 +182,9 @@ pub enum Beat {
     Ok {
         now: u64,
         end: Vec<String>,
+        /// A rede daqui bloqueia o acesso, e estes são os encontros marcados no repasse do site.
+        /// `None`: não está bloqueado, ou o servidor não conhece este caminho.
+        backup: Option<Vec<String>>,
     },
     /// O computador foi removido, ou outro aparelho tomou o lugar dele.
     Unknown,
@@ -189,25 +192,52 @@ pub enum Beat {
     Unavailable,
 }
 
-pub fn heartbeat(transport: &impl Transport, registration: &Registration, open: &[String]) -> Beat {
+/// `identity`: a chave pública com que o motor assina quem é, em base64.
+pub fn heartbeat(
+    transport: &impl Transport,
+    registration: &Registration,
+    open: &[String],
+    identity: &str,
+) -> Beat {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Body {
         now: u64,
         end_access_ids: Vec<String>,
+        backup: Option<Vec<String>>,
     }
-    let body = json!({ "openAccessIds": open }).to_string();
+    let body = json!({ "openAccessIds": open, "identity": identity }).to_string();
     match transport.send(&device_request(registration, "heartbeat", body)) {
         Ok(reply) if reply.status == 200 => match serde_json::from_str::<Body>(&reply.body) {
             Ok(b) => Beat::Ok {
                 now: b.now,
                 end: b.end_access_ids,
+                backup: b
+                    .backup
+                    .map(|codes| codes.into_iter().filter(|c| is_meeting(c)).collect()),
             },
             Err(_) => Beat::Unavailable,
         },
         Ok(reply) if reply.status == 401 => Beat::Unknown,
         _ => Beat::Unavailable,
     }
+}
+
+/// O motor recusa outro formato, e isto vai para dentro de uma mensagem dele.
+fn is_meeting(code: &str) -> bool {
+    (16..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// O repasse pelo endereço do site, que é o mesmo da API. Sai do registro, e nunca da ordem: quem manda a
+/// ordem não escolhe para onde este computador liga.
+pub fn backup_relay(registration: &Registration) -> Option<String> {
+    let (scheme, rest) = match registration.api.split_once("://")? {
+        ("https", rest) => ("wss", rest),
+        ("http", rest) => ("ws", rest),
+        _ => return None,
+    };
+    let host = rest.split('/').next().filter(|h| !h.is_empty())?;
+    Some(format!("{scheme}://{host}/ws/relay"))
 }
 
 /// O sistema está desligando. Uma tentativa só: não há tempo para outra.
@@ -343,10 +373,11 @@ mod tests {
     fn batida_separa_computador_removido_de_rede_fora() {
         let ok = Fake::new(200, r#"{"now":1800000000,"endAccessIds":["a"]}"#);
         assert_eq!(
-            heartbeat(&ok, &registration(), &["a".into()]),
+            heartbeat(&ok, &registration(), &["a".into()], "chave"),
             Beat::Ok {
                 now: 1_800_000_000,
-                end: vec!["a".into()]
+                end: vec!["a".into()],
+                backup: None,
             }
         );
         assert_eq!(
@@ -354,15 +385,55 @@ mod tests {
             Some("Device segredo")
         );
         assert_eq!(
-            heartbeat(&Fake::new(401, ""), &registration(), &[]),
+            heartbeat(&Fake::new(401, ""), &registration(), &[], "chave"),
             Beat::Unknown
         );
         let down = Fake(Err("sem rede".into()), RefCell::default());
-        assert_eq!(heartbeat(&down, &registration(), &[]), Beat::Unavailable);
         assert_eq!(
-            heartbeat(&Fake::new(502, ""), &registration(), &[]),
+            heartbeat(&down, &registration(), &[], "chave"),
             Beat::Unavailable
         );
+        assert_eq!(
+            heartbeat(&Fake::new(502, ""), &registration(), &[], "chave"),
+            Beat::Unavailable
+        );
+    }
+
+    #[test]
+    fn encontro_marcado_so_com_codigo_inteiro() {
+        let code = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
+        let body = json!({"now": 1, "endAccessIds": [], "backup": [code, "x", "a b\r\nc-0123456789abcdef"]});
+        let fake = Fake::new(200, &body.to_string());
+        let beat = heartbeat(&fake, &registration(), &[], "chave");
+        let expected = Beat::Ok {
+            now: 1,
+            end: vec![],
+            backup: Some(vec![code.into()]),
+        };
+        assert_eq!(beat, expected);
+        assert_eq!(
+            fake.1.borrow()[0].body,
+            r#"{"identity":"chave","openAccessIds":[]}"#
+        );
+    }
+
+    #[test]
+    fn o_repasse_de_reserva_e_o_do_site() {
+        let at = |api: &str| {
+            backup_relay(&Registration {
+                api: api.into(),
+                ..registration()
+            })
+        };
+        assert_eq!(
+            at("https://api.test").as_deref(),
+            Some("wss://api.test/ws/relay")
+        );
+        assert_eq!(
+            at("http://localhost:3350/x").as_deref(),
+            Some("ws://localhost:3350/ws/relay")
+        );
+        assert_eq!(at("api.test"), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::{
     access::Grant,
     clock::ServerClock,
     device::{self, Enrollment, Registration},
-    protocol::{heartbeat, report, Beat, Event, Transport},
+    protocol::{backup_relay, heartbeat, report, Beat, Event, Transport},
     ticket::TicketGate,
 };
 use std::{
@@ -18,7 +18,16 @@ use std::{
 const IDLE_BEAT: Duration = Duration::from_secs(30);
 /// Com alguém dentro bate mais vezes: é por aqui que chega a ordem de tirar a pessoa.
 const BUSY_BEAT: Duration = Duration::from_secs(5);
+/// A tela e os arquivos de umas poucas pessoas. Além disto, a resposta está errada.
+const MAX_MEETINGS: usize = 8;
 const MAX_PENDING_EVENTS: usize = 1000;
+
+/// Um encontro no repasse do site, para quem não consegue entrar pelo caminho normal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Meeting {
+    pub relay: String,
+    pub code: String,
+}
 
 type Closer = Box<dyn Fn() + Send>;
 
@@ -31,6 +40,8 @@ struct State {
     open: HashMap<String, Closer>,
     events: VecDeque<(String, Event)>,
     last_beat: Option<Instant>,
+    /// A rede daqui bloqueia o acesso: a ordem de abrir pelo outro lado chega na batida, e não espera 30 s.
+    blocked: bool,
 }
 
 #[derive(Clone)]
@@ -103,15 +114,15 @@ impl Host {
     }
 
     /// Uma volta do trabalho de fundo. Chame a cada segundo, fora do caminho da conexão: espera a
-    /// rede.
-    pub fn tick(&self, transport: &impl Transport) {
+    /// rede. Devolve os encontros a que este computador precisa ir agora, cada um uma vez.
+    pub fn tick(&self, transport: &impl Transport, identity: &str) -> Vec<Meeting> {
         let Enrollment::Registered(registration) = device::load(&self.path) else {
-            return;
+            return vec![];
         };
         self.follow(&registration);
         // Avisos antes da batida: entrar precisa constar antes de perguntar se continua valendo.
         self.flush(transport, &registration);
-        self.beat(transport, &registration);
+        self.beat(transport, &registration, identity)
     }
 
     fn follow(&self, registration: &Registration) {
@@ -144,25 +155,31 @@ impl Host {
         }
     }
 
-    fn beat(&self, transport: &impl Transport, registration: &Registration) {
+    fn beat(
+        &self,
+        transport: &impl Transport,
+        registration: &Registration,
+        identity: &str,
+    ) -> Vec<Meeting> {
         let open: Vec<String> = {
             let mut state = self.state();
-            let every = if state.open.is_empty() {
+            let every = if state.open.is_empty() && !state.blocked {
                 IDLE_BEAT
             } else {
                 BUSY_BEAT
             };
             if state.last_beat.is_some_and(|at| at.elapsed() < every) {
-                return;
+                return vec![];
             }
             state.last_beat = Some(Instant::now());
             // O limite da API por batida.
             state.open.keys().take(50).cloned().collect()
         };
-        let beat = heartbeat(transport, registration, &open);
+        let beat = heartbeat(transport, registration, &open, identity);
         let mut state = self.state();
+        state.blocked = false;
         match beat {
-            Beat::Ok { now, end } => {
+            Beat::Ok { now, end, backup } => {
                 state.clock = Some(ServerClock::new(now));
                 state.gate.get_or_insert_with(|| TicketGate::new(now));
                 for id in end {
@@ -170,6 +187,17 @@ impl Host {
                         close();
                     }
                 }
+                state.blocked = backup.is_some();
+                let relay = backup_relay(registration);
+                return relay.map_or(vec![], |relay| {
+                    let codes = backup.into_iter().flatten().take(MAX_MEETINGS);
+                    codes
+                        .map(|code| Meeting {
+                            relay: relay.clone(),
+                            code,
+                        })
+                        .collect()
+                });
             }
             Beat::Unknown => {
                 for close in state.open.values() {
@@ -178,6 +206,7 @@ impl Host {
             }
             Beat::Unavailable => {}
         }
+        vec![]
     }
 }
 
@@ -302,7 +331,7 @@ mod tests {
         assert!(pc.0.requires_ticket());
         assert!(pc.0.admit("").is_err());
         assert!(pc.0.admit(pc.2["ticket"].as_str().unwrap()).is_err());
-        pc.0.tick(&Api::ending(&[], pc.issued()));
+        pc.0.tick(&Api::ending(&[], pc.issued()), "chave");
         assert!(pc.0.admit(pc.2["ticket"].as_str().unwrap()).is_ok());
         assert!(pc.0.admit(pc.2["ticket"].as_str().unwrap()).is_err());
     }
@@ -315,41 +344,73 @@ mod tests {
     #[test]
     fn a_api_tira_a_pessoa_na_batida() {
         let pc = Pc::new("tira");
-        pc.0.tick(&Api::ending(&[], pc.issued()));
+        pc.0.tick(&Api::ending(&[], pc.issued()), "chave");
         let (grant, closed, _open) = pc.enter();
-        pc.0.tick(&Api::ending(&[&grant.access_id], pc.issued()));
+        pc.0.tick(&Api::ending(&[&grant.access_id], pc.issued()), "chave");
         assert_eq!(closed.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn computador_removido_derruba_quem_esta_dentro_e_rede_fora_nao() {
         let pc = Pc::new("removido");
-        pc.0.tick(&Api::ending(&[], pc.issued()));
+        pc.0.tick(&Api::ending(&[], pc.issued()), "chave");
         let (_, closed, _open) = pc.enter();
         let api = Api::default();
         *api.down.lock().unwrap() = true;
-        pc.0.tick(&api);
+        pc.0.tick(&api, "chave");
         assert_eq!(closed.load(Ordering::SeqCst), 0);
         *api.down.lock().unwrap() = false;
         *api.beat.lock().unwrap() = (401, String::new());
         pc.0.state().last_beat = None;
-        pc.0.tick(&api);
+        pc.0.tick(&api, "chave");
         assert_eq!(closed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bloqueado_bate_mais_vezes_e_vai_ao_encontro_uma_vez() {
+        let pc = Pc::new("encontro");
+        let code = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
+        let answer = |backup: serde_json::Value| {
+            let body = serde_json::json!({ "now": 1, "endAccessIds": [], "backup": backup });
+            Api {
+                beat: Mutex::new((200, body.to_string())),
+                ..Api::default()
+            }
+        };
+        let late = |seconds| {
+            pc.0.state().last_beat = Instant::now().checked_sub(Duration::from_secs(seconds));
+        };
+        assert_eq!(
+            pc.0.tick(&answer(serde_json::json!([code])), "chave"),
+            [Meeting {
+                relay: "wss://api.test/ws/relay".into(),
+                code: code.into()
+            }]
+        );
+        let again = answer(serde_json::json!([code]));
+        assert_eq!(pc.0.tick(&again, "chave"), []);
+        late(6);
+        assert_eq!(pc.0.tick(&again, "chave").len(), 1);
+        // Desbloqueou, ou o servidor não conhece o caminho: volta a ser como sempre foi.
+        late(6);
+        assert_eq!(pc.0.tick(&Api::ending(&[], 1), "chave"), []);
+        late(6);
+        assert_eq!(pc.0.tick(&again, "chave"), []);
     }
 
     #[test]
     fn avisos_esperam_a_rede_e_saem_na_ordem() {
         let pc = Pc::new("avisos");
-        pc.0.tick(&Api::ending(&[], pc.issued()));
+        pc.0.tick(&Api::ending(&[], pc.issued()), "chave");
         let (_, _, mut open) = pc.enter();
         open.report(Event::ScreenHidden);
         open.interrupted_locally();
         drop(open);
         let api = Api::ending(&[], pc.issued());
         *api.down.lock().unwrap() = true;
-        pc.0.tick(&api);
+        pc.0.tick(&api, "chave");
         *api.down.lock().unwrap() = false;
-        pc.0.tick(&api);
+        pc.0.tick(&api, "chave");
         let seen = api.seen.lock().unwrap();
         assert_eq!(
             *seen,

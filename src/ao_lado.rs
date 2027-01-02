@@ -134,7 +134,10 @@ pub fn start() {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             maintain();
             loop {
-                HOST.tick(&http);
+                let identity = crate::encode64(Config::get_key_pair().1);
+                for meeting in HOST.tick(&http, &identity) {
+                    crate::ao_lado_backup::attend(meeting);
+                }
                 std::thread::sleep(Duration::from_secs(1));
             }
         });

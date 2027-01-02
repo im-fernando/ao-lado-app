@@ -12,9 +12,13 @@ import {
 } from './gerado/rendezvous_pb';
 import { AWAY } from './motivo';
 
+/** O encontro marcado no repasse quando a rede de lá não deixa o servidor chamar o computador. */
+export type Backup = { /** Vale uma vez. */ code: string; /** A chave com que o computador assina quem é. */ identity: string };
 export type Server = { rendezvous: string; relay: string; key: string };
 
 const TIMEOUT = 18_000;
+/** O computador de lá busca a ordem a cada 5 s. */
+const BACKUP_TIMEOUT = 25_000;
 /** O servidor chama o computador por UDP, e o chamado pode se perder no caminho. */
 const CALLS = [4_000, 6_000, 9_000];
 /** A do motor de que o app parte. O servidor recusa quem não diz a sua. */
@@ -79,6 +83,12 @@ async function insist(server: Server, engineId: string, connType: ConnType) {
   throw new Silence();
 }
 
+/** Pelo servidor de encontro, que chama o computador e assina a chave dele. */
+async function called(server: Server, engineId: string, connType: ConnType) {
+  const { uuid, identity } = await insist(server, engineId, connType);
+  return { uuid, signKey: openIdentity(identity, fromBase64(server.key), engineId).pk };
+}
+
 export class Link {
   constructor(
     private readonly channel: Channel,
@@ -104,10 +114,13 @@ export async function connect(
   server: Server,
   engineId: string,
   connType = ConnType.DEFAULT_CONN,
+  backup?: Backup,
 ): Promise<Link> {
   await ready();
-  const { uuid, identity } = await insist(server, engineId, connType);
-  const signKey = openIdentity(identity, fromBase64(server.key), engineId).pk;
+  const { uuid, signKey } = backup
+    ? // Quem garante a chave aqui é a API, que a ouviu do próprio computador. O repasse não a escolhe.
+      { uuid: backup.code, signKey: fromBase64(backup.identity) }
+    : await called(server, engineId, connType);
   const channel = await Channel.open(server.relay, TIMEOUT);
   try {
     channel.send(
@@ -116,7 +129,7 @@ export async function connect(
         value: { id: engineId, uuid, licenceKey: server.key, connType },
       }),
     );
-    const { union } = fromBinary(MessageSchema, await channel.next(TIMEOUT));
+    const { union } = fromBinary(MessageSchema, await channel.next(backup ? BACKUP_TIMEOUT : TIMEOUT));
     if (union.case !== 'signedId') throw new Error('O computador não se identificou.');
     const { answer, cipher } = agree(openIdentity(union.value.id, signKey, engineId));
     channel.send(

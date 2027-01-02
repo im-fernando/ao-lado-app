@@ -324,6 +324,7 @@ impl RendezvousMediator {
         // Sem atualização automática: a do RustDesk trocaria o Ao Lado pelo RustDesk original.
         check_zombie();
         let server = new_server();
+        crate::ao_lado_backup::serve(server.clone());
         if config::option2bool("stop-service", &Config::get_option("stop-service")) {
             crate::test_rendezvous_server();
         }

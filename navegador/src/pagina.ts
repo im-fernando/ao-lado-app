@@ -25,6 +25,7 @@ import { FilePanel } from './painel';
 import { Pointer } from './ponteiro';
 import { Privacy } from './privacidade';
 import { Frame } from './quadro';
+import { SecondTry } from './reserva';
 import { bestResolution, inWords, type Size, sameSize, thisMonitor } from './resolucao';
 import { type End, type Entry, Session } from './sessao';
 import { SHORTCUTS } from './teclas';
@@ -212,8 +213,9 @@ function warn(text: string) {
   }, 10_000);
 }
 
-const askFor = (purpose: Purpose) =>
-  window.parent.postMessage({ type: 'ask', purpose }, location.origin);
+const askFor = (purpose: Purpose, backup: boolean) =>
+  window.parent.postMessage({ type: 'ask', purpose, ...(backup && { backup }) }, location.origin);
+const way = new SecondTry<End>((backup) => askFor('screen', backup));
 const rights = () => ({
   send: capabilities.includes('send-files'),
   take: capabilities.includes('take-files'),
@@ -221,7 +223,7 @@ const rights = () => ({
 
 const files = new FilePanel(
   find('panel'),
-  () => askFor('files'),
+  (backup) => askFor('files', backup),
   onlyFiles
     ? undefined
     : () => {
@@ -243,7 +245,7 @@ const bar = new Bar(
 );
 
 const waiting = new Waiting({
-  onTry: () => askFor('screen'),
+  onTry: () => way.start(),
   onTick: (seconds) => {
     const time = seconds < 60 ? `${seconds} s` : elapsed(seconds * 1_000);
     find('waiting').textContent =
@@ -725,7 +727,10 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
   document.title = `${computer} · Ao Lado`;
   files.allow(rights());
   if (message.purpose === 'files') return files.enter(server, message);
+  const failure = way.granted(message.backup !== undefined);
+  if (failure) return ended(failure);
   leaveSession();
+  if (message.backup) cover('Entrando pelo caminho de reserva…', waiting.on);
   const opened = new Session(canvas, {
     onReady: () => {
       if (waiting.on) {
@@ -788,7 +793,10 @@ function enter(message: Extract<FromSite, { type: 'enter' }>) {
       if (sound instanceof Uint8Array) speaker.hear(sound);
       else speaker.tune(sound);
     },
-    onEnd: ended,
+    onEnd: (end) => {
+      const shown = end.unreached ? way.missed(end) : end;
+      if (shown) ended(shown);
+    },
   });
   opened.screen.onPicture = () => recording.touch();
   session = opened;
@@ -821,7 +829,7 @@ function ended({ reason, dropped }: End) {
   if (dropped && wait !== undefined) {
     retries += 1;
     cover('A conexão caiu. Entrando de novo…');
-    setTimeout(() => askFor('screen'), wait);
+    setTimeout(() => way.start(), wait);
     return;
   }
   if (isAway(reason)) {
@@ -845,6 +853,8 @@ window.addEventListener('message', (event: MessageEvent<FromSite>) => {
   else if (event.data.type !== 'refused') return;
   else if (event.data.purpose === 'files') files.refused(event.data.message);
   else {
+    const failure = way.refused();
+    if (failure) return ended(failure);
     waiting.stop();
     cover(event.data.message, true);
   }
@@ -873,7 +883,7 @@ find('again').onclick = () => {
   if (waiting.on) return waiting.tryNow();
   retries = 0;
   cover('Entrando…');
-  askFor('screen');
+  way.start();
 };
 
 function goFull() {
@@ -952,4 +962,4 @@ if (onlyFiles) {
   files.show();
 } else if (!(await canDecode())) {
   cover('Este navegador não consegue mostrar a tela. Use o Chrome ou o Edge atualizados.', false);
-} else askFor('screen');
+} else way.start();
