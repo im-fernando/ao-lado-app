@@ -12,12 +12,13 @@ use crate::{
     device::{self, Enrollment, Registration},
     files, hub_cards,
     network::{self, Inspector},
-    prepare, printer,
+    old_logs, prepare, printer,
     protocol::{device_request, Transport},
     repair,
     station::{Orders, Report, Station, Watcher},
     tune::{self, Tuner},
     update::{Installer, Offer, Updates},
+    weekly::{self, Busy, Restarter, Weekly, CALM},
     zone::{self, Attempt, Expected, Hour, Verdict},
 };
 use ring::digest;
@@ -376,9 +377,12 @@ struct Command {
     day: String,
     #[serde(default)]
     pump: String,
+    /// O prazo dos registros antigos, em dias. Na conta podem vir vários.
+    #[serde(default)]
+    days: Vec<i64>,
 }
 
-/// O registro da automação, ou a procura de cópias, na linha dela: leva até um minuto, e o vigia não
+/// O registro da automação, a pasta de registros, ou a procura de cópias, na linha dela: leva até um minuto, e o vigia não
 /// espera.
 struct Reading {
     command_id: String,
@@ -430,6 +434,10 @@ pub struct Maintenance<M> {
     reading: Option<Reading>,
     shelves: Option<Arc<dyn copies::Shelves>>,
     search: Option<Reading>,
+    old_logs: Option<Reading>,
+    weekly: Weekly,
+    /// A hora da API na última conversa, e quando foi.
+    server_time: Option<(i64, Instant)>,
 }
 
 impl<M: Machine> Maintenance<M> {
@@ -465,6 +473,9 @@ impl<M: Machine> Maintenance<M> {
             reading: None,
             shelves: None,
             search: None,
+            old_logs: None,
+            weekly: Weekly::default(),
+            server_time: None,
         }
     }
 
@@ -503,6 +514,12 @@ impl<M: Machine> Maintenance<M> {
     /// Sistema em que se sabe onde procurar cópia do banco.
     pub fn keeping(mut self, shelves: Arc<dyn copies::Shelves>) -> Self {
         self.shelves = Some(shelves);
+        self
+    }
+
+    /// Sistema que se reinicia sem ninguém na frente.
+    pub fn restarting(mut self, system: Arc<dyn Restarter>) -> Self {
+        self.weekly = Weekly::new(system);
         self
     }
 
@@ -545,6 +562,8 @@ impl<M: Machine> Maintenance<M> {
             self.results.clear();
             self.reading = None;
             self.search = None;
+            self.old_logs = None;
+            self.server_time = None;
         }
         let wait = match self.sync(transport, &registration, now) {
             Some(_) if self.fast => FAST,
@@ -579,6 +598,7 @@ impl<M: Machine> Maintenance<M> {
             .is_some_and(|at| now.duration_since(at) < DETAILS_EVERY);
         let due = !fresh;
         self.collect_reading();
+        self.turn_weekly(now);
         if let Some(network) = &mut self.network {
             network.turn(now);
         }
@@ -614,6 +634,9 @@ impl<M: Machine> Maintenance<M> {
             return None;
         };
         let took = asked.elapsed();
+        if let Some(server) = answer.now {
+            self.server_time = Some((server, Instant::now()));
+        }
         if let Some(network) = &mut self.network {
             network.heard(now);
         }
@@ -650,10 +673,28 @@ impl<M: Machine> Maintenance<M> {
         self.watched = answer.watched;
         self.fast = answer.fast;
         for command in answer.commands {
-            if matches!(command.kind.as_str(), "read-automation-log" | "copy-look") {
+            if self.weekly.is_leaving(now) {
+                self.results.push(Outcome {
+                    command_id: command.id,
+                    ok: false,
+                    message: "Este computador está reiniciando. Tente daqui a pouco.".to_owned(),
+                    output: None,
+                });
+                continue;
+            }
+            if matches!(
+                command.kind.as_str(),
+                "read-automation-log"
+                    | "copy-look"
+                    | "logs-look"
+                    | "logs-clean"
+                    | "restart-computer"
+            ) {
                 let id = command.id.clone();
                 let started = match command.kind.as_str() {
                     "copy-look" => self.start_search(command.id),
+                    "logs-look" | "logs-clean" => self.start_old_logs(command),
+                    "restart-computer" => self.start_weekly(command.id, now),
                     _ => self.start_reading(command),
                 };
                 if let Err(message) = started {
@@ -768,7 +809,8 @@ impl<M: Machine> Maintenance<M> {
             }
         }
         // Por último: dando certo, este processo é encerrado.
-        if let Some((updates, offer)) = self.updates.as_mut().zip(answer.update) {
+        let near = self.weekly.is_near(now);
+        if let Some((updates, offer)) = self.updates.as_mut().zip(answer.update).filter(|_| !near) {
             let device = format!("Device {}", registration.device_token);
             updates.offered(&registration.api, &device, &offer, now);
         }
@@ -840,8 +882,114 @@ impl<M: Machine> Maintenance<M> {
         Ok(())
     }
 
+    /// Quem manda escolhe o prazo, e mais nada: a pasta e o que é registro são daqui.
+    fn start_old_logs(&mut self, command: Command) -> Result<(), String> {
+        if self.old_logs.is_some() {
+            return Err("Os registros já estão sendo vistos neste computador. Espere.".to_owned());
+        }
+        let shelves = self.shelves.clone().ok_or(ONLY_WINDOWS)?;
+        let root = self.watcher.as_ref().and_then(Watcher::root);
+        let root = root.ok_or("Este computador não tem webPosto.")?;
+        let (server, at) = self
+            .server_time
+            .ok_or("Não deu para conferir a data. Tente de novo.")?;
+        let offset = self.machine.utc_offset();
+        let clock = Clock {
+            now: self.machine.time(),
+            offset,
+        };
+        let server = server + at.elapsed().as_millis() as i64;
+        let when = (old_logs::today(clock, Some(server)), offset);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (send, answer) = channel();
+        let flag = stop.clone();
+        let (cleans, days) = (command.kind == "logs-clean", command.days);
+        std::thread::Builder::new()
+            .name("registros-antigos".to_owned())
+            .spawn(move || {
+                shelves.calm();
+                let text = if cleans {
+                    let limits = old_logs::Limits::to_clean();
+                    match days[..] {
+                        [days] => old_logs::clean(&root, days, when, &limits, &flag)
+                            .map(|done| serde_json::to_string(&done)),
+                        _ => Err("Faltou o prazo.".to_owned()),
+                    }
+                } else {
+                    old_logs::look(&root, &days, when, &old_logs::Limits::to_look(), &flag)
+                        .map(|seen| serde_json::to_string(&seen))
+                };
+                let text = text.and_then(|json| json.map_err(|e| e.to_string()));
+                // Ninguém mais esperando: a resposta se perde com a linha.
+                send.send(text).ok();
+            })
+            .map_err(|_| "Não deu para começar.".to_owned())?;
+        self.old_logs = Some(Reading {
+            command_id: command.id,
+            stop,
+            answer,
+        });
+        Ok(())
+    }
+
+    fn start_weekly(&mut self, command_id: String, now: Instant) -> Result<(), String> {
+        if self.weekly.is_near(now) {
+            return Err("Este computador já vai reiniciar.".to_owned());
+        }
+        if let Some(why) = self.busy(now) {
+            self.told_weekly(command_id, Ok(weekly::Outcome::Busy(why)));
+            return Ok(());
+        }
+        self.weekly.begin(command_id)
+    }
+
+    /// O aviso acabou: reinicia, ou diz por que não.
+    fn turn_weekly(&mut self, now: Instant) {
+        let Some((command_id, reply)) = self.weekly.answered() else {
+            return;
+        };
+        let done = match reply {
+            weekly::Reply::Failed(why) => Err(why),
+            weekly::Reply::Postponed => Ok(weekly::Outcome::Postponed),
+            weekly::Reply::Go => match self.busy(now) {
+                Some(why) => Ok(weekly::Outcome::Busy(why)),
+                None => self.weekly.restart(now),
+            },
+        };
+        self.told_weekly(command_id, done);
+    }
+
+    fn told_weekly(&mut self, command_id: String, done: Result<weekly::Outcome, String>) {
+        let done = done.and_then(|o| serde_json::to_string(&o).map_err(|e| e.to_string()));
+        let (output, message) = match done {
+            Ok(text) => (Some(text), String::new()),
+            Err(message) => (None, message),
+        };
+        self.results.push(Outcome {
+            command_id,
+            ok: output.is_some(),
+            message,
+            output,
+        });
+    }
+
+    fn busy(&mut self, now: Instant) -> Option<Busy> {
+        if self.weekly.is_visited() {
+            return Some(Busy::Visited);
+        }
+        let reading = [&self.reading, &self.search, &self.old_logs];
+        if reading.iter().any(|slot| slot.is_some()) {
+            return Some(Busy::Working);
+        }
+        let watcher = self.watcher.as_mut()?;
+        if watcher.is_updating() {
+            return Some(Busy::Updating);
+        }
+        (watcher.quiet_for(now) < CALM).then_some(Busy::Selling)
+    }
+
     fn collect_reading(&mut self) {
-        for slot in [&mut self.reading, &mut self.search] {
+        for slot in [&mut self.reading, &mut self.search, &mut self.old_logs] {
             self.results.extend(collect(slot));
         }
     }
@@ -1585,6 +1733,196 @@ mod tests {
         assert_eq!(answer(&mut without)["ok"], false);
         let mut linux = maintenance("copia-linux").watching(station());
         assert_eq!(answer(&mut linux)["message"], ONLY_WINDOWS);
+    }
+
+    fn empty() -> PathBuf {
+        std::env::temp_dir().join("ao-lado-posto-vazio")
+    }
+
+    /// Um computador que responde ao aviso o que o teste mandar.
+    #[derive(Default)]
+    struct Shy {
+        reply: std::sync::Mutex<Option<weekly::Reply>>,
+        visited: AtomicBool,
+        restarts: std::sync::atomic::AtomicUsize,
+    }
+    impl Restarter for Shy {
+        fn warn(&self, _: &str, text: &str, wait: Duration) -> weekly::Reply {
+            assert!(text.contains("Cancelar") && wait == weekly::NOTICE);
+            loop {
+                if let Some(reply) = self.reply.lock().unwrap().take() {
+                    return reply;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn is_visited(&self) -> bool {
+            self.visited.load(Ordering::Relaxed)
+        }
+        fn restart(&self) -> Result<(), String> {
+            self.restarts.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Manda reiniciar, deixa `during` mexer com o aviso na tela, e devolve a resposta.
+    fn restart_with(
+        name: &str,
+        reply: weekly::Reply,
+        during: impl Fn(&Shy, &mut Maintenance<Fake>),
+    ) -> (Value, usize, Maintenance<Fake>, Instant) {
+        let shy = Arc::new(Shy::default());
+        let mut m = maintenance(name)
+            .watching(Box::new(Posto(empty())))
+            .restarting(shy.clone());
+        let start = Instant::now();
+        m.tick(&Api::new(&[quiet(false)]), start);
+        let order = json!({ "id": "1", "kind": "restart-computer" });
+        let go = json!({ "watched": false, "commands": [order] });
+        let api = Api::new(&[go, quiet(false)]);
+        let mut at = start + CALM;
+        m.tick(&api, at);
+        assert!(api.sent().iter().all(|s| s["results"] == json!([])));
+        during(&shy, &mut m);
+        *shy.reply.lock().unwrap() = Some(reply);
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(10));
+            at += IDLE;
+            m.tick(&api, at);
+            if let Some(done) = api.sent().iter().find_map(|s| s["results"].get(0)) {
+                return (done.clone(), shy.restarts.load(Ordering::Relaxed), m, at);
+            }
+        }
+        panic!("não respondeu");
+    }
+
+    #[test]
+    fn reinicia_depois_do_aviso_e_nao_comeca_mais_nada() {
+        let (done, restarts, mut m, at) = restart_with("semana", weekly::Reply::Go, |_, _| {});
+        assert_eq!(
+            (&done["commandId"], &done["ok"]),
+            (&json!("1"), &json!(true))
+        );
+        assert_eq!(done["output"], r#"{"state":"going"}"#);
+        assert_eq!(restarts, 1);
+        let order = json!({ "id": "2", "kind": "end-program", "programKey": "x" });
+        let api = Api::new(&[
+            json!({ "watched": false, "commands": [order] }),
+            quiet(false),
+        ]);
+        m.tick(&api, at + IDLE);
+        assert_eq!(api.sent()[1]["results"][0]["ok"], false);
+        assert!(m.machine.ended.is_empty());
+    }
+
+    #[test]
+    fn adiado_ou_com_gente_dentro_nao_reinicia() {
+        let (done, restarts, ..) = restart_with("semana-adia", weekly::Reply::Postponed, |_, _| {});
+        assert_eq!(
+            (done["output"].as_str(), restarts),
+            (Some(r#"{"state":"postponed"}"#), 0)
+        );
+        // Entrou com o aviso já na tela.
+        let (done, restarts, ..) = restart_with("semana-gente", weekly::Reply::Go, |shy, _| {
+            shy.visited.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(
+            (done["output"].as_str(), restarts),
+            (Some(r#"{"state":"busy","why":"visited"}"#), 0)
+        );
+        // Uma leitura começou enquanto isso.
+        let (done, restarts, ..) = restart_with("semana-leitura", weekly::Reply::Go, |_, m| {
+            let (send, answer) = channel();
+            std::mem::forget(send);
+            m.reading = Some(Reading {
+                command_id: "9".into(),
+                stop: Arc::default(),
+                answer,
+            });
+        });
+        assert_eq!(
+            (done["output"].as_str(), restarts),
+            (Some(r#"{"state":"busy","why":"working"}"#), 0)
+        );
+        let why = weekly::Reply::Failed("Não deu para avisar na tela.".into());
+        let (done, restarts, ..) = restart_with("semana-tela", why, |_, _| {});
+        assert_eq!((&done["ok"], restarts), (&json!(false), 0));
+    }
+
+    #[test]
+    fn programa_recem_aberto_ainda_nao_sabe_se_vende() {
+        let mut m = maintenance("semana-cedo")
+            .watching(Box::new(Posto(empty())))
+            .restarting(Arc::new(Shy::default()));
+        let order = json!({ "id": "1", "kind": "restart-computer" });
+        let go = json!({ "watched": false, "commands": [order] });
+        let api = Api::new(&[go.clone(), quiet(false)]);
+        m.tick(&api, Instant::now());
+        let output = &api.sent()[1]["results"][0]["output"];
+        assert_eq!(output, r#"{"state":"busy","why":"selling"}"#);
+        // Linux, ou programa sem isto.
+        let mut other = maintenance("semana-linux").watching(Box::new(Posto(empty())));
+        let start = Instant::now();
+        other.tick(&Api::new(&[quiet(false)]), start);
+        let api = Api::new(&[go, quiet(false)]);
+        other.tick(&api, start + CALM);
+        assert_eq!(api.sent()[1]["results"][0]["ok"], false);
+    }
+
+    #[test]
+    fn registros_antigos_so_com_prazo_e_com_a_data_do_servidor() {
+        let root = std::env::temp_dir().join(format!("ao-lado-m-{}-velhos", std::process::id()));
+        std::fs::create_dir_all(root.join("LOG/PulserWeb")).unwrap();
+        let old = root.join("LOG/PulserWeb/PulserWeb.1.log.zip");
+        let day = 86_400_000;
+        let wrote = |days: i64| {
+            let file = std::fs::File::create(&old).unwrap();
+            let at = Duration::from_millis((days * day) as u64);
+            file.set_modified(std::time::UNIX_EPOCH + at).unwrap();
+        };
+        wrote(20_000);
+        let go = |name: &str, here: i64, order: Value| {
+            let mut m = maintenance(name)
+                .watching(Box::new(Posto(root.clone())))
+                .keeping(Arc::new(OneDisk(root.clone())));
+            m.machine.time = Some(here * day);
+            let said = json!({ "watched": false, "commands": [order], "now": 20_200 * day });
+            let api = Api::new(&[said, quiet(false)]);
+            for _ in 0..200 {
+                m.next = None;
+                m.tick(&api, Instant::now());
+                if let Some(done) = api.sent().iter().find_map(|s| s["results"].get(0)) {
+                    return done.clone();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("não respondeu");
+        };
+        let order = |kind: &str, days: Value| json!({ "id": "1", "kind": kind, "days": days, "path": "/etc" });
+        let seen = go(
+            "velhos-1",
+            20_200,
+            order("logs-look", json!([90, 180, 365])),
+        );
+        let seen: Value = serde_json::from_str(seen["output"].as_str().unwrap()).unwrap();
+        let files: Vec<_> = (0..3).map(|i| seen["spans"][i]["files"].clone()).collect();
+        assert_eq!(files, [json!(1), json!(1), json!(0)]);
+        for days in [json!([]), json!([30]), json!([90, 180])] {
+            assert_eq!(
+                go("velhos-2", 20_200, order("logs-clean", days))["ok"],
+                false
+            );
+        }
+        // O relógio daqui está anos à frente: pela hora do servidor, o arquivo é de ontem.
+        wrote(20_199);
+        let done = go("velhos-3", 22_000, order("logs-clean", json!([90])));
+        assert!(done["output"].as_str().unwrap().contains(r#""files":0"#));
+        assert!(old.exists());
+        wrote(20_000);
+        let done = go("velhos-4", 20_200, order("logs-clean", json!([180])));
+        assert!(done["output"].as_str().unwrap().contains(r#""files":1"#));
+        assert!(!old.exists());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

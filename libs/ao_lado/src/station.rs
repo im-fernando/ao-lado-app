@@ -325,6 +325,8 @@ pub struct Report {
     /// O que o medidor leu nos tanques, quando há um.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gauge: Option<Gauge>,
+    /// Há quantos segundos não se vê sinal de venda, ou desde quando se olha.
+    pub quiet: u64,
 }
 
 /// O que a API manda de volta.
@@ -366,6 +368,8 @@ pub struct Watcher<S> {
     /// O servidor entende o medidor de tanque.
     gauge: bool,
     gauged: Gauged,
+    /// O último sinal de venda. Começa na primeira volta: de antes dela não se sabe.
+    sold_at: Option<Instant>,
     /// O que ainda não chegou à API.
     findings: Vec<Finding>,
     actions: Vec<Action>,
@@ -383,6 +387,7 @@ impl<S: Station> Watcher<S> {
             versions: HashMap::new(),
             gauge: false,
             gauged: Gauged::default(),
+            sold_at: None,
             findings: vec![],
             actions: vec![],
         }
@@ -391,6 +396,7 @@ impl<S: Station> Watcher<S> {
     /// Uma volta. `None` em computador que não é de posto.
     pub fn look(&mut self, now: Instant) -> Option<Report> {
         let root = self.station.root()?;
+        let mut sold_at = *self.sold_at.get_or_insert(now);
         let updating = self.station.updating();
         let pdv = pdv_program(&root);
         let mut parts = vec![];
@@ -426,6 +432,9 @@ impl<S: Station> Watcher<S> {
                     watched.last_line_at = Some(at.to_owned());
                 }
                 let folded = fold(&line);
+                if is_sale(part.key, &folded) {
+                    sold_at = now;
+                }
                 if let Some(version) = told_version(part.key, &folded) {
                     watched.version = Some(version);
                 }
@@ -511,6 +520,7 @@ impl<S: Station> Watcher<S> {
             });
         }
         self.opened = false;
+        self.sold_at = Some(sold_at);
         drop_code(&mut lines);
         // As mais novas: quem abre quer o que está acontecendo.
         lines.drain(..lines.len().saturating_sub(MAX_LIVE));
@@ -543,7 +553,23 @@ impl<S: Station> Watcher<S> {
                 ..config
             }),
             gauge: gauge.then(|| self.gauged.told(now)),
+            quiet: now.saturating_duration_since(sold_at).as_secs(),
         })
+    }
+
+    pub fn is_updating(&mut self) -> bool {
+        self.station.updating()
+    }
+
+    /// Há quanto tempo não se vê sinal de venda neste computador.
+    pub fn quiet_for(&self, now: Instant) -> Duration {
+        self.sold_at
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at))
+    }
+
+    /// A pasta do webPosto.
+    pub fn root(&self) -> Option<PathBuf> {
+        self.station.root()
     }
 
     /// O servidor não respondeu: pode ter voltado a um de antes, que não entende o medidor.
@@ -904,6 +930,17 @@ fn quality_version(text: &str) -> Option<String> {
     let fits = matches!(pieces[..], [year, month, _] | [year, month, _, _]
         if (20..100).contains(&year) && (1..=12).contains(&month));
     (fits && version.len() <= 20).then(|| version.to_owned())
+}
+
+/// O PDV só escreve com alguém usando. Nas bombas e nas notas o registro nunca para, e vale o
+/// abastecimento gravado e a nota autorizada.
+fn is_sale(part: &str, folded: &str) -> bool {
+    match part {
+        "pdv" => true,
+        "pumps" => folded.contains("insert into abastecimentos"),
+        "fiscal" => folded.contains("status codigo: 100"),
+        _ => false,
+    }
 }
 
 fn fold(text: &str) -> String {
@@ -1594,6 +1631,28 @@ mod tests {
             report.findings[0].subject,
             "Falha nova do cliente '' cpf # senha=***"
         );
+    }
+
+    #[test]
+    fn venda_zera_o_sossego_e_a_rotina_nao() {
+        let mut w = watcher("sossego");
+        let start = Instant::now();
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        // De antes de olhar não se sabe.
+        assert_eq!(w.look(start).unwrap().quiet, 0);
+        write(&w, LOG, b"2026-12-30 03:00:00.000 vStatusNovo =LLLL\n");
+        assert_eq!(w.look(at(20)).unwrap().quiet, 20 * 60);
+        write(
+            &w,
+            LOG,
+            b"2026-12-30 03:01:00.000 SQL-INSERT: INSERT INTO abastecimentos (controle) VALUES (1)\n",
+        );
+        assert_eq!(w.look(at(21)).unwrap().quiet, 0);
+        assert_eq!(w.look(at(40)).unwrap().quiet, 19 * 60);
+        let pdv = "LOG/QualityPDV_PAF/QualityPDV_PAF.log";
+        write(&w, pdv, b"2026-12-30 03:30:00.000 Abriu o caixa\n");
+        w.look(at(41));
+        assert_eq!(w.quiet_for(at(42)), Duration::from_secs(60));
     }
 
     #[test]

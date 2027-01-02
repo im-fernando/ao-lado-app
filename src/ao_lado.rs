@@ -200,6 +200,7 @@ fn maintain() {
                 .tuning(Box::new(crate::ao_lado_tune::WindowsTuner))
                 .keeping(std::sync::Arc::new(crate::ao_lado_copies::WindowsShelves))
                 .printing(Box::new(crate::ao_lado_printer::WindowsPrinters))
+                .restarting(std::sync::Arc::new(crate::ao_lado_weekly::WindowsRestarter))
                 .surveying(Box::new(crate::ao_lado_prepare::WindowsSurveyor))
                 .repairing(Box::new(crate::ao_lado_prepare::WindowsFixer))
                 .updating(Box::new(crate::ao_lado_update::WindowsInstaller));

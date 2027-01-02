@@ -34,6 +34,8 @@ mod ao_lado_station;
 mod ao_lado_tune;
 #[cfg(windows)]
 mod ao_lado_update;
+#[cfg(windows)]
+mod ao_lado_weekly;
 mod client;
 mod lan;
 #[cfg(not(any(target_os = "ios")))]
