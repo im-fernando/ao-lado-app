@@ -50,6 +50,8 @@ pub struct Part {
     pub key: &'static str,
     /// Um deles é o programa do serviço.
     pub programs: &'static [&'static str],
+    /// O nome do serviço no Windows, em minúsculas, quando não se sabe o do programa.
+    pub service: Option<&'static str>,
     pub log: Log,
     /// O PDV é aberto por gente, e o banco não se mata: estes o vigia só olha.
     pub guarded: bool,
@@ -62,10 +64,18 @@ pub struct Part {
 /// conhece: esta só vai depois de ele dizer que a entende.
 pub const GAUGE: &str = "gauge";
 
-pub const PARTS: [Part; 7] = [
+/// A baixa automática, que emite sozinha a nota do abastecimento que ninguém finalizou. Vale para ela
+/// o mesmo cuidado com servidor antigo.
+///
+/// O nome do serviço é o que o manual da Quality mostra. O do programa ainda não se viu: quem diz é o
+/// Windows. Parada pode ser escolha do posto, e ligá-la emitiria nota: daqui, só se olha.
+pub const AUTOSALE: &str = "autosale";
+
+pub const PARTS: [Part; 8] = [
     Part {
         key: "pumps",
         programs: &["webpostoleituraautomacao.exe"],
+        service: None,
         log: Log::AnyOf(&[
             Log::File(r"LOG\webPostoLeituraAutomacao\webPostoLeituraAutomacao.log"),
             Log::ByDay(automation_log::FOLDER),
@@ -76,6 +86,7 @@ pub const PARTS: [Part; 7] = [
     Part {
         key: "cloud",
         programs: &["integrawebservice.exe"],
+        service: None,
         log: Log::ByDay(r"LOG\Integra"),
         guarded: true,
         silence: Some(Duration::from_secs(10 * 60)),
@@ -83,6 +94,7 @@ pub const PARTS: [Part; 7] = [
     Part {
         key: "fiscal",
         programs: &["webpostofiscalserver.exe"],
+        service: None,
         log: Log::File(r"LOG\webPostoFiscalServer\webPostoFiscalServer.log"),
         guarded: true,
         silence: None,
@@ -90,6 +102,7 @@ pub const PARTS: [Part; 7] = [
     Part {
         key: "pay",
         programs: &["webpostopaysw.exe"],
+        service: None,
         log: Log::File(r"LOG\webPostoPayServer\spring.log"),
         guarded: true,
         silence: None,
@@ -97,14 +110,24 @@ pub const PARTS: [Part; 7] = [
     Part {
         key: GAUGE,
         programs: &["pulserweb.exe"],
+        service: None,
         log: Log::File(r"LOG\PulserWeb\PulserWeb.log"),
         guarded: true,
         // Escreve a cada segundo no único posto em que se viu, e o intervalo é configurável: folga.
         silence: Some(Duration::from_secs(10 * 60)),
     },
     Part {
+        key: AUTOSALE,
+        programs: &[],
+        service: Some("webpostobaixaautomatica"),
+        log: Log::None,
+        guarded: false,
+        silence: None,
+    },
+    Part {
         key: "pdv",
         programs: &["qualitypdv_paf.exe"],
+        service: None,
         log: Log::File(r"LOG\QualityPDV_PAF\QualityPDV_PAF.log"),
         guarded: false,
         silence: None,
@@ -112,6 +135,7 @@ pub const PARTS: [Part; 7] = [
     Part {
         key: "database",
         programs: &["pg_ctl.exe", "postgres.exe"],
+        service: None,
         log: Log::None,
         guarded: false,
         silence: None,
@@ -338,6 +362,9 @@ pub struct Orders {
     /// Este servidor entende o medidor de tanque.
     #[serde(default)]
     pub gauge: bool,
+    /// E a baixa automática.
+    #[serde(default)]
+    pub autosale: bool,
 }
 
 #[derive(Default)]
@@ -366,6 +393,10 @@ pub struct Watcher<S> {
     /// O servidor entende o medidor de tanque.
     gauge: bool,
     gauged: Gauged,
+    /// O servidor entende a baixa automática.
+    autosale: bool,
+    /// O registro dela, a data dele e a última linha: só se abre de novo quando muda.
+    last_written: Option<(PathBuf, SystemTime, Option<String>)>,
     /// O que ainda não chegou à API.
     findings: Vec<Finding>,
     actions: Vec<Action>,
@@ -383,6 +414,8 @@ impl<S: Station> Watcher<S> {
             versions: HashMap::new(),
             gauge: false,
             gauged: Gauged::default(),
+            autosale: false,
+            last_written: None,
             findings: vec![],
             actions: vec![],
         }
@@ -396,7 +429,7 @@ impl<S: Station> Watcher<S> {
         let mut parts = vec![];
         let mut lines = vec![];
         for part in &PARTS {
-            if part.key == GAUGE && !self.gauge {
+            if (part.key == GAUGE && !self.gauge) || (part.key == AUTOSALE && !self.autosale) {
                 continue;
             }
             let service = self.station.service(part);
@@ -408,6 +441,10 @@ impl<S: Station> Watcher<S> {
                 "database" => None,
                 "pdv" => pdv.clone(),
                 _ => self.station.program(part),
+            };
+            let wrote = match &file {
+                Some(file) if part.key == AUTOSALE => self.last_written(&root, file),
+                _ => None,
             };
             let from_file = file.and_then(|file| self.version_of(&file));
             let watched = self.watched.entry(part.key).or_default();
@@ -500,7 +537,7 @@ impl<S: Station> Watcher<S> {
                 key: part.key,
                 state: service.state,
                 version,
-                last_line_at: watched.last_line_at.clone(),
+                last_line_at: watched.last_line_at.clone().or(wrote),
                 silent,
                 gave_up,
                 handling: guarded && bad && !gave_up,
@@ -549,6 +586,7 @@ impl<S: Station> Watcher<S> {
     /// O servidor não respondeu: pode ter voltado a um de antes, que não entende o medidor.
     pub fn unheard(&mut self) {
         self.gauge = false;
+        self.autosale = false;
     }
 
     /// Abre o arquivo só quando ele muda: atualizou, a data é outra.
@@ -568,6 +606,37 @@ impl<S: Station> Watcher<S> {
         version
     }
 
+    /// A última linha com data do registro de um programa. A pasta com o nome dele é o costume da
+    /// Quality (Leitura, Fiscal, PDV e Pulser). Sem ela, ou sem data na linha, não se sabe.
+    fn last_written(&mut self, root: &Path, program: &Path) -> Option<String> {
+        let name = program.file_stem()?.to_str()?;
+        let folder = root.join("LOG").join(name);
+        let path = log_files::latest(
+            [
+                Some(folder.join(format!("{name}.log"))),
+                log_files::newest(&folder),
+            ]
+            .into_iter()
+            .flatten(),
+        )?;
+        let changed = log_files::modified(&path)?;
+        if let Some((before, at, line)) = &self.last_written {
+            if *before == path && *at == changed {
+                return line.clone();
+            }
+        }
+        let tail = Tail {
+            offset: std::fs::metadata(&path).ok()?.len(),
+            path: Some(path.clone()),
+            ..Tail::default()
+        };
+        let lines = tail.recent();
+        let line = lines.iter().rev().find_map(|line| stamp(line));
+        let line = line.map(str::to_owned);
+        self.last_written = Some((path, changed, line.clone()));
+        line
+    }
+
     /// Alguém acompanha as linhas agora.
     pub fn is_followed(&self) -> bool {
         self.follow.is_some()
@@ -584,6 +653,7 @@ impl<S: Station> Watcher<S> {
         }
         self.guard = orders.guard;
         self.gauge = orders.gauge;
+        self.autosale = orders.autosale;
         self.opened = orders.follow.is_some() && orders.follow != self.follow;
         self.follow = orders.follow;
     }
@@ -1350,6 +1420,8 @@ mod tests {
         port_open: bool,
         databases: Vec<Postgres>,
         page: Option<String>,
+        /// O arquivo do programa da baixa automática.
+        autosale: Option<PathBuf>,
         /// Quantas vezes se abriu um arquivo para saber a versão, ou se perguntou ao Pay.
         read: std::cell::Cell<u32>,
     }
@@ -1376,8 +1448,8 @@ mod tests {
         fn updating(&mut self) -> bool {
             self.updating
         }
-        fn program(&mut self, _: &Part) -> Option<PathBuf> {
-            None
+        fn program(&mut self, part: &Part) -> Option<PathBuf> {
+            self.autosale.clone().filter(|_| part.key == AUTOSALE)
         }
         fn file_version(&self, file: &Path) -> Option<String> {
             self.read.set(self.read.get() + 1);
@@ -1453,6 +1525,7 @@ mod tests {
             port_open: false,
             databases: vec![],
             page: None,
+            autosale: None,
             read: Default::default(),
         });
         watcher.delivered(orders(None));
@@ -1481,6 +1554,7 @@ mod tests {
             }),
             guard: true,
             gauge: true,
+            autosale: true,
             follow: follow.map(str::to_owned),
         }
     }
@@ -1953,6 +2027,44 @@ mod tests {
         // Dez minutos sem escrever nada: travou, e o vigia reinicia.
         after(&mut w, start, 700);
         assert_eq!(w.station.calls, ["kill gauge", "start gauge"]);
+    }
+
+    #[test]
+    fn a_baixa_automatica_so_se_olha() {
+        let mut w = watcher("baixa");
+        w.station.states.insert(AUTOSALE, State::Stopped);
+        let program = w.station.root.join("Services").join("Baixa.exe");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "26.06.7.5").unwrap();
+        w.station.autosale = Some(program);
+        let start = Instant::now();
+        let seen = |r: &Report| r.parts.iter().find(|p| p.key == AUTOSALE).cloned();
+        // Sem registro: a versão aparece, e a data não se inventa.
+        let first = seen(&after(&mut w, start, 0)).unwrap();
+        assert_eq!(first.version.as_deref(), Some("26.06.7.5"));
+        assert_eq!((first.state, first.last_line_at), (State::Stopped, None));
+        let log = w.station.root.join("LOG/Baixa/Baixa.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log,
+            "2026-02-12 08:00:00.000 inicio\r\n2026-02-12 08:01:00.781 SistemaGerenciamento - erro: falha\r\nsem data\r\n",
+        )
+        .unwrap();
+        for seconds in [10, 100, 1_000, 5_000] {
+            let report = after(&mut w, start, seconds);
+            let part = seen(&report).unwrap();
+            assert_eq!(part.last_line_at.as_deref(), Some("2026-02-12 08:01:00"));
+            assert!(!part.silent && !part.gave_up && !part.handling);
+            assert!(report.findings.is_empty() && report.actions.is_empty());
+        }
+        // Ninguém liga, nem quando pedem: ela emite nota.
+        assert!(w.restart(AUTOSALE).is_err());
+        assert!(w.station.calls.is_empty());
+        // Servidor antigo recusaria o relatório inteiro.
+        w.unheard();
+        assert!(seen(&after(&mut w, start, 5_010)).is_none());
+        let plain: Orders = serde_json::from_str(r#"{"guard":true,"gauge":true}"#).unwrap();
+        assert!(!plain.autosale);
     }
 
     #[test]

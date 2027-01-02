@@ -44,7 +44,8 @@ const ANTIVIRUS: &str = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$Erro
 const AUTOMATIC: u32 = 2;
 
 pub struct WebPosto {
-    /// Programa, em minúsculas, para nome do serviço.
+    /// Programa, em minúsculas, para nome do serviço. E também o nome do serviço, o interno e o que o
+    /// Windows mostra: nenhum termina em `.exe`, e não se confundem.
     names: HashMap<String, Vec<String>>,
     listed_at: Option<Instant>,
     system: System,
@@ -67,6 +68,7 @@ impl WebPosto {
         let found: Vec<_> = part
             .programs
             .iter()
+            .chain(&part.service)
             .filter_map(|p| self.names.get(*p))
             .flatten()
             .collect();
@@ -145,8 +147,15 @@ fn installed() -> Option<HashMap<String, Vec<String>>> {
         let Ok(command) = service.get_value::<String, _>("ImagePath") else {
             continue;
         };
-        if let Some(program) = program(&command) {
-            names.entry(program).or_default().push(name);
+        let Some(program) = program(&command) else {
+            continue;
+        };
+        let shown: String = service.get_value("DisplayName").unwrap_or_default();
+        let mut keys = vec![program, name.to_lowercase(), shown.trim().to_lowercase()];
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            names.entry(key).or_default().push(name.clone());
         }
     }
     Some(names)
