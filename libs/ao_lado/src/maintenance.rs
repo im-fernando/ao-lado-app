@@ -3,6 +3,7 @@
 //! Medir custa: o uso só sai daqui enquanto a API disser que alguém está olhando.
 
 use crate::{
+    activity::Sign,
     automation_log::{self, Ask, Clock, Limits},
     bell::Bell,
     boot::{self, Boots},
@@ -1044,7 +1045,7 @@ impl<M: Machine> Maintenance<M> {
         if self.weekly.is_near(now) {
             return Err("Este computador já vai reiniciar.".to_owned());
         }
-        if let Some(why) = self.busy(now) {
+        if let Some(why) = self.busy(now, false) {
             self.told_weekly(command_id, Ok(weekly::Outcome::Busy { why }));
             return Ok(());
         }
@@ -1058,10 +1059,11 @@ impl<M: Machine> Maintenance<M> {
         let Some((command_id, reply)) = self.weekly.answered() else {
             return;
         };
+        let agreed = reply == weekly::Reply::Agreed;
         let done = match reply {
             weekly::Reply::Failed(why) => Err(why),
             weekly::Reply::Postponed => Ok(weekly::Outcome::Postponed),
-            weekly::Reply::Go => match self.busy(now) {
+            weekly::Reply::Go | weekly::Reply::Agreed => match self.busy(now, agreed) {
                 Some(why) => Ok(weekly::Outcome::Busy { why }),
                 None => self.weekly.restart(now, root.as_deref()),
             },
@@ -1097,7 +1099,7 @@ impl<M: Machine> Maintenance<M> {
         });
     }
 
-    fn busy(&mut self, now: Instant) -> Option<Busy> {
+    fn busy(&mut self, now: Instant, agreed: bool) -> Option<Busy> {
         if self.weekly.is_visited() {
             return Some(Busy::Visited);
         }
@@ -1109,7 +1111,14 @@ impl<M: Machine> Maintenance<M> {
         if watcher.is_updating() {
             return Some(Busy::Updating);
         }
-        (watcher.quiet_for(now) < CALM).then_some(Busy::Selling)
+        let (quiet, sign) = watcher.quiet_for(now, agreed);
+        (quiet < CALM).then_some(match sign {
+            Some(Sign::Selling) => Busy::Selling,
+            Some(Sign::Screen) => Busy::Screen,
+            Some(Sign::Typing) => Busy::Typing,
+            // Começou a olhar há pouco, ou viu uma linha desconhecida.
+            Some(Sign::Unsure) | None => Busy::Unsure,
+        })
     }
 
     fn collect_reading(&mut self) {
@@ -2181,12 +2190,121 @@ mod tests {
         let shy = Arc::new(Shy::opening(&[(1, path.as_str())]));
         let sells = |_: &Shy, _: &mut Maintenance<Fake>| {
             let old = std::fs::read_to_string(&log).unwrap();
-            std::fs::write(&log, old + "03/01/2027 03:02:00 venda\r\n").unwrap();
+            let line = "2027-01-03 03:02:00.100 Tform_input_pagamento.tmrConfirmaFecharTimer\r\n";
+            std::fs::write(&log, old + line).unwrap();
         };
         let (done, ..) = restart_on("pdv-venda", root.clone(), &shy, weekly::Reply::Go, sells);
         std::fs::remove_dir_all(&root).ok();
         assert_eq!(done["output"], r#"{"state":"busy","why":"selling"}"#);
         assert!(shy.did().is_empty());
+    }
+
+    /// Uma noite num posto: duas horas de registro, com `write` escrevendo a cada segundo. Depois, a ordem.
+    fn night(name: &str, write: impl Fn(u64) -> Option<&'static str>) -> (Value, Vec<String>) {
+        let root = std::env::temp_dir().join(format!("ao-lado-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("LOG/QualityPDV_PAF")).unwrap();
+        let log = root.join("LOG/QualityPDV_PAF/QualityPDV_PAF.log");
+        std::fs::write(root.join("QualityPDV_PAF.exe"), "").unwrap();
+        std::fs::write(&log, "2027-01-03 00:59:59.000 antes\r\n").unwrap();
+        let path = format!("{}/QualityPDV_PAF.exe", root.display());
+        let shy = Arc::new(Shy::opening(&[(1, path.as_str())]));
+        let mut m = maintenance(name)
+            .watching(Box::new(Posto(root.clone())))
+            .restarting(shy.clone());
+        let start = Instant::now();
+        m.tick(&Api::new(&[quiet(false)]), start);
+        let add = |from: u64, to: u64| {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            for s in from..to {
+                if let Some(line) = write(s) {
+                    let (h, m, s) = (1 + s / 3_600, s / 60 % 60, s % 60);
+                    writeln!(file, "2027-01-03 {h:02}:{m:02}:{s:02}.100 {line}\r").unwrap();
+                }
+            }
+        };
+        let mut second = 0;
+        while second < 7_200 {
+            add(second, second + 10);
+            second += 10;
+            m.tick(
+                &Api::new(&[quiet(false)]),
+                start + Duration::from_secs(second),
+            );
+        }
+        let order = json!({ "id": "1", "kind": "restart-computer" });
+        let go = json!({ "watched": false, "commands": [order] });
+        let api = Api::new(&[go, quiet(false)]);
+        for _ in 0..200 {
+            add(second, second + 10);
+            second += 10;
+            m.tick(&api, start + Duration::from_secs(second));
+            if let Some(done) = api.sent().iter().find_map(|s| s["results"].get(0)) {
+                std::fs::remove_dir_all(&root).ok();
+                return (done.clone(), shy.did());
+            }
+            // O aviso de cinco minutos passou sem ninguém mexer.
+            shy.reply.lock().unwrap().get_or_insert(weekly::Reply::Go);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("não respondeu");
+    }
+    const CLOCK: &str = "Tform_principal.tmrLogoffAutomaticoTimer";
+    const SALE: &str = "impressao_nfce: Essa tela será fechada em 3 segundo(s)!!!";
+
+    #[test]
+    fn posto_parado_reinicia_escreva_ele_ou_nao() {
+        let going = r#"{"state":"going","pdvClosed":true}"#;
+        for (name, clock) in [("noite-calada", false), ("noite-relogio", true)] {
+            let (done, did) = night(name, |_| clock.then_some(CLOCK));
+            assert_eq!(done["output"], going, "{name}");
+            assert_eq!(did, ["pede 1", "reinicia"], "{name}");
+            // Vendeu, e já faz tempo.
+            let (done, _) = night(&format!("{name}-cedo"), |s| match s {
+                3_000 => Some(SALE),
+                _ => clock.then_some(CLOCK),
+            });
+            assert_eq!(done["output"], going, "{name}, com venda cedo");
+        }
+        // Uma consulta que ninguém conhece, de cinco em cinco minutos, também é relógio.
+        let (done, _) = night("noite-consulta", |s| {
+            (s % 300 == 0).then_some("Consulta que ninguem conhece")
+        });
+        assert_eq!(done["output"], going);
+    }
+
+    #[test]
+    fn venda_ha_pouco_impede_nos_dois_postos() {
+        for (name, clock) in [("venda-calada", false), ("venda-relogio", true)] {
+            let (done, did) = night(name, |s| match s {
+                6_900 => Some(SALE),
+                _ => clock.then_some(CLOCK),
+            });
+            assert_eq!(
+                done["output"], r#"{"state":"busy","why":"selling"}"#,
+                "{name}"
+            );
+            assert!(did.is_empty(), "{name}");
+            // Com o aviso já na tela.
+            let (done, did) = night(&format!("{name}-aviso"), |s| match s {
+                7_205..=7_215 => Some(SALE),
+                _ => clock.then_some(CLOCK),
+            });
+            assert_eq!(
+                done["output"], r#"{"state":"busy","why":"selling"}"#,
+                "{name}"
+            );
+            assert!(did.is_empty(), "{name}");
+            // E o que não se reconhece, na dúvida, também.
+            let (done, _) = night(&format!("{name}-duvida"), |s| match s {
+                6_900 => Some("Alguma coisa nova"),
+                _ => clock.then_some(CLOCK),
+            });
+            assert_eq!(
+                done["output"], r#"{"state":"busy","why":"unsure"}"#,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -2307,7 +2425,7 @@ mod tests {
         let api = Api::new(&[go.clone(), quiet(false)]);
         m.tick(&api, Instant::now());
         let output = &api.sent()[1]["results"][0]["output"];
-        assert_eq!(output, r#"{"state":"busy","why":"selling"}"#);
+        assert_eq!(output, r#"{"state":"busy","why":"unsure"}"#);
         // Linux, ou programa sem isto.
         let mut other = maintenance("semana-linux").watching(Box::new(Posto(empty())));
         let start = Instant::now();

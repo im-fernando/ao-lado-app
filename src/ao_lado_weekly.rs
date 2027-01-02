@@ -35,7 +35,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-            GW_OWNER, IDCANCEL, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+            GW_OWNER, IDCANCEL, IDOK, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
             MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
             WM_CLOSE,
         },
@@ -240,11 +240,13 @@ impl Restarter for WindowsRestarter {
         }
         drop(send);
         let mut shown = sessions.len();
+        let mut agreed = false;
+        let over = |agreed| if agreed { Reply::Agreed } else { Reply::Go };
         loop {
             match answers.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(Ok(IDCANCEL)) => return Reply::Postponed,
                 // Concordou, ou o prazo dele acabou: o resto do tempo continua valendo.
-                Ok(Ok(_)) => {}
+                Ok(Ok(answer)) => agreed |= answer == IDOK,
                 Ok(Err(e)) => {
                     log::error!("Ao Lado: o aviso de reinício não apareceu: {}", e);
                     shown -= 1;
@@ -252,10 +254,10 @@ impl Restarter for WindowsRestarter {
                         return failed();
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => return Reply::Go,
+                Err(RecvTimeoutError::Timeout) => return over(agreed),
                 Err(RecvTimeoutError::Disconnected) => {
                     std::thread::sleep(until.saturating_duration_since(Instant::now()));
-                    return Reply::Go;
+                    return over(agreed);
                 }
             }
         }

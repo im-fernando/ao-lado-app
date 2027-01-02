@@ -44,8 +44,10 @@ const UNABLE: &str = "Este computador não sabe reiniciar sozinho.";
 /// O que houve com o aviso.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
-    /// Passou o tempo, ou alguém concordou.
+    /// Passou o tempo.
     Go,
+    /// Alguém concordou, e o tempo passou.
+    Agreed,
     Postponed,
     /// Não apareceu na tela de quem está usando.
     Failed(String),
@@ -86,8 +88,14 @@ pub trait Restarter: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Busy {
-    /// Vendeu há pouco.
+    /// Vendeu há pouco, ou há uma venda na tela.
     Selling,
+    /// Uma tela aberta no PDV.
+    Screen,
+    /// Tecla ou mouse há pouco.
+    Typing,
+    /// O PDV escreveu algo que ninguém sabe o que é.
+    Unsure,
     Visited,
     /// O webPosto está sendo atualizado.
     Updating,

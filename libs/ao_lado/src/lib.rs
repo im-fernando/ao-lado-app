@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod account;
+pub mod activity;
 pub mod automation_log;
 pub mod bell;
 pub mod boot;

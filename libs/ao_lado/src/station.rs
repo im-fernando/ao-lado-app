@@ -4,6 +4,7 @@
 //! Quem acompanha ao vivo recebe a linha com senha, certificado, CPF e cartão cobertos.
 
 use crate::{
+    activity::{Activity, Desk, Sign},
     automation_log, copies,
     database::{self, Postgres, Script},
     emitter::{Emitter, Emitters},
@@ -195,6 +196,10 @@ pub trait Station {
     fn pdv_loads(&mut self) -> Vec<Load> {
         vec![]
     }
+    /// As janelas abertas do PDV, e a última tecla de quem está no Windows.
+    fn desk(&mut self) -> Desk {
+        Desk::default()
+    }
 }
 
 impl Station for Box<dyn Station> {
@@ -251,6 +256,9 @@ impl Station for Box<dyn Station> {
     }
     fn pdv_loads(&mut self) -> Vec<Load> {
         (**self).pdv_loads()
+    }
+    fn desk(&mut self) -> Desk {
+        (**self).desk()
     }
 }
 
@@ -359,8 +367,11 @@ pub struct Report {
     /// O que o medidor leu nos tanques, quando há um.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gauge: Option<Gauge>,
-    /// Há quantos segundos não se vê sinal de venda, ou desde quando se olha.
+    /// Há quantos segundos não se vê ninguém usando, ou desde quando se olha.
     pub quiet: u64,
+    /// O que foi a última coisa vista.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet_after: Option<Sign>,
     /// Quanto do Windows o PDV usa, e as fotos dos erros dele. Poucas vezes por hora.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pdv_load: Option<Told>,
@@ -409,8 +420,7 @@ pub struct Watcher<S> {
     /// O servidor entende o medidor de tanque.
     gauge: bool,
     gauged: Gauged,
-    /// O último sinal de venda. Começa na primeira volta: de antes dela não se sabe.
-    sold_at: Option<Instant>,
+    activity: Activity,
     /// O servidor entende a baixa automática.
     autosale: bool,
     /// O registro dela, a data dele e a última linha: só se abre de novo quando muda.
@@ -434,7 +444,7 @@ impl<S: Station> Watcher<S> {
             versions: HashMap::new(),
             gauge: false,
             gauged: Gauged::default(),
-            sold_at: None,
+            activity: Activity::default(),
             autosale: false,
             last_written: None,
             findings: vec![],
@@ -446,7 +456,7 @@ impl<S: Station> Watcher<S> {
     /// Uma volta. `None` em computador que não é de posto.
     pub fn look(&mut self, now: Instant) -> Option<Report> {
         let root = self.station.root()?;
-        let mut sold_at = *self.sold_at.get_or_insert(now);
+        self.activity.begin(now);
         let updating = self.station.updating();
         let pdv = pdv_program(&root);
         let mut parts = vec![];
@@ -487,9 +497,7 @@ impl<S: Station> Watcher<S> {
                     watched.last_line_at = Some(at.to_owned());
                 }
                 let folded = fold(&line);
-                if is_sale(part.key, &folded) {
-                    sold_at = now;
-                }
+                self.activity.heard(part.key, &folded, stamp(&line), now);
                 if let Some(version) = told_version(part.key, &folded) {
                     watched.version = Some(version);
                 }
@@ -588,7 +596,8 @@ impl<S: Station> Watcher<S> {
             self.loads.failed(rule, version.as_deref(), now);
         }
         self.opened = false;
-        self.sold_at = Some(sold_at);
+        self.look_at_desk(now);
+        let (quiet, quiet_after) = self.activity.quiet(now, false);
         drop_code(&mut lines);
         // As mais novas: quem abre quer o que está acontecendo.
         lines.drain(..lines.len().saturating_sub(MAX_LIVE));
@@ -624,7 +633,8 @@ impl<S: Station> Watcher<S> {
                 ..config
             }),
             gauge: gauge.then(|| self.gauged.told(now)),
-            quiet: now.saturating_duration_since(sold_at).as_secs(),
+            quiet: quiet.as_secs(),
+            quiet_after,
             pdv_load: self.loads.told(now),
         })
     }
@@ -652,10 +662,19 @@ impl<S: Station> Watcher<S> {
         self.station.updating()
     }
 
-    /// Há quanto tempo não se vê sinal de venda neste computador.
-    pub fn quiet_for(&self, now: Instant) -> Duration {
-        self.sold_at
-            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at))
+    fn look_at_desk(&mut self, now: Instant) {
+        let Some(root) = self.station.root() else {
+            return;
+        };
+        let desk = self.station.desk();
+        self.activity.looked(&desk, |path| is_pdv(path, &root), now);
+    }
+
+    /// Há quanto tempo ninguém usa este computador, olhando a tela de novo agora, e o que foi a última coisa
+    /// vista. `agreed`: a pessoa de lá acabou de concordar com o reinício.
+    pub fn quiet_for(&mut self, now: Instant, agreed: bool) -> (Duration, Option<Sign>) {
+        self.look_at_desk(now);
+        self.activity.quiet(now, agreed)
     }
 
     /// A pasta do webPosto.
@@ -1084,17 +1103,6 @@ fn quality_version(text: &str) -> Option<String> {
     let fits = matches!(pieces[..], [year, month, _] | [year, month, _, _]
         if (20..100).contains(&year) && (1..=12).contains(&month));
     (fits && version.len() <= 20).then(|| version.to_owned())
-}
-
-/// O PDV só escreve com alguém usando. Nas bombas e nas notas o registro nunca para, e vale o
-/// abastecimento gravado e a nota autorizada.
-fn is_sale(part: &str, folded: &str) -> bool {
-    match part {
-        "pdv" => true,
-        "pumps" => folded.contains("insert into abastecimentos"),
-        "fiscal" => folded.contains("status codigo: 100"),
-        _ => false,
-    }
 }
 
 fn fold(text: &str) -> String {
@@ -1665,6 +1673,7 @@ mod tests {
         read: std::cell::Cell<u32>,
         pdvs: Vec<Load>,
         looks: u32,
+        desk: Desk,
     }
     impl Station for Fake {
         fn root(&self) -> Option<PathBuf> {
@@ -1744,6 +1753,9 @@ mod tests {
             self.looks += 1;
             self.pdvs.clone()
         }
+        fn desk(&mut self) -> Desk {
+            self.desk.clone()
+        }
     }
 
     const LOG: &str = "LOG/webPostoLeituraAutomacao/webPostoLeituraAutomacao.log";
@@ -1774,6 +1786,7 @@ mod tests {
             read: Default::default(),
             pdvs: vec![],
             looks: 0,
+            desk: Desk::default(),
         });
         watcher.delivered(orders(None));
         watcher
@@ -2184,6 +2197,33 @@ mod tests {
     }
 
     #[test]
+    fn venda_na_tela_se_ve_na_hora_de_conferir() {
+        let mut w = watcher("tela");
+        let start = Instant::now();
+        let now = start + Duration::from_secs(3_600);
+        w.look(start);
+        assert_eq!(w.look(now).unwrap().quiet, 3_600);
+        let inside = w.station.root.join("QualityPDV_PAF.exe");
+        w.station.desk.windows = vec![crate::activity::Window {
+            path: inside.to_string_lossy().into_owned(),
+            class: "Tform_visualizacao_venda".into(),
+            inside: true,
+        }];
+        // Sem outra volta do vigia: a última conferência olha a tela de novo.
+        let (quiet, sign) = w.quiet_for(now, true);
+        assert_eq!((quiet, sign), (Duration::ZERO, Some(Sign::Selling)));
+        let report = serde_json::to_string(&w.look(now).unwrap()).unwrap();
+        assert!(
+            report.contains(r#""quiet":0,"quietAfter":"selling""#),
+            "{report}"
+        );
+        // De uma cópia fora da pasta, não conta.
+        w.station.desk.windows[0].path = r"D:\Copia\QualityPDV_PAF.exe".into();
+        let later = now + Duration::from_secs(60);
+        assert_eq!(w.quiet_for(later, false).0.as_secs(), 60);
+    }
+
+    #[test]
     fn venda_zera_o_sossego_e_a_rotina_nao() {
         let mut w = watcher("sossego");
         let start = Instant::now();
@@ -2202,7 +2242,8 @@ mod tests {
         let pdv = "LOG/QualityPDV_PAF/QualityPDV_PAF.log";
         write(&w, pdv, b"2026-12-30 03:30:00.000 Abriu o caixa\n");
         w.look(at(41));
-        assert_eq!(w.quiet_for(at(42)), Duration::from_secs(60));
+        let (quiet, sign) = w.quiet_for(at(42), false);
+        assert_eq!((quiet.as_secs(), sign), (60, Some(Sign::Unsure)));
     }
 
     #[test]

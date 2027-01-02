@@ -1,6 +1,7 @@
 //! O Windows por baixo de `ao_lado::station`: os serviços do webPosto, como o sistema os vê.
 
 use ao_lado::{
+    activity::Desk,
     database::Postgres,
     pay::{listening_pid, Antivirus, Firewall, Listener, Owner},
     pdv_load::Load,
@@ -529,5 +530,10 @@ impl Station for WebPosto {
             .iter()
             .flat_map(|program| crate::ao_lado_pdv::loads(program))
             .collect()
+    }
+
+    fn desk(&mut self) -> Desk {
+        let programs = part("pdv").map_or(&[][..], |pdv| pdv.programs);
+        crate::ao_lado_pdv::desk(programs)
     }
 }
