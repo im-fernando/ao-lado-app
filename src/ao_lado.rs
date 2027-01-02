@@ -3,6 +3,7 @@
 use ao_lado::{
     access::{Grant, Switches},
     account::{Account, Saved, Way},
+    bell::{Bell, Doorman, WAIT_LIMIT},
     device,
     maintenance::Maintenance,
     protocol::{self, EnrollError, Reply, Request, Transport},
@@ -189,8 +190,11 @@ fn maintain() {
                 .collect::<Vec<_>>()
                 .join("/"),
         };
+        let bell = Bell::default();
+        await_orders(bell.clone());
         let mut maintenance = Maintenance::new(device::default_path(), ThisComputer::new(about))
-            .branded(::ao_lado::brand::default_path());
+            .branded(::ao_lado::brand::default_path())
+            .called_by(bell.clone());
         #[cfg(windows)]
         {
             let station = Box::new(crate::ao_lado_station::WebPosto::new());
@@ -213,7 +217,23 @@ fn maintain() {
         }
         loop {
             maintenance.tick(&http, std::time::Instant::now());
-            std::thread::sleep(Duration::from_secs(1));
+            bell.rest(Duration::from_secs(1));
+        }
+    });
+}
+
+/// Numa linha própria: passa quase o tempo todo esperando o servidor dizer que há ordem. Sem ela, a ordem
+/// chega na próxima volta da manutenção.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn await_orders(bell: Bell) {
+    std::thread::spawn(move || {
+        let http = match Http::with_timeout(WAIT_LIMIT) {
+            Ok(http) => http,
+            Err(e) => return log::error!("Ao Lado: sem cliente HTTP para a espera: {}", e),
+        };
+        let mut doorman = Doorman::new(device::default_path(), bell);
+        loop {
+            std::thread::sleep(doorman.turn(&http));
         }
     });
 }

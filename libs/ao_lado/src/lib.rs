@@ -3,6 +3,7 @@
 pub mod access;
 pub mod account;
 pub mod automation_log;
+pub mod bell;
 pub mod boot;
 pub mod brand;
 pub mod clock;
