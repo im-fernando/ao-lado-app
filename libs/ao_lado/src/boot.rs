@@ -107,15 +107,29 @@ pub struct Past {
     why: Why,
 }
 
-struct Event<'a> {
-    id: u32,
-    at: i64,
+pub(crate) struct Event<'a> {
+    pub(crate) id: u32,
+    /// 1 é crítico, 2 é erro, 3 é aviso. Zero: não diz.
+    pub(crate) level: u32,
+    pub(crate) at: i64,
     /// Só na queda: a última hora em que o Windows estava de pé.
     stopped: Option<i64>,
     data: Vec<(&'a str, &'a str)>,
 }
 
 impl Event<'_> {
+    /// O dado pela ordem: nos registros antigos eles não têm nome.
+    pub(crate) fn text(&self, at: usize) -> &str {
+        self.data.get(at).map_or("", |(_, value)| *value)
+    }
+
+    pub(crate) fn named(&self, name: &str) -> Option<&str> {
+        self.data
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| *value)
+    }
+
     /// Preenchido, e diferente de zero.
     fn has(&self, name: &str) -> bool {
         self.data.iter().any(|(key, value)| {
@@ -125,7 +139,7 @@ impl Event<'_> {
     }
 }
 
-fn events(xml: &str) -> Vec<Event<'_>> {
+pub(crate) fn events(xml: &str) -> Vec<Event<'_>> {
     xml.split("<Event ")
         .skip(1)
         .filter_map(|event| {
@@ -146,6 +160,9 @@ fn events(xml: &str) -> Vec<Event<'_>> {
                 .collect();
             Some(Event {
                 id: id.split('<').next()?.trim().parse().ok()?,
+                level: between(event, "<Level>", "</Level>")
+                    .and_then(|level| level.trim().parse().ok())
+                    .unwrap_or(0),
                 at,
                 stopped: between(event, "<Binary>", "</Binary>").and_then(stopped),
                 data,
@@ -260,7 +277,7 @@ fn explain(events: &[Event], previous: i64, start: i64, next: i64) -> Option<Why
 }
 
 fn who(asked: &Event) -> Why {
-    let text = |at: usize| asked.data.get(at).map_or("", |(_, value)| *value);
+    let text = |at: usize| asked.text(at);
     // "C:\Windows\system32\winlogon.exe (NOME-DO-COMPUTADOR)"
     let file = text(0).split(['\\', '/']).last().unwrap_or_default();
     let file = file.split(" (").next().unwrap_or_default().trim();
@@ -576,8 +593,7 @@ mod tests {
         let words = time(hour - 3).into_iter().chain(time(hour)).chain([60, 0]);
         let hex: String = words
             .flat_map(u16::to_le_bytes)
-            .map(|byte| format!("{byte:02X}"))
-            .collect();
+            .fold(String::new(), |hex, byte| format!("{hex}{byte:02X}"));
         format!("<Data>17:20:31</Data><Binary>{hex}</Binary>")
     }
 

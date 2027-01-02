@@ -10,6 +10,7 @@ use crate::{
     copies,
     database::Script,
     device::{self, Enrollment, Registration},
+    evidence::{self, Witness},
     files, hub_cards,
     network::{self, Inspector},
     prepare, printer,
@@ -387,6 +388,9 @@ struct Command {
     code: String,
     #[serde(default)]
     when: String,
+    /// Na investigação, olhar os discos também.
+    #[serde(default)]
+    drives: bool,
     /// O dia e o bico para comparar com a automação.
     #[serde(default)]
     day: String,
@@ -446,6 +450,8 @@ pub struct Maintenance<M> {
     reading: Option<Reading>,
     shelves: Option<Arc<dyn copies::Shelves>>,
     search: Option<Reading>,
+    witness: Option<Arc<dyn Witness>>,
+    inquiry: Option<Reading>,
     weekly: Weekly,
     /// A hora da API na última conversa, e quando foi.
     server_time: Option<(i64, Instant)>,
@@ -484,6 +490,8 @@ impl<M: Machine> Maintenance<M> {
             reading: None,
             shelves: None,
             search: None,
+            witness: None,
+            inquiry: None,
             weekly: Weekly::default(),
             server_time: None,
         }
@@ -524,6 +532,12 @@ impl<M: Machine> Maintenance<M> {
     /// Sistema em que se sabe onde procurar cópia do banco.
     pub fn keeping(mut self, shelves: Arc<dyn copies::Shelves>) -> Self {
         self.shelves = Some(shelves);
+        self
+    }
+
+    /// Sistema que guarda o que aconteceu com ele.
+    pub fn witnessing(mut self, witness: Arc<dyn Witness>) -> Self {
+        self.witness = Some(witness);
         self
     }
 
@@ -572,6 +586,7 @@ impl<M: Machine> Maintenance<M> {
             self.results.clear();
             self.reading = None;
             self.search = None;
+            self.inquiry = None;
             self.server_time = None;
         }
         let wait = match self.sync(transport, &registration, now) {
@@ -702,11 +717,12 @@ impl<M: Machine> Maintenance<M> {
             }
             if matches!(
                 command.kind.as_str(),
-                "read-automation-log" | "copy-look" | "restart-computer"
+                "read-automation-log" | "copy-look" | "investigate" | "restart-computer"
             ) {
                 let id = command.id.clone();
                 let started = match command.kind.as_str() {
                     "copy-look" => self.start_search(command.id),
+                    "investigate" => self.start_inquiry(command.id, command.drives),
                     "restart-computer" => self.start_weekly(command.id, now),
                     _ => self.start_reading(command),
                 };
@@ -895,6 +911,32 @@ impl<M: Machine> Maintenance<M> {
         Ok(())
     }
 
+    fn start_inquiry(&mut self, command_id: String, drives: bool) -> Result<(), String> {
+        if self.inquiry.is_some() {
+            return Err(
+                "Já há uma investigação andando neste computador. Espere um minuto.".to_owned(),
+            );
+        }
+        let witness = self.witness.clone().ok_or(ONLY_WINDOWS)?;
+        let time = self.machine.time();
+        let (send, answer) = channel();
+        std::thread::Builder::new()
+            .name("investigacao".to_owned())
+            .spawn(move || {
+                let found = evidence::look(witness.as_ref(), drives, time);
+                // Ninguém mais esperando: a resposta se perde com a linha.
+                send.send(serde_json::to_string(&found).map_err(|e| e.to_string()))
+                    .ok();
+            })
+            .map_err(|_| "Não deu para começar a investigação.".to_owned())?;
+        self.inquiry = Some(Reading {
+            command_id,
+            stop: Arc::new(AtomicBool::new(false)),
+            answer,
+        });
+        Ok(())
+    }
+
     fn start_weekly(&mut self, command_id: String, now: Instant) -> Result<(), String> {
         if self.weekly.is_near(now) {
             return Err("Este computador já vai reiniciar.".to_owned());
@@ -942,7 +984,7 @@ impl<M: Machine> Maintenance<M> {
         if self.weekly.is_visited() {
             return Some(Busy::Visited);
         }
-        let reading = [&self.reading, &self.search];
+        let reading = [&self.reading, &self.search, &self.inquiry];
         if reading.iter().any(|slot| slot.is_some()) {
             return Some(Busy::Working);
         }
@@ -954,7 +996,7 @@ impl<M: Machine> Maintenance<M> {
     }
 
     fn collect_reading(&mut self) {
-        for slot in [&mut self.reading, &mut self.search] {
+        for slot in [&mut self.reading, &mut self.search, &mut self.inquiry] {
             self.results.extend(collect(slot));
         }
     }
@@ -1663,6 +1705,63 @@ mod tests {
         fn tasks(&self) -> Option<Vec<copies::Task>> {
             None
         }
+    }
+
+    #[test]
+    fn investiga_numa_linha_propria_e_responde_na_volta_seguinte() {
+        let answer = |m: &mut Maintenance<Fake>| {
+            let order = json!({ "id": "1", "kind": "investigate", "drives": true });
+            let ordered = json!({ "watched": false, "commands": [order] });
+            let api = Api::new(&[ordered, quiet(false)]);
+            let start = Instant::now();
+            for turn in 0..50 {
+                m.tick(&api, start + Duration::from_secs(turn * 10));
+                let done = api.sent().iter().find_map(|s| s["results"].get(0).cloned());
+                if let Some(done) = done {
+                    return done;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("não respondeu");
+        };
+        let mut m = maintenance("investiga").witnessing(Arc::new(evidence::tests::Seen));
+        let done = answer(&mut m);
+        assert_eq!(done["ok"], true, "{done}");
+        let found: Value = serde_json::from_str(done["output"].as_str().unwrap()).unwrap();
+        assert_eq!(found["crashes"][0]["program"], "Pdv.exe");
+        assert_eq!(
+            answer(&mut maintenance("investiga-nao"))["message"],
+            ONLY_WINDOWS
+        );
+    }
+
+    /// Ligado há uma hora, e com nada no registro.
+    struct Empty;
+    impl boot::BootLog for Empty {
+        fn up(&self) -> Duration {
+            Duration::from_secs(3_600)
+        }
+        fn events(&self, _: Duration) -> Option<String> {
+            Some(String::new())
+        }
+    }
+
+    #[test]
+    fn o_passado_so_vai_quando_a_api_pede() {
+        let asks = json!({ "watched": false, "commands": [], "past": true });
+        let run = |answers: &[Value]| {
+            let api = Api::new(answers);
+            let mut m = maintenance("passado").explaining(Arc::new(Empty));
+            let start = Instant::now();
+            for turn in 0..20 {
+                m.tick(&api, start + Duration::from_secs(turn * 10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let sent = api.sent();
+            sent.iter().filter(|s| s.get("past").is_some()).count()
+        };
+        assert_eq!(run(&[quiet(false)]), 0);
+        assert_eq!(run(&[asks, quiet(false)]), 1);
     }
 
     #[test]

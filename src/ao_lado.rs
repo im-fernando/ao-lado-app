@@ -202,6 +202,7 @@ fn maintain() {
             maintenance = maintenance
                 .inspecting(std::sync::Arc::new(wire))
                 .explaining(std::sync::Arc::new(crate::ao_lado_boot::WindowsLog))
+                .witnessing(std::sync::Arc::new(crate::ao_lado_boot::WindowsLog))
                 .watching(station)
                 .tuning(Box::new(crate::ao_lado_tune::WindowsTuner))
                 .keeping(std::sync::Arc::new(crate::ao_lado_copies::WindowsShelves))
