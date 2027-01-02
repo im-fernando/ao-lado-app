@@ -8,6 +8,7 @@ use crate::{
     database::{self, Postgres, Script},
     files::{shown, Group, Shortcuts},
     gauge::{Gauge, Gauged},
+    log_files,
     pay::{self, Antivirus, Firewall, Listener},
     pdv_config::{self, PdvConfig},
 };
@@ -40,6 +41,8 @@ pub enum Log {
     File(&'static str),
     /// Pastas de ano, mês e dia, e um arquivo por hora.
     ByDay(&'static str),
+    /// Conforme a versão do programa, um destes. O que sobrou do outro não atrapalha.
+    AnyOf(&'static [Log]),
     None,
 }
 
@@ -63,7 +66,10 @@ pub const PARTS: [Part; 7] = [
     Part {
         key: "pumps",
         programs: &["webpostoleituraautomacao.exe"],
-        log: Log::File(r"LOG\webPostoLeituraAutomacao\webPostoLeituraAutomacao.log"),
+        log: Log::AnyOf(&[
+            Log::File(r"LOG\webPostoLeituraAutomacao\webPostoLeituraAutomacao.log"),
+            Log::ByDay(automation_log::FOLDER),
+        ]),
         guarded: true,
         silence: Some(Duration::from_secs(5 * 60)),
     },
@@ -336,7 +342,7 @@ pub struct Orders {
 
 #[derive(Default)]
 struct Watched {
-    tail: Tail,
+    tail: Tails,
     version: Option<String>,
     last_line_at: Option<String>,
     heard_at: Option<Instant>,
@@ -408,7 +414,13 @@ impl<S: Station> Watcher<S> {
             if self.opened && self.follow.as_deref() == Some(part.key) {
                 lines.extend(watched.tail.recent().iter().map(|line| cover(line)));
             }
-            for line in watched.tail.read(&root, &part.log) {
+            let before = watched.tail.spoke;
+            let new = watched.tail.read(&root, &part.log);
+            if before.is_some() && before != watched.tail.spoke {
+                // Passou a gravar de outro jeito: é outra versão, e ela pode não se dizer.
+                watched.version = None;
+            }
+            for line in new {
                 watched.heard_at = Some(now);
                 if let Some(at) = stamp(&line) {
                     watched.last_line_at = Some(at.to_owned());
@@ -1086,33 +1098,106 @@ fn secrets(text: &str) -> String {
     out
 }
 
+/// Os lugares em que um programa pode gravar, cada um lido de onde parou. Lugar que não cresce não diz
+/// nada, e por isso a sobra de outra versão não se mistura com o registro vivo.
+#[derive(Default)]
+struct Tails {
+    each: Vec<Tail>,
+    /// O último que trouxe linha.
+    spoke: Option<usize>,
+}
+
+impl Tails {
+    fn read(&mut self, root: &Path, log: &Log) -> Vec<String> {
+        let places = match log {
+            Log::AnyOf(places) => places,
+            one => std::slice::from_ref(one),
+        };
+        self.each.resize_with(places.len(), Tail::default);
+        // Já se acompanhava um, e o outro não existia: tudo nele é novo.
+        let following = self.each.iter().any(|tail| tail.path.is_some());
+        let mut told: Vec<_> = self
+            .each
+            .iter_mut()
+            .zip(places)
+            .enumerate()
+            .map(|(i, (tail, place))| (tail.read(root, place, following), tail.changed, i))
+            .filter(|(lines, ..)| !lines.is_empty())
+            .collect();
+        told.sort_by_key(|(_, changed, i)| (*changed, *i));
+        self.spoke = told.last().map(|(.., i)| *i).or(self.spoke);
+        told.into_iter().flat_map(|(lines, ..)| lines).collect()
+    }
+
+    fn recent(&self) -> Vec<String> {
+        let live = self.spoke.and_then(|i| self.each.get(i)).or_else(|| {
+            let paths = self.each.iter().filter_map(|tail| tail.path.clone());
+            let path = log_files::latest(paths);
+            self.each.iter().find(|tail| tail.path == path)
+        });
+        live.map_or(vec![], Tail::recent)
+    }
+}
+
 /// Lê só o que foi escrito desde a última vez.
 #[derive(Default)]
 struct Tail {
     path: Option<PathBuf>,
+    /// A data do arquivo na última olhada.
+    changed: Option<SystemTime>,
     offset: u64,
     /// Linha que ainda não terminou de ser escrita.
     rest: Vec<u8>,
+    /// O arquivo anterior e até onde foi lido: o relógio pode voltar para ele.
+    before: Option<(PathBuf, u64)>,
 }
 
 impl Tail {
-    fn read(&mut self, root: &Path, log: &Log) -> Vec<String> {
+    /// `appeared`: se é a primeira vez que se acha o arquivo, ele acabou de nascer.
+    fn read(&mut self, root: &Path, log: &Log, appeared: bool) -> Vec<String> {
         let path = match log {
-            Log::None => return vec![],
+            Log::AnyOf(_) | Log::None => return vec![],
             Log::File(name) => Some(join(root, name)),
-            Log::ByDay(name) => newest(&join(root, name), 3),
+            Log::ByDay(name) => log_files::newest(&join(root, name)),
         };
         let Some(path) = path else { return vec![] };
-        let Ok(mut file) = File::open(&path) else {
+        let Ok(found) = std::fs::metadata(&path) else {
+            return vec![];
+        };
+        let changed = found.modified().ok();
+        let mut lines = vec![];
+        if self.path.as_ref() != Some(&path) {
+            let from = match (&self.path, &self.before) {
+                // O primeiro começa do fim: o passado já foi contado, ou é de antes do vigia.
+                (None, _) if !appeared => found.len(),
+                (Some(_), Some((before, offset))) if *before == path => *offset,
+                // Apagaram o mais novo, e este é mais velho que ele.
+                (Some(_), _) if changed < self.changed => found.len(),
+                _ => 0,
+            };
+            // O que foi escrito no anterior entre a última olhada e a troca.
+            lines = self.finish();
+            self.path = Some(path);
+            self.offset = from;
+        }
+        self.changed = changed;
+        lines.extend(self.more());
+        lines
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        let mut lines = self.more();
+        lines.extend(split(&std::mem::take(&mut self.rest)));
+        self.before = self.path.take().map(|path| (path, self.offset));
+        lines
+    }
+
+    fn more(&mut self) -> Vec<String> {
+        let Some(mut file) = self.path.as_ref().and_then(|p| File::open(p).ok()) else {
             return vec![];
         };
         let size = file.metadata().map_or(0, |m| m.len());
-        if self.path.as_ref() != Some(&path) {
-            // O primeiro começa do fim: o passado já foi contado, ou é de antes do vigia.
-            self.offset = if self.path.is_none() { size } else { 0 };
-            self.path = Some(path);
-            self.rest.clear();
-        } else if size < self.offset {
+        if size < self.offset {
             // Encheu e recomeçou.
             self.offset = 0;
             self.rest.clear();
@@ -1241,18 +1326,6 @@ fn configs_in(folder: &Path) -> Vec<String> {
 fn join(root: &Path, name: &str) -> PathBuf {
     name.split('\\')
         .fold(root.to_owned(), |path, piece| path.join(piece))
-}
-
-fn newest(folder: &Path, depth: usize) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(folder).ok()?.flatten();
-    if depth == 0 {
-        return entries
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .max()
-            .map(|(_, path)| path);
-    }
-    let folders = entries.filter(|e| e.path().is_dir()).map(|e| e.path());
-    newest(&folders.max()?, depth - 1)
 }
 
 #[cfg(test)]
@@ -1553,6 +1626,166 @@ mod tests {
         )
         .unwrap();
         assert_eq!(w.look(now).unwrap().findings[0].part, "cloud");
+    }
+
+    const HOURS: &str = "LOG/webPostoLeituraAutomacao";
+
+    /// Um posto em que a leitura das bombas grava um arquivo por hora.
+    fn hourly(name: &str) -> Watcher<Fake> {
+        let w = watcher(name);
+        std::fs::remove_file(w.station.root.join(LOG)).unwrap();
+        w
+    }
+
+    /// Acrescenta, criando a pasta. `minute` é a data do arquivo.
+    fn append(w: &Watcher<Fake>, file: &str, text: &str, minute: u64) {
+        let path = w.station.root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        let at = Duration::from_secs(1_798_000_000 + minute * 60);
+        file.set_modified(SystemTime::UNIX_EPOCH + at).unwrap();
+    }
+
+    fn told(w: &mut Watcher<Fake>) -> Vec<String> {
+        let lines = w.look(Instant::now()).unwrap().lines;
+        lines.iter().map(|line| line[19..].to_owned()).collect()
+    }
+
+    #[test]
+    fn a_leitura_em_pastas_atravessa_a_hora_o_dia_e_o_ano() {
+        let mut w = hourly("pastas");
+        let hour = |folder: &str, name: &str| {
+            format!("{HOURS}/{folder}/webPostoLeituraAutomacao_{name}.txt")
+        };
+        let (ten, eleven) = (
+            hour("2026/12/31", "2026123122"),
+            hour("2026/12/31", "2026123123"),
+        );
+        let (new_year, nine) = (hour("2027/01/01", "2027110"), hour("2027/01/01", "2027119"));
+        let after_nine = hour("2027/01/01", "20271110");
+        append(&w, &ten, "2026-12-31 22:59:00.000 velha\r\n", 0);
+        w.delivered(orders(Some("pumps")));
+        // Quem abre vê o que já estava escrito, uma vez só.
+        assert_eq!(told(&mut w), Vec::<String>::new());
+        w.opened = true;
+        assert_eq!(told(&mut w), [".000 velha"]);
+        append(
+            &w,
+            &ten,
+            "2026-12-31 22:59:59.000 fim da hora\r\n2026-12-31 22:59:59.500 sem",
+            1,
+        );
+        append(&w, &eleven, "2026-12-31 23:00:00.000 onze\r\n", 2);
+        assert_eq!(told(&mut w), [".000 fim da hora", ".500 sem", ".000 onze"]);
+        assert_eq!(told(&mut w), Vec::<String>::new());
+        append(&w, &eleven, "2026-12-31 23:59:59.000 fim do ano\r\n", 3);
+        append(&w, &new_year, "2027-01-01 00:00:00.000 ano novo\r\n", 4);
+        assert_eq!(told(&mut w), [".000 fim do ano", ".000 ano novo"]);
+        append(&w, &nine, "2027-01-01 09:00:00.000 nove\r\n", 5);
+        assert_eq!(told(&mut w), [".000 nove"]);
+        append(&w, &after_nine, "2027-01-01 10:00:00.000 dez\r\n", 6);
+        assert_eq!(told(&mut w), [".000 dez"]);
+        // O fuso foi acertado e a hora voltou.
+        append(&w, &nine, "2027-01-01 09:00:01.000 nove de novo\r\n", 7);
+        assert_eq!(told(&mut w), [".000 nove de novo"]);
+        append(
+            &w,
+            &after_nine,
+            "2027-01-01 10:00:01.000 dez de novo\r\n",
+            8,
+        );
+        assert_eq!(told(&mut w), [".000 dez de novo"]);
+        // Apagaram o mais novo: o de antes não é novidade.
+        std::fs::remove_file(w.station.root.join(&after_nine)).unwrap();
+        std::fs::remove_file(w.station.root.join(&nine)).unwrap();
+        assert_eq!(told(&mut w), Vec::<String>::new());
+        std::fs::remove_dir_all(w.station.root.join(HOURS)).unwrap();
+        assert_eq!(told(&mut w), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_leitura_em_pastas_tem_erro_e_trava_como_a_outra() {
+        let mut w = hourly("pastas-erro");
+        let file = format!("{HOURS}/2027/01/01/webPostoLeituraAutomacao_20271123.txt");
+        append(&w, &file, "2027-01-01 23:00:00.000 Falha antiga\r\n", 0);
+        let start = Instant::now();
+        assert!(w.look(start).unwrap().findings.is_empty());
+        append(&w, &file, "2027-01-01 23:11:30.959 Falha no motor\r\n", 1);
+        let report = after(&mut w, start, 10);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(
+            report.parts[0].last_line_at.as_deref(),
+            Some("2027-01-01 23:11:30")
+        );
+        assert!(!after(&mut w, start, 300).parts[0].silent);
+        assert!(after(&mut w, start, 320).parts[0].silent);
+        assert_eq!(w.station.calls, ["kill pumps", "start pumps"]);
+    }
+
+    #[test]
+    fn a_sobra_de_outra_versao_nao_ganha_do_registro_vivo() {
+        let mut w = watcher("sobra");
+        let old = format!("{HOURS}/2026/11/01/webPostoLeituraAutomacao_20261111.txt");
+        append(&w, &old, "2026-11-01 01:00:00.000 Falha da sobra\r\n", 0);
+        w.delivered(orders(Some("pumps")));
+        append(
+            &w,
+            LOG,
+            "2026-12-30 18:00:00.000 Versao Servico:26.06.5.1\r\n",
+            1,
+        );
+        // Abrindo, aparece o vivo.
+        assert!(told(&mut w).iter().all(|line| !line.contains("sobra")));
+        append(
+            &w,
+            LOG,
+            "2026-12-30 18:00:01.000 Versao Servico:26.06.5.1\r\n",
+            2,
+        );
+        assert_eq!(told(&mut w).len(), 1);
+        // No instante em que ele fecha em zip, só existe a sobra.
+        std::fs::remove_file(w.station.root.join(LOG)).unwrap();
+        let report = w.look(Instant::now()).unwrap();
+        assert!(report.lines.is_empty() && report.findings.is_empty());
+        assert_eq!(report.parts[0].version.as_deref(), Some("26.06.5.1"));
+        append(&w, LOG, "2026-12-30 18:00:02.000 recomecou\r\n", 3);
+        assert_eq!(told(&mut w), [".000 recomecou"]);
+        // Sobra com data do futuro, de um relógio que esteve errado.
+        append(&w, &old, "", 9_000);
+        append(&w, LOG, "2026-12-30 18:00:03.000 segue\r\n", 4);
+        assert_eq!(told(&mut w), [".000 segue"]);
+    }
+
+    #[test]
+    fn o_posto_atualiza_e_o_registro_muda_de_lugar() {
+        let mut w = watcher("muda");
+        w.delivered(orders(Some("pumps")));
+        told(&mut w);
+        append(
+            &w,
+            LOG,
+            "2026-12-30 18:00:00.000 Versao Servico:26.06.5.1\r\n",
+            1,
+        );
+        assert_eq!(told(&mut w).len(), 1);
+        let hour = format!("{HOURS}/2026/12/30/webPostoLeituraAutomacao_2026123018.txt");
+        append(&w, LOG, "2026-12-30 18:10:00.000 ultima\r\n", 2);
+        append(&w, &hour, "2026-12-30 18:12:00.000 primeira\r\n", 3);
+        let report = w.look(Instant::now()).unwrap();
+        let lines: Vec<_> = report.lines.iter().map(|line| &line[24..]).collect();
+        assert_eq!(lines, ["ultima", "primeira"]);
+        assert_eq!(report.parts[0].version, None, "a versão era a de antes");
+        w.delivered(orders(None));
+        w.delivered(orders(Some("pumps")));
+        assert_eq!(told(&mut w), [".000 primeira"]);
+        // E volta: o que já se leu do primeiro não se repete.
+        append(&w, LOG, "2026-12-30 19:00:00.000 voltou\r\n", 4);
+        assert_eq!(told(&mut w), [".000 voltou"]);
     }
 
     #[test]
