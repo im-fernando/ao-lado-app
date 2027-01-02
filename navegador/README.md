@@ -21,8 +21,11 @@ geração, em `VITE_AO_LADO_KEY`.
 Para gerar a imagem, da raiz do repositório:
 
 ```
-docker build -f navegador/Dockerfile --build-arg VITE_AO_LADO_KEY=<chave pública> -t ao-lado-navegador .
+docker build -f navegador/Dockerfile --build-arg VITE_AO_LADO_KEY=<chave pública> \
+  --build-arg VITE_AO_LADO_COMMIT=$(git rev-parse HEAD) -t ao-lado-navegador .
 ```
+
+O commit precisa estar no GitHub: é para ele que a página leva quem quer ver o código.
 
 Ela espera em `/ponte` os soquetes `id.sock` e `relay.sock`, que levam às portas de navegador do
 servidor de conexão (21118 e 21119).

@@ -7,6 +7,7 @@ import { icon } from './icones';
 import { Waiting } from './espera';
 import { isAway, reasonInPortuguese } from './motivo';
 import {
+  about,
   actionRow,
   type ChatLine,
   chat,
@@ -69,6 +70,7 @@ const server = {
 const RETRIES = [500, 2_000, 5_000];
 /** Quem só mexe com arquivos entra direto neles. O site diz isto no endereço. */
 const onlyFiles = location.hash === '#arquivos';
+const COMMIT: string | undefined = import.meta.env.VITE_AO_LADO_COMMIT;
 
 let session: Session | undefined;
 let release: (() => void) | undefined;
@@ -657,6 +659,7 @@ const options = (s: Session) =>
               },
         )
       : undefined,
+    about(COMMIT),
   );
 
 /** Todos juntos não é monitor nenhum: o jeito que só serve no 1 avisa. */
@@ -959,6 +962,7 @@ find('call-icon').append(icon('phone'));
 paint();
 if (onlyFiles) {
   document.body.classList.add('only-files');
+  find('panel').append(about(COMMIT));
   files.show();
 } else if (!(await canDecode())) {
   cover('Este navegador não consegue mostrar a tela. Use o Chrome ou o Edge atualizados.', false);

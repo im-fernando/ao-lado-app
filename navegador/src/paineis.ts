@@ -23,6 +23,20 @@ export function note(text: string): HTMLElement {
   return element;
 }
 
+const REPOSITORY = 'https://github.com/im-fernando/ao-lado-app';
+
+/** A licença (AGPL) pede que quem usa pela rede ache o código da versão que está no ar. */
+export function about(commit: string | undefined): HTMLElement {
+  const line = make('p', 'about');
+  const link = document.createElement('a');
+  link.href = commit ? `${REPOSITORY}/tree/${commit}` : REPOSITORY;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.textContent = 'Ver o código';
+  line.append('Programa livre (AGPL-3.0), feito a partir do RustDesk. ', link);
+  return line;
+}
+
 export function actionRow(
   label: string,
   name: IconName,
