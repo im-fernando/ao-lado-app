@@ -6,6 +6,7 @@ pub mod automation_log;
 pub mod boot;
 pub mod brand;
 pub mod clock;
+pub mod copies;
 pub mod database;
 pub mod device;
 pub mod files;

@@ -7,6 +7,7 @@ use crate::{
     boot::{self, Boots},
     brand::{Brand, Shelf},
     clock::{Watchmaker, SLOW, TOLERATED},
+    copies,
     database::Script,
     device::{self, Enrollment, Registration},
     files, hub_cards,
@@ -377,7 +378,8 @@ struct Command {
     pump: String,
 }
 
-/// Uma leitura do registro da automação, na linha dela: leva até um minuto, e o vigia não espera.
+/// O registro da automação, ou a procura de cópias, na linha dela: leva até um minuto, e o vigia não
+/// espera.
 struct Reading {
     command_id: String,
     stop: Arc<AtomicBool>,
@@ -426,6 +428,8 @@ pub struct Maintenance<M> {
     /// Desde quando a API não responde.
     silent_since: Option<Instant>,
     reading: Option<Reading>,
+    shelves: Option<Arc<dyn copies::Shelves>>,
+    search: Option<Reading>,
 }
 
 impl<M: Machine> Maintenance<M> {
@@ -459,6 +463,8 @@ impl<M: Machine> Maintenance<M> {
             automatic_try: Attempt::default(),
             silent_since: None,
             reading: None,
+            shelves: None,
+            search: None,
         }
     }
 
@@ -491,6 +497,12 @@ impl<M: Machine> Maintenance<M> {
         // A entrada de antes de cada conserto fica junto do registro deste computador.
         let memory = self.path.with_file_name("impressoras.json");
         self.printers = Some(printer::Desk::new(printers, memory));
+        self
+    }
+
+    /// Sistema em que se sabe onde procurar cópia do banco.
+    pub fn keeping(mut self, shelves: Arc<dyn copies::Shelves>) -> Self {
+        self.shelves = Some(shelves);
         self
     }
 
@@ -532,6 +544,7 @@ impl<M: Machine> Maintenance<M> {
             self.details_at = None;
             self.results.clear();
             self.reading = None;
+            self.search = None;
         }
         let wait = match self.sync(transport, &registration, now) {
             Some(_) if self.fast => FAST,
@@ -637,9 +650,13 @@ impl<M: Machine> Maintenance<M> {
         self.watched = answer.watched;
         self.fast = answer.fast;
         for command in answer.commands {
-            if command.kind == "read-automation-log" {
+            if matches!(command.kind.as_str(), "read-automation-log" | "copy-look") {
                 let id = command.id.clone();
-                if let Err(message) = self.start_reading(command) {
+                let started = match command.kind.as_str() {
+                    "copy-look" => self.start_search(command.id),
+                    _ => self.start_reading(command),
+                };
+                if let Err(message) = started {
                     self.results.push(Outcome {
                         command_id: id,
                         ok: false,
@@ -793,26 +810,40 @@ impl<M: Machine> Maintenance<M> {
         Ok(())
     }
 
-    fn collect_reading(&mut self) {
-        let Some(reading) = &self.reading else {
-            return;
-        };
-        let done = match reading.answer.try_recv() {
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("A leitura parou no meio.".to_owned()),
-            Ok(done) => done,
-        };
-        let (output, message) = match done {
-            Ok(text) => (Some(text), String::new()),
-            Err(message) => (None, message),
-        };
-        self.results.push(Outcome {
-            command_id: reading.command_id.clone(),
-            ok: output.is_some(),
-            message,
-            output,
+    /// Sem parâmetro nenhum: quem manda não escolhe onde procurar.
+    fn start_search(&mut self, command_id: String) -> Result<(), String> {
+        if self.search.is_some() {
+            return Err("Já há uma procura andando neste computador. Espere um minuto.".to_owned());
+        }
+        let shelves = self.shelves.clone().ok_or(ONLY_WINDOWS)?;
+        let watcher = self.watcher.as_mut();
+        let ask = watcher
+            .and_then(Watcher::where_to_look)
+            .ok_or("Este computador não tem webPosto.")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (send, answer) = channel();
+        let flag = stop.clone();
+        std::thread::Builder::new()
+            .name("procura-de-copias".to_owned())
+            .spawn(move || {
+                let found = copies::look(shelves.as_ref(), &ask, &copies::Limits::default(), &flag);
+                let text = found.and_then(|f| serde_json::to_string(&f).map_err(|e| e.to_string()));
+                // Ninguém mais esperando: a resposta se perde com a linha.
+                send.send(text).ok();
+            })
+            .map_err(|_| "Não deu para começar a procura.".to_owned())?;
+        self.search = Some(Reading {
+            command_id,
+            stop,
+            answer,
         });
-        self.reading = None;
+        Ok(())
+    }
+
+    fn collect_reading(&mut self) {
+        for slot in [&mut self.reading, &mut self.search] {
+            self.results.extend(collect(slot));
+        }
     }
 
     fn prepare(&mut self, order: &prepare::Order) -> Result<String, String> {
@@ -1016,6 +1047,26 @@ impl<M: Machine> Maintenance<M> {
             .then(|| serde_json::from_str(&reply.body).ok())
             .flatten()
     }
+}
+
+/// `None`: ainda está andando, ou não há nenhuma.
+fn collect(slot: &mut Option<Reading>) -> Option<Outcome> {
+    let done = match slot.as_ref()?.answer.try_recv() {
+        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Disconnected) => Err("A leitura parou no meio.".to_owned()),
+        Ok(done) => done,
+    };
+    let reading = slot.take()?;
+    let (output, message) = match done {
+        Ok(text) => (Some(text), String::new()),
+        Err(message) => (None, message),
+    };
+    Some(Outcome {
+        command_id: reading.command_id.clone(),
+        ok: output.is_some(),
+        message,
+        output,
+    })
 }
 
 #[cfg(test)]
@@ -1474,6 +1525,66 @@ mod tests {
         }
         let stop = go(json!({ "id": "2", "kind": "stop-automation-log" }));
         assert_eq!(stop["ok"], true, "parar sem leitura não é erro");
+    }
+
+    /// Um disco só, a pasta de teste, sem ninguém.
+    struct OneDisk(PathBuf);
+    impl copies::Shelves for OneDisk {
+        fn volumes(&self) -> Vec<copies::Volume> {
+            vec![copies::Volume {
+                root: self.0.clone(),
+                disk: Some(0),
+                usb: false,
+                system: true,
+            }]
+        }
+        fn people(&self) -> Vec<PathBuf> {
+            vec![]
+        }
+        fn tasks(&self) -> Option<Vec<copies::Task>> {
+            None
+        }
+    }
+
+    #[test]
+    fn procura_a_copia_sem_prender_o_vigia_e_sem_aceitar_caminho() {
+        let root = std::env::temp_dir().join(format!("ao-lado-m-{}-copia", std::process::id()));
+        std::fs::create_dir_all(root.join("Quality")).unwrap();
+        let file = std::fs::File::create(root.join("Quality/posto.backup")).unwrap();
+        file.set_len(5 * 1024 * 1024).unwrap();
+        let order = json!({ "id": "1", "kind": "copy-look", "path": "/etc" });
+        let answer = |m: &mut Maintenance<Fake>| {
+            let commands = json!({ "watched": false, "commands": [order] });
+            let api = Api::new(&[commands, quiet(false)]);
+            for _ in 0..200 {
+                m.next = None;
+                m.tick(&api, Instant::now());
+                let sent = api.sent();
+                if let Some(done) = sent.iter().find_map(|s| s["results"].get(0)) {
+                    return done.clone();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("não respondeu");
+        };
+        let station = || Box::new(Posto(root.join("Quality")));
+        let mut m = maintenance("copia")
+            .watching(station())
+            .keeping(Arc::new(OneDisk(root.clone())));
+        let done = answer(&mut m);
+        assert_eq!(
+            (&done["commandId"], &done["ok"]),
+            (&json!("1"), &json!(true))
+        );
+        let found: Value = serde_json::from_str(done["output"].as_str().unwrap()).unwrap();
+        assert_eq!(found["files"].as_array().unwrap().len(), 1);
+        assert_eq!(found["files"][0]["disk"], 0);
+        assert!(found["tasks"].is_null());
+        // Sem webPosto, ou fora do Windows, diz por quê.
+        let mut without = maintenance("copia-sem").keeping(Arc::new(OneDisk(root.clone())));
+        assert_eq!(answer(&mut without)["ok"], false);
+        let mut linux = maintenance("copia-linux").watching(station());
+        assert_eq!(answer(&mut linux)["message"], ONLY_WINDOWS);
     }
 
     #[test]

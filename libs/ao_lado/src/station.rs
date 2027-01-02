@@ -4,7 +4,7 @@
 //! Quem acompanha ao vivo recebe a linha com os números longos cobertos.
 
 use crate::{
-    automation_log,
+    automation_log, copies,
     database::{self, Postgres, Script},
     files::{shown, Group, Shortcuts},
     gauge::{Gauge, Gauged},
@@ -695,6 +695,19 @@ impl<S: Station> Watcher<S> {
     }
 
     /// Onde a Leitura Automação escreve, se este computador tem webPosto.
+    /// Onde procurar cópia do banco. `None`: sem webPosto.
+    pub fn where_to_look(&mut self) -> Option<copies::Ask> {
+        Some(copies::Ask {
+            station: Some(self.station.root()?),
+            data: self
+                .station
+                .databases()
+                .into_iter()
+                .filter_map(|database| database.data)
+                .collect(),
+        })
+    }
+
     pub fn automation_folder(&self) -> Option<PathBuf> {
         Some(join(&self.station.root()?, automation_log::FOLDER))
     }

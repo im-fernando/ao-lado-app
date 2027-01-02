@@ -247,7 +247,7 @@ fn sweep(heap: &Heap, delete: bool, until: Instant) -> Tally {
 
 /// Uma pasta de verdade do começo ao fim. Quem usa o computador manda na pasta temporária dele, e
 /// poderia ter trocado ela por um atalho para outro lugar.
-fn is_plain(path: &Path) -> bool {
+pub(crate) fn is_plain(path: &Path) -> bool {
     path.is_dir()
         && path.ancestors().all(|part| {
             fs::symlink_metadata(part).map_or(false, |data| !data.file_type().is_symlink())
