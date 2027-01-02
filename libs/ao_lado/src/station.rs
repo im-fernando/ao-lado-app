@@ -2432,7 +2432,7 @@ mod tests {
 
     #[test]
     fn le_a_resposta_que_o_pay_da_num_posto() {
-        // Vista no Potengi em 01/01/2027. Para navegador ele responde XML.
+        // Vista num posto em 01/01/2027. Para navegador ele responde XML.
         let xml = "HTTP/1.1 200 \r\n\r\n<BuildProperties><name>webPostoPayServer</name><time>2026-11-10T13:23:34.256Z</time><version>26.8.3</version><artifact>webPostoPayServer</artifact><group>com.quality</group></BuildProperties>";
         let json = r#"{"name":"webPostoPayServer","time":"2026-11-10T13:23:34.256Z","version":"26.8.3","group":"com.quality"}"#;
         let seconds = r#"{"time":1794317014.256000000,"version":"26.8.3"}"#;
