@@ -12,7 +12,7 @@ use crate::{
     device::{self, Enrollment, Registration},
     files, hub_cards,
     network::{self, Inspector},
-    old_logs, prepare, printer,
+    prepare, printer,
     protocol::{device_request, Transport},
     repair,
     station::{Orders, Report, Station, Watcher},
@@ -386,12 +386,9 @@ struct Command {
     day: String,
     #[serde(default)]
     pump: String,
-    /// O prazo dos registros antigos, em dias. Na conta podem vir vários.
-    #[serde(default)]
-    days: Vec<i64>,
 }
 
-/// O registro da automação, a pasta de registros, ou a procura de cópias, na linha dela: leva até um minuto, e o vigia não
+/// O registro da automação, ou a procura de cópias, na linha dela: leva até um minuto, e o vigia não
 /// espera.
 struct Reading {
     command_id: String,
@@ -443,7 +440,6 @@ pub struct Maintenance<M> {
     reading: Option<Reading>,
     shelves: Option<Arc<dyn copies::Shelves>>,
     search: Option<Reading>,
-    old_logs: Option<Reading>,
     weekly: Weekly,
     /// A hora da API na última conversa, e quando foi.
     server_time: Option<(i64, Instant)>,
@@ -482,7 +478,6 @@ impl<M: Machine> Maintenance<M> {
             reading: None,
             shelves: None,
             search: None,
-            old_logs: None,
             weekly: Weekly::default(),
             server_time: None,
         }
@@ -571,7 +566,6 @@ impl<M: Machine> Maintenance<M> {
             self.results.clear();
             self.reading = None;
             self.search = None;
-            self.old_logs = None;
             self.server_time = None;
         }
         let wait = match self.sync(transport, &registration, now) {
@@ -693,16 +687,11 @@ impl<M: Machine> Maintenance<M> {
             }
             if matches!(
                 command.kind.as_str(),
-                "read-automation-log"
-                    | "copy-look"
-                    | "logs-look"
-                    | "logs-clean"
-                    | "restart-computer"
+                "read-automation-log" | "copy-look" | "restart-computer"
             ) {
                 let id = command.id.clone();
                 let started = match command.kind.as_str() {
                     "copy-look" => self.start_search(command.id),
-                    "logs-look" | "logs-clean" => self.start_old_logs(command),
                     "restart-computer" => self.start_weekly(command.id, now),
                     _ => self.start_reading(command),
                 };
@@ -891,56 +880,6 @@ impl<M: Machine> Maintenance<M> {
         Ok(())
     }
 
-    /// Quem manda escolhe o prazo, e mais nada: a pasta e o que é registro são daqui.
-    fn start_old_logs(&mut self, command: Command) -> Result<(), String> {
-        if self.old_logs.is_some() {
-            return Err("Os registros já estão sendo vistos neste computador. Espere.".to_owned());
-        }
-        let shelves = self.shelves.clone().ok_or(ONLY_WINDOWS)?;
-        let root = self.watcher.as_ref().and_then(Watcher::root);
-        let root = root.ok_or("Este computador não tem webPosto.")?;
-        let (server, at) = self
-            .server_time
-            .ok_or("Não deu para conferir a data. Tente de novo.")?;
-        let offset = self.machine.utc_offset();
-        let clock = Clock {
-            now: self.machine.time(),
-            offset,
-        };
-        let server = server + at.elapsed().as_millis() as i64;
-        let when = (old_logs::today(clock, Some(server)), offset);
-        let stop = Arc::new(AtomicBool::new(false));
-        let (send, answer) = channel();
-        let flag = stop.clone();
-        let (cleans, days) = (command.kind == "logs-clean", command.days);
-        std::thread::Builder::new()
-            .name("registros-antigos".to_owned())
-            .spawn(move || {
-                shelves.calm();
-                let text = if cleans {
-                    let limits = old_logs::Limits::to_clean();
-                    match days[..] {
-                        [days] => old_logs::clean(&root, days, when, &limits, &flag)
-                            .map(|done| serde_json::to_string(&done)),
-                        _ => Err("Faltou o prazo.".to_owned()),
-                    }
-                } else {
-                    old_logs::look(&root, &days, when, &old_logs::Limits::to_look(), &flag)
-                        .map(|seen| serde_json::to_string(&seen))
-                };
-                let text = text.and_then(|json| json.map_err(|e| e.to_string()));
-                // Ninguém mais esperando: a resposta se perde com a linha.
-                send.send(text).ok();
-            })
-            .map_err(|_| "Não deu para começar.".to_owned())?;
-        self.old_logs = Some(Reading {
-            command_id: command.id,
-            stop,
-            answer,
-        });
-        Ok(())
-    }
-
     fn start_weekly(&mut self, command_id: String, now: Instant) -> Result<(), String> {
         if self.weekly.is_near(now) {
             return Err("Este computador já vai reiniciar.".to_owned());
@@ -986,7 +925,7 @@ impl<M: Machine> Maintenance<M> {
         if self.weekly.is_visited() {
             return Some(Busy::Visited);
         }
-        let reading = [&self.reading, &self.search, &self.old_logs];
+        let reading = [&self.reading, &self.search];
         if reading.iter().any(|slot| slot.is_some()) {
             return Some(Busy::Working);
         }
@@ -998,7 +937,7 @@ impl<M: Machine> Maintenance<M> {
     }
 
     fn collect_reading(&mut self) {
-        for slot in [&mut self.reading, &mut self.search, &mut self.old_logs] {
+        for slot in [&mut self.reading, &mut self.search] {
             self.results.extend(collect(slot));
         }
     }
@@ -1877,62 +1816,6 @@ mod tests {
         let api = Api::new(&[go, quiet(false)]);
         other.tick(&api, start + CALM);
         assert_eq!(api.sent()[1]["results"][0]["ok"], false);
-    }
-
-    #[test]
-    fn registros_antigos_so_com_prazo_e_com_a_data_do_servidor() {
-        let root = std::env::temp_dir().join(format!("ao-lado-m-{}-velhos", std::process::id()));
-        std::fs::create_dir_all(root.join("LOG/PulserWeb")).unwrap();
-        let old = root.join("LOG/PulserWeb/PulserWeb.1.log.zip");
-        let day = 86_400_000;
-        let wrote = |days: i64| {
-            let file = std::fs::File::create(&old).unwrap();
-            let at = Duration::from_millis((days * day) as u64);
-            file.set_modified(std::time::UNIX_EPOCH + at).unwrap();
-        };
-        wrote(20_000);
-        let go = |name: &str, here: i64, order: Value| {
-            let mut m = maintenance(name)
-                .watching(Box::new(Posto(root.clone())))
-                .keeping(Arc::new(OneDisk(root.clone())));
-            m.machine.time = Some(here * day);
-            let said = json!({ "watched": false, "commands": [order], "now": 20_200 * day });
-            let api = Api::new(&[said, quiet(false)]);
-            for _ in 0..200 {
-                m.next = None;
-                m.tick(&api, Instant::now());
-                if let Some(done) = api.sent().iter().find_map(|s| s["results"].get(0)) {
-                    return done.clone();
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            panic!("não respondeu");
-        };
-        let order = |kind: &str, days: Value| json!({ "id": "1", "kind": kind, "days": days, "path": "/etc" });
-        let seen = go(
-            "velhos-1",
-            20_200,
-            order("logs-look", json!([90, 180, 365])),
-        );
-        let seen: Value = serde_json::from_str(seen["output"].as_str().unwrap()).unwrap();
-        let files: Vec<_> = (0..3).map(|i| seen["spans"][i]["files"].clone()).collect();
-        assert_eq!(files, [json!(1), json!(1), json!(0)]);
-        for days in [json!([]), json!([30]), json!([90, 180])] {
-            assert_eq!(
-                go("velhos-2", 20_200, order("logs-clean", days))["ok"],
-                false
-            );
-        }
-        // O relógio daqui está anos à frente: pela hora do servidor, o arquivo é de ontem.
-        wrote(20_199);
-        let done = go("velhos-3", 22_000, order("logs-clean", json!([90])));
-        assert!(done["output"].as_str().unwrap().contains(r#""files":0"#));
-        assert!(old.exists());
-        wrote(20_000);
-        let done = go("velhos-4", 20_200, order("logs-clean", json!([180])));
-        assert!(done["output"].as_str().unwrap().contains(r#""files":1"#));
-        assert!(!old.exists());
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

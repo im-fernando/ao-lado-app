@@ -189,7 +189,7 @@ fn bare(pump: &str) -> String {
 }
 
 /// Dias desde 1970 de `AAAA-MM-DD`.
-pub(crate) fn days_of(day: &str) -> Option<i64> {
+fn days_of(day: &str) -> Option<i64> {
     let shape = day.len() == 10
         && day.bytes().enumerate().all(|(i, b)| match i {
             4 | 7 => b == b'-',
@@ -214,7 +214,7 @@ pub(crate) fn days_of(day: &str) -> Option<i64> {
     (date_of(days) == day).then_some(days)
 }
 
-pub(crate) fn date_of(days: i64) -> String {
+fn date_of(days: i64) -> String {
     let z = days + 719_468;
     let era = z / 146_097;
     let doe = z % 146_097;

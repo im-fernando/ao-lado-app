@@ -16,7 +16,6 @@ pub mod log_files;
 pub mod maintenance;
 pub mod marks;
 pub mod network;
-pub mod old_logs;
 pub mod pay;
 pub mod pdv_config;
 pub mod prepare;
